@@ -279,6 +279,12 @@ pub struct Egl {
     /// replaces that whole struct ([`crate::runtime::Runtime::sync_gl_context`]) while the EGL
     /// state, like the run, is one.
     pub(crate) gl_log: Option<diag::GlDrawLog>,
+    /// Whether 2D has painted over the last GL copy since GL last drew.
+    ///
+    /// This is what `SwapBuffers` reads to decide whether it still owns the screen: after a 2D
+    /// write has copied the GL frame forward, presenting again would put that frame back on top of
+    /// the text. GL drawing clears it, because a new GL frame does own the screen again.
+    pub(crate) over_gl: bool,
 }
 
 impl Default for Egl {
@@ -319,6 +325,7 @@ impl Egl {
             composites: HashMap::new(),
             overlay,
             gl_log: None,
+            over_gl: false,
         }
     }
 
@@ -1556,11 +1563,67 @@ impl Egl {
     }
 
     fn present(&mut self, surface: u32, mem: &mut Mem, display: &mut Display) -> HResult<()> {
+        // What GL wrote since the last copy, and only that: a handset's GL window and its display
+        // are one surface, so presenting is not a frame-sized overwrite. A pack that painted its
+        // text after the GL frame and then drew one more quad keeps that text outside the quad.
+        let dirty = self.surfaces.get(&surface).and_then(|s| s.dirty);
+        if let Some(rect) = dirty {
+            if let Some(s) = self.surfaces.get_mut(&surface) {
+                s.dirty = None;
+            }
+            self.flush_color_buffer(surface, mem);
+            if let Some(target) = self.surfaces.get(&surface).and_then(|s| s.target) {
+                self.blit_rect(surface, target, Some(rect), mem, display)?;
+                display.present_swap();
+            }
+            return Ok(());
+        }
+        // Nothing of GL's is pending. If 2D has painted over the last copy, the screen is 2D's and
+        // presenting again would put the old GL frame back on top of it.
+        if self.over_gl {
+            return Ok(());
+        }
+        // No GL draw and no 2D write either: the surface's pixels were put there by the guest
+        // (`IEGLGetColorBuffer`, or a composite's layers), so the whole of it is the frame.
         self.flush_color_buffer(surface, mem);
         let target = self.surfaces.get(&surface).and_then(|s| s.target);
         if let Some(target) = target {
             self.blit(surface, target, mem, display)?;
+            display.present_swap();
         }
+        Ok(())
+    }
+
+    /// Note that GL has written pixels into the current surface. The pixels themselves carry where
+    /// (see [`Surface::dirty`]); this only records that the GL frame owns the screen again, so a
+    /// `SwapBuffers` after a 2D write still presents.
+    pub(crate) fn mark_dirty(&mut self) {
+        if self.current.is_some() {
+            self.over_gl = false;
+        }
+    }
+
+    /// Copy every surface GL has drawn into since the last copy onto its target.
+    ///
+    /// The runtime calls this before a 2D write reaches the framebuffer, which is what puts GL
+    /// and `IDisplay` in the order a handset has them: whichever drew last is on top.
+    pub(crate) fn flush_pending(&mut self, mem: &mut Mem, display: &mut Display) -> HResult<()> {
+        let pending: Vec<(u32, [i32; 4])> = self
+            .surfaces
+            .iter()
+            .filter_map(|(id, s)| s.dirty.map(|rect| (*id, rect)))
+            .collect();
+        for (surface, rect) in pending {
+            if let Some(s) = self.surfaces.get_mut(&surface) {
+                s.dirty = None;
+            }
+            self.flush_color_buffer(surface, mem);
+            if let Some(target) = self.surfaces.get(&surface).and_then(|s| s.target) {
+                self.blit_rect(surface, target, Some(rect), mem, display)?;
+            }
+        }
+        // Whatever 2D draws next is on top of the GL pixels that just landed.
+        self.over_gl = true;
         Ok(())
     }
 
@@ -1595,6 +1658,19 @@ impl Egl {
         mem: &mut Mem,
         display: &mut Display,
     ) -> HResult<()> {
+        self.blit_rect(surface, target, None, mem, display)
+    }
+
+    /// [`Egl::blit`] limited to `rect` (`x0, y0, x1, y1`, far edge exclusive) of the surface - the
+    /// pixels GL actually wrote. `None` copies the whole surface.
+    fn blit_rect(
+        &mut self,
+        surface: u32,
+        target: u32,
+        rect: Option<[i32; 4]>,
+        mem: &mut Mem,
+        display: &mut Display,
+    ) -> HResult<()> {
         // A composite presents its own pixels; a window presents its pixels plus every composite
         // that wraps it. A window can have more than one, so the composite id is the tie-breaker
         // inside a layer; otherwise the HashMap order would decide what an app sees.
@@ -1613,11 +1689,11 @@ impl Egl {
                 .collect()
         };
         if composites.is_empty() {
-            return self.draw_surface(surface, target, mem, display);
+            return self.draw_surface(surface, target, rect, mem, display);
         }
         for layer in -(self.overlay.max_underlay as i32)..=-1 {
             for composite in &composites {
-                self.draw_layer(composite, layer, target, mem, display)?;
+                self.draw_layer(composite, layer, target, rect, mem, display)?;
             }
         }
         // Layer 0 is the base layer on the handset: when a surface is bound there it replaces
@@ -1637,14 +1713,14 @@ impl Egl {
         });
         if has_base {
             for composite in &composites {
-                self.draw_layer(composite, 0, target, mem, display)?;
+                self.draw_layer(composite, 0, target, rect, mem, display)?;
             }
         } else {
-            self.draw_surface(surface, target, mem, display)?;
+            self.draw_surface(surface, target, rect, mem, display)?;
         }
         for layer in 1..=self.overlay.max_overlay as i32 {
             for composite in &composites {
-                self.draw_layer(composite, layer, target, mem, display)?;
+                self.draw_layer(composite, layer, target, rect, mem, display)?;
             }
         }
         Ok(())
@@ -1655,6 +1731,7 @@ impl Egl {
         composite: &Composite,
         layer: i32,
         target: u32,
+        rect: Option<[i32; 4]>,
         mem: &mut Mem,
         display: &mut Display,
     ) -> HResult<()> {
@@ -1666,7 +1743,7 @@ impl Egl {
         }
         for surface in &layer.surfaces {
             if self.manip.get(surface).map(|m| m.overlay).unwrap_or(false) {
-                self.draw_surface(*surface, target, mem, display)?;
+                self.draw_surface(*surface, target, rect, mem, display)?;
             }
         }
         Ok(())
@@ -1676,6 +1753,7 @@ impl Egl {
         &mut self,
         surface: u32,
         target: u32,
+        rect: Option<[i32; 4]>,
         mem: &mut Mem,
         display: &mut Display,
     ) -> HResult<()> {
@@ -1713,8 +1791,20 @@ impl Egl {
         let dw = dw.min(b.width as i32).max(0) as u32;
         let dh = dh.min(b.height as i32).max(0) as u32;
         let bytes = if b.depth >= 32 { 4 } else { 2 };
-        for dy in 0..dh {
-            for dx in 0..dw {
+        // The rectangle is in the surface's own pixels, which are GL's: `y` counts up from the
+        // bottom, while the copy writes rows from the top down. So its rows flip on the way out —
+        // the same flip `i = (height - 1 - sy)` applies to every pixel below.
+        let (x_lo, x_hi, y_lo, y_hi) = match rect {
+            Some([x0, y0, x1, y1]) if !m.scale && !m.rotate => (
+                x0.clamp(0, dw as i32) as u32,
+                x1.clamp(0, dw as i32) as u32,
+                (dh as i32 - y1.clamp(0, dh as i32)).max(0) as u32,
+                (dh as i32 - y0.clamp(0, dh as i32)).max(0) as u32,
+            ),
+            _ => (0, dw, 0, dh),
+        };
+        for dy in y_lo..y_hi {
+            for dx in x_lo..x_hi {
                 let mut lu = if dw > 0 {
                     dx as i32 * sw / dw as i32
                 } else {

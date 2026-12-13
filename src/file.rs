@@ -204,6 +204,14 @@ pub struct Volume {
     /// [`Volume::persist_to`], and that directory is then the only place besides the pack's own files
     /// this volume ever touches.
     home: Option<std::path::PathBuf>,
+    /// Paths already checked for this run: [`ensure_parent_inside`] canonicalises and creates
+    /// directories, and a pack that saves state every frame pays for that check every write. The
+    /// directory cannot disappear behind our own back, so the answer is remembered once.
+    checked: std::cell::RefCell<std::collections::HashSet<std::path::PathBuf>>,
+    /// What was last put on the host's disk for each name, as (length, digest). A write that changes
+    /// nothing is not written again: a save loop that rewrites the same bytes costs a stat and a
+    /// truncate each time, which on a machine with a real-time scanner is milliseconds per frame.
+    mirrored: std::cell::RefCell<std::collections::HashMap<String, (usize, u64)>>,
     /// The canonical form of [`Volume::home`], fixed when the save directory was opened.
     ///
     /// A normalized guest name cannot climb out lexically, but a link already inside the save
@@ -361,6 +369,18 @@ fn parent_inside(root: &Path, path: &Path) -> std::io::Result<Option<std::path::
 /// Create the parent of a write's target, after proving that the nearest part of it which exists
 /// still resolves inside the save root. Creating first and checking afterwards would let a link in
 /// the middle of the path receive the new directories.
+/// A cheap digest of the bytes a save holds, for deciding whether the host's copy is already what the
+/// guest just wrote. FNV-1a: this is a change detector, not a signature, and a full hash of megabytes
+/// per save would cost more than the write it is trying to avoid.
+fn digest_of(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
 fn ensure_parent_inside(root: &Path, path: &Path) -> std::io::Result<()> {
     let Some(parent) = path.parent() else {
         return Ok(());
@@ -543,6 +563,91 @@ impl Volume {
         mounted
     }
 
+    /// Mount files the caller already holds in memory, for a host with no directory to read: the
+    /// browser hands a pack over as `(name, bytes)` pairs from its folder picker.
+    ///
+    /// Names are relative to the app's own directory and use `/`; a caller that picked a folder
+    /// still names the files inside it, because the module's parent is the volume a handset gives
+    /// the app. The same two limits as [`Volume::mount_beside`] apply: [`MOUNT_DEPTH`] and
+    /// [`VOLUME_LIMIT`], the latter across the whole set.
+    pub fn mount_memory(&mut self, files: &[(String, Vec<u8>)]) -> Vec<String> {
+        let mut mounted = Vec::new();
+        let mut room = VOLUME_LIMIT;
+        for (name, bytes) in files {
+            let key = name.replace('\\', "/");
+            let key = key.trim_start_matches('/');
+            if key.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = key.split('/').filter(|part| !part.is_empty()).collect();
+            if parts.is_empty() || parts.len() > usize::from(MOUNT_DEPTH) + 1 {
+                continue;
+            }
+            let mut prefix = String::new();
+            for part in &parts[..parts.len() - 1] {
+                let dir = format!("{prefix}{part}");
+                if !self.entries.contains_key(&dir) {
+                    self.entries.insert(dir.clone(), Entry::Dir);
+                    mounted.push(dir.clone());
+                }
+                prefix = format!("{dir}/");
+            }
+            let file = format!("{prefix}{}", parts[parts.len() - 1]);
+            if bytes.len() > room || self.entries.contains_key(&file) {
+                continue;
+            }
+            room -= bytes.len();
+            self.entries.insert(file.clone(), Entry::Shipped(bytes.clone()));
+            mounted.push(file);
+        }
+        mounted.sort();
+        mounted
+    }
+
+    /// Mount files an earlier run wrote, as *written* entries so the app reads them back and can
+    /// overwrite them. A name the pack also ships resolves to the save, which is the rule
+    /// [`Volume::persist_to`] applies to a directory: a game must find its progress, not the
+    /// reference copy.
+    pub fn mount_written(&mut self, files: &[(String, Vec<u8>)]) -> Vec<String> {
+        let mut mounted = Vec::new();
+        for (name, bytes) in files {
+            let key = name.replace('\\', "/");
+            let key = key.trim_start_matches('/').to_string();
+            if key.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = key.split('/').filter(|part| !part.is_empty()).collect();
+            if parts.is_empty() || parts.len() > usize::from(MOUNT_DEPTH) + 1 {
+                continue;
+            }
+            let mut prefix = String::new();
+            for part in &parts[..parts.len() - 1] {
+                let dir = format!("{prefix}{part}");
+                self.entries.entry(dir.clone()).or_insert(Entry::Dir);
+                prefix = format!("{dir}/");
+            }
+            let file = format!("{prefix}{}", parts[parts.len() - 1]);
+            self.entries.insert(file.clone(), Entry::Written(bytes.clone()));
+            mounted.push(file);
+        }
+        mounted.sort();
+        mounted
+    }
+
+    /// Every file the app wrote this run, for a front end that saves them itself.
+    ///
+    /// The browser has no save directory to persist into, so the page asks for the bytes and
+    /// downloads them. Directories are implied by the names and are not listed.
+    pub fn export_written(&self) -> Vec<(String, Vec<u8>)> {
+        self.entries
+            .iter()
+            .filter_map(|(name, entry)| match entry {
+                Entry::Written(bytes) => Some((name.clone(), bytes.clone())),
+                Entry::Shipped(_) | Entry::Dir => None,
+            })
+            .collect()
+    }
+
     /// Name the directory this volume's writes are mirrored into, and load what an earlier run left
     /// there.
     ///
@@ -678,19 +783,34 @@ impl Volume {
         let path = root.join(key);
         match self.entries.get(key) {
             Some(Entry::Written(bytes)) => {
-                if let Err(e) = ensure_parent_inside(root, &path).and_then(|()| {
-                    if std::fs::symlink_metadata(&path).is_ok_and(|m| is_link(&m)) {
-                        Err(std::io::Error::new(
-                            std::io::ErrorKind::PermissionDenied,
-                            "refusing to write through a link in the save directory",
-                        ))
-                    } else {
-                        std::fs::write(&path, bytes)
+                let digest = (bytes.len(), digest_of(bytes));
+                if self.mirrored.borrow().get(key) == Some(&digest) {
+                    return Ok(());
+                }
+                let checked = self.checked.borrow().contains(&path);
+                let attempt = (|| {
+                    if !checked {
+                        ensure_parent_inside(root, &path)?;
+                        if std::fs::symlink_metadata(&path).is_ok_and(|m| is_link(&m)) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "refusing to write through a link in the save directory",
+                            ));
+                        }
                     }
-                }) {
+                    std::fs::write(&path, bytes)
+                })();
+                if let Err(e) = attempt {
+                    // A path that failed is not a path to skip the check on next time.
+                    self.checked.borrow_mut().remove(&path);
+                    self.mirrored.borrow_mut().remove(key);
                     eprintln!("quoin: save: could not write {}: {e}", path.display());
                     return Err(e);
                 }
+                if !checked {
+                    self.checked.borrow_mut().insert(path.clone());
+                }
+                self.mirrored.borrow_mut().insert(key.to_string(), digest);
                 Ok(())
             }
             // The bytes are the pack's, and a run does not put the pack's own files anywhere.
@@ -712,6 +832,8 @@ impl Volume {
                 Ok(())
             }
             None => {
+                self.checked.borrow_mut().remove(&path);
+                self.mirrored.borrow_mut().remove(key);
                 if parent_inside(root, &path)
                     .map_err(|e| {
                         eprintln!("quoin: could not remove {}: {e}", path.display());

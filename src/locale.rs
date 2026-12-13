@@ -9,7 +9,7 @@
 //!
 //! The device profile has a language word (`AEE_LNG_*`, written into `AEEDeviceInfo::dwLang` and used
 //! to pick a resource's language block), and it would be neat to key this table off it. The values of
-//! that family are not published anywhere in this tree — `tools/abi_coverage.py`'s table carries no
+//! that family are not published anywhere in this tree — the coverage table carries no
 //! `AEE_LNG_*` name, `spec/brew_abi.json` has none either — so a mapping from the word to a language
 //! would be a guess with a number in it. The two are therefore independent: `dwLang` keeps doing what
 //! it already did for resources, and the words a run answers with come from `--lang`.

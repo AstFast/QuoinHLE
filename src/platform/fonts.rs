@@ -9,7 +9,7 @@ use std::path::Path;
 /// last. The order is a preference rather than a filter: `load_cjk_fonts` reads the first one and,
 /// when that face turns out to be Latin-only (a bundled webfont usually is), keeps going until it
 /// finds one that can draw Chinese and loads that one behind it.
-pub(crate) fn cjk_font_candidates() -> Vec<String> {
+pub fn cjk_font_candidates() -> Vec<String> {
     let mut out = Vec::new();
     if let Some(path) = crate::platform::font_file() {
         out.push(path);
@@ -61,7 +61,7 @@ fn installed_fonts() -> Vec<String> {
 
 /// The interface's own faces, under `ui-fonts` in the data directory beside the executable.
 ///
-/// `build.ps1 -Font`/`-FontDir` is what puts anything here, so this is empty for a build that
+/// QuoinUI's `build.ps1 -Font`/`-FontDir` is what puts anything here, so this is empty for a build that
 /// named no face — which is the default, and why an archive without one is still complete. It is
 /// a directory of its own rather than `data/fonts` because that one is the *guest's* font
 /// choice: a pack may ask for a file there, while these belong to the interface and are never
@@ -126,10 +126,9 @@ fn face_rank(path: &str) -> u8 {
 /// Asked before a single face is treated as enough. `ttf_parser` is already a dependency for
 /// `--make-bbf`, and this costs one glyph lookup per probe rather than a scan of the file.
 ///
-/// Only the interface asks: a headless build draws no text, so it has nothing to fall back for and
-/// this would be dead code with nobody to read it — the same reason `cjk_font_files` is gated.
-#[cfg(feature = "ui")]
-pub(crate) fn covers_cjk(bytes: &[u8]) -> bool {
+/// The window that draws text asks: a face that cannot draw Chinese is one the fallback loader has to
+/// keep looking past. Public because that loader now lives in its own crate (`QuoinUI/egui`).
+pub fn covers_cjk(bytes: &[u8]) -> bool {
     let Ok(face) = ttf_parser::Face::parse(bytes, 0) else {
         return false;
     };
@@ -180,22 +179,6 @@ fn is_font_file(path: &Path) -> bool {
                 "ttf" | "ttc" | "otf" | "otc"
             )
         })
-}
-
-/// Every font this host would look for, and whether it is on this machine.
-///
-/// The font page in the library is its only caller, so it rides on the `ui` feature: a headless
-/// build has nobody to show a font list to, and listing files it will not use would be work with
-/// no reader.
-#[cfg(feature = "ui")]
-pub(crate) fn cjk_font_files() -> Vec<(String, bool)> {
-    cjk_font_candidates()
-        .into_iter()
-        .map(|path| {
-            let found = Path::new(&path).exists();
-            (path, found)
-        })
-        .collect()
 }
 
 #[cfg(test)]
@@ -294,7 +277,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(feature = "ui")]
     fn a_file_that_is_not_a_font_does_not_claim_to_draw_chinese() {
         // No font is committed, so the probe is exercised on the thing it must refuse rather than
         // on a face this test does not own.

@@ -5,11 +5,9 @@
 # live in `.git/info/exclude`, which is per-clone and never committed: a reader of this repository
 # has no use for them, and a diff of them teaches nothing.
 
-# Build output. `/target` covers the whole workspace (root crate + libretro core),
-# so it is anchored to the root. The Web crate is outside the workspace and keeps
-# its own target directory, so it needs naming.
+# Build output of the core's own workspace. The front ends build in the QuoinUI checkout.
 /target
-/platform/web/target
+
 
 # Game packs, and the font containers built from a face a run is pointed at. Someone else's licensed
 # work, and the one category that must never reach the history even by accident.
@@ -42,3 +40,8 @@
 # never reviewed.
 __pycache__/
 /*.log
+
+# vgmstream's release archive carries prebuilt codec DLLs. The x64 set is linked by the
+# `vgmstream` feature and copied beside the binaries, so it is tracked; the 32-bit set is not
+# used by this x86-64 build and stays out.
+/third_party/vgmstream/ext_libs/*.dll

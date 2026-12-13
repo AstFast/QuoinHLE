@@ -185,7 +185,7 @@ pub const SPECS: &[BrewSpec] = &[
 /// The writable span a carrier BREW 1.2.3 handset has, as its packs' saves describe it.
 ///
 /// The evidence is in the project research notes §3: `yongman2`'s `save.dat` holds
-/// `0x01FA_2B68` and `0x01FA_2C58`, 영웅서기's four versions all hold `0x01FF_0010`, 월드오브드래곤
+/// `0x01FA_2B68` and `0x01FA_2C58`, `영웅서기`'s four versions all hold `0x01FF_0010`, `월드오브드래곤`
 /// holds `0x01B2_BA18` — pointers that repeat across releases of the same pack can only be
 /// "fixed base + small offset". The base is `0x0180_0000`, the top is the observed ceiling
 /// `0x0200_0000`, and neither falls on anything this host owns: the stub space ends at
@@ -244,12 +244,15 @@ pub const CARRIERS: &[Carrier] = &[
         id: CarrierId::Kddi,
         label: "kddi",
         aliases: &["ez", "ez-appli", "au"],
-        // au's EZ Appli firmware is Japanese: Shift-JIS, and 1xWIN packs are laid out for 20/24 px
-        // faces rather than this host's 16/32.
+        // au's EZ Appli firmware is Japanese: Shift-JIS, and its system font is a 12-pixel cell —
+        // `-Misc-Fixed-Medium-R-Normal--12-...-JISX0213` with `FONT_ASCENT 10` / `FONT_DESCENT 2`,
+        // which is the BDF a KDDI handset ships and the one Melange's `CFontJP` parses out of
+        // `fs:/sys/fonts/fontjp.bdf`. Large is the same face one step up (`basic15`, 16 px), not
+        // the host's 32: au packs lay their dialogs out against those two numbers.
         text: TextDefaults {
             encoding: crate::abi::generated::AEE_ENC_S_JIS as u16,
-            font_normal: 20,
-            font_large: 24,
+            font_normal: 12,
+            font_large: 15,
             text_bytes: false,
         },
         ram: &[],
@@ -378,8 +381,12 @@ pub struct Resolved {
 /// directory called `A carrier BREW notes` cannot claim a pack by accident. Only directories recorded by
 /// the sample set are listed: guessing from a filename is the kind of inference that turns a host bug
 /// into a "pack property" nobody can check.
-const DIR_MARKERS: &[(&str, SpecId, CarrierId)] =
-    &[("KTF BREW", SpecId::Classic1_2, CarrierId::Ktf)];
+const DIR_MARKERS: &[(&str, SpecId, CarrierId)] = &[
+    ("KTF BREW", SpecId::Classic1_2, CarrierId::Ktf),
+    // The EZ-appli sample root: au packs of the 3.x/4.x era, which is the default generation the
+    // host answers from.
+    ("Fully-Working Appli", SpecId::Classic4_0, CarrierId::Kddi),
+];
 
 /// What a directory says about the packs under it.
 fn directory_of(path: &std::path::Path) -> Option<(SpecId, CarrierId)> {
@@ -495,6 +502,15 @@ impl Resolved {
         }
         if !said.object_premap {
             profile.object_premap = self.carrier.object_premap;
+        }
+        // The carrier class sets are host policy, and the operator is what names them. A device
+        // file that states one keeps its word; otherwise the carrier the run resolved to decides
+        // whether the MultiPack or the au extension is served.
+        if !said.ktf {
+            profile.ktf = self.carrier.id == CarrierId::Ktf;
+        }
+        if !said.kddi {
+            profile.kddi = self.carrier.id == CarrierId::Kddi;
         }
         profile
     }

@@ -1,7 +1,7 @@
 //! `IHtmlViewer` option ids and their error flags.
 //!
 //! These are the one deliberately hand-written part of the ABI surface. The generator
-//! (`tools/gen_abi.py`) reads the published headers through `spec/abi_extract.py`, which harvests
+//! reads the published headers through the extraction script, which harvests
 //! `enum {... }` members and plain integer `#define`s. The header declares the
 //! `HVOPT_*` ids as **aliases of `WEBOPT_*` arithmetic** (`#define HVOPT_N_INDENT
 //! (WEBOPT_32BIT | 0x1001)` and friends), so the extractor sees no integer literal to

@@ -129,9 +129,9 @@ fn repeats(samples: &[f32], lag: usize) -> f32 {
 /// below asserts the reported hertz against the expected one for that reason, and the wrong-sign
 /// mutation reads "256.40 Hz" off a true 254.70 Hz precisely because 173 was outside the window.
 ///
-/// `rate` is a parameter because the device decides it: `Speaker::new` asks the sound card what it
-/// runs at and builds its synthesizers at *that*, so the tables' own declared rate is the only thing
-/// keeping a 48 kHz output at the same pitch. That is measured below rather than assumed.
+/// `rate` is a parameter because the host names it: the mixer is built at the rate of the output
+/// stream the host opened, so the tables' own declared rate is the only thing keeping a 48 kHz
+/// output at the same pitch. That is measured below rather than assumed.
 fn measured_hz(samples: &[f32], rate: usize, expected_hz: f64) -> (f64, f32) {
     let nominal = (rate as f64 / expected_hz).round() as i64;
     let mut best = (0_i64, -2.0_f32);
@@ -224,9 +224,9 @@ fn a_note_plays_at_the_pitch_its_key_names() {
             "key {key} measures {measured} Hz against the {hz} Hz it names"
         );
     }
-    // The *device* decides the rate a window renders at — `Speaker::new` asks the sound card and
-    // builds its synthesizers at whatever it answers — so a run on a 48 kHz output is the same bank
-    // played through another rate. The tables carry their own declared rate, which is what makes
+    // The *host* decides the rate the mixer renders at — it asks its sound card and builds the
+    // guest's mixer at whatever it answers — so a run on a 48 kHz output is the same bank played
+    // through another rate. The tables carry their own declared rate, which is what makes
     // that come out in tune rather than a semitone sharp, and nothing above can show it: those all
     // render at the tables' own 44.1 kHz. A pure tone is used here because a 32-partial saw at
     // 22.05 kHz is genuinely aliasing, and that is a different question than whose pitch this asks.

@@ -1246,3 +1246,67 @@ fn a_connect_no_script_line_names_stays_on_the_loopback_model() {
         .is_err());
     m.forget(slot);
 }
+
+/// "Internal" is the machine's own loopback: a listening socket binds a real port there, a client
+/// reaches it, and the bytes go through the same `write_from`/`read_into` the model uses. This is
+/// what lets two QuoinHLE instances on one computer meet.
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn internal_mode_listens_on_a_real_loopback_port_and_streams() {
+    let mut server = Manager::new();
+    server.set_internal(true);
+    let listener = server.born(0x1000, CLS_HOSTSOCKET).unwrap();
+    assert_eq!(server.open_ex(listener, FAMILY_INET, 0).ret, 0);
+    assert_eq!(
+        server
+            .bind(listener, FAMILY_INET, 0, LOOPBACK.to_be(), true)
+            .ret,
+        0
+    );
+    assert_eq!(server.listen(listener, 4).ret, 0);
+    // The OS chose the port, and the guest can read it back.
+    let (_, name) = server.get_sock_name(listener, 8, true);
+    let port = name.expect("a bound port").port;
+    assert_ne!(port, 0);
+
+    let mut client = Manager::new();
+    client.set_internal(true);
+    let dial = client.born(0x1000, CLS_HOSTSOCKET).unwrap();
+    assert_eq!(client.open_ex(dial, FAMILY_INET, 0).ret, 0);
+    let connected = client
+        .connect(dial, FAMILY_INET, port, LOOPBACK.to_be(), true)
+        .expect("a non-blocking connect is the success shape");
+    assert_eq!(connected.done.ret, 0);
+
+    let mut accepted = None;
+    for _ in 0..400 {
+        if let Accept2::Taken(slot) = server.accept(listener, true) {
+            accepted = Some(slot);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let peer = accepted.expect("the loopback connection was accepted");
+
+    let mut wrote = 0;
+    for _ in 0..400 {
+        let done = client.write_from(dial, b"quoin", true);
+        if done.ret == 5 {
+            wrote = 5;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(wrote, 5);
+
+    let mut got = Vec::new();
+    for _ in 0..400 {
+        let (_, bytes) = server.read_into(peer, 8, true);
+        if !bytes.is_empty() {
+            got = bytes;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(got, b"quoin");
+}

@@ -134,6 +134,62 @@ pub enum Clip {
 }
 
 /// Every `IGraphics` object the host has handed out.
+/// The wedge a filled elliptical arc covers: the sweep's start ray and its end ray as sin/cos pairs,
+/// the sweep's size, and which way round it goes.
+///
+/// The rasteriser asks this once per pixel of the figure, and the first version answered it with an
+/// `atan2`, a division and a `rem_euclid` per pixel — 8 000 transcendental calls to paint one
+/// 100-pixel disc, which measured 54% of one sample pack's entire run. The same question in this
+/// form is two multiply-adds and two comparisons: rotate the point so the sweep starts at 0°, then
+/// ask which side of the start ray (`y >= 0`) and of the end ray (the cross product) it is on. Up to
+/// half a turn those must both hold; past half a turn the wedge is the *complement* of the gap, so
+/// either one is enough. Both boundaries are inclusive, which is what `<=` meant in the angle form.
+#[derive(Clone, Copy)]
+pub struct Wedge {
+    start_sin: f64,
+    start_cos: f64,
+    span_sin: f64,
+    span_cos: f64,
+    span: f64,
+    sign: f64,
+}
+
+impl Wedge {
+    pub fn new(start: f64, span: f64, sign: f64) -> Wedge {
+        let (start_sin, start_cos) = start.to_radians().sin_cos();
+        let (span_sin, span_cos) = span.to_radians().sin_cos();
+        Wedge {
+            start_sin,
+            start_cos,
+            span_sin,
+            span_cos,
+            span,
+            sign,
+        }
+    }
+
+    /// Whether a point at `(dx, dy)` — its offset from the figure's centre, each axis already divided
+    /// by that axis' semi-axis — is inside the wedge.
+    pub fn contains(&self, dx: f64, dy: f64) -> bool {
+        if self.span >= 360.0 {
+            return true;
+        }
+        let x = dx * self.start_cos + dy * self.start_sin;
+        let y = (-dx * self.start_sin + dy * self.start_cos) * self.sign;
+        let cross = x * self.span_sin - y * self.span_cos;
+        // A point that lies exactly on a ray comes out of the rotation a few ulps on the wrong side —
+        // `cos(-90°)` is 6.1e-17 rather than zero — and the angle form counted those points inside
+        // because `<=` is inclusive. This epsilon is the width of that boundary, and it is far below
+        // one pixel of any figure a screen can hold.
+        let eps = 1e-12 * (dx.abs() + dy.abs()).max(1.0);
+        if self.span <= 180.0 {
+            y >= -eps && cross >= -eps
+        } else {
+            y >= -eps || cross >= -eps
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Graphics {
     objects: HashMap<u32, State>,
@@ -567,6 +623,11 @@ impl<'a> Ctx<'a> {
         if a > z {
             return;
         }
+        // One pixel per call, deliberately. Batching the row into a single span measured **slower**
+        // on the arc-heavy sample pack — 15 runs of `--run-for 3000`, minimum 0.55 s batched against
+        // 0.47 s as written — and batching inside `elliptical_wedge` the same way measured slower
+        // again. A one-pixel call is small enough that this whole path inlines into the shape that
+        // asks for it; the batched one pays a call per pixel through a loop left out of line.
         for x in a..=z {
             self.paint(x, y, c);
         }
@@ -1016,14 +1077,15 @@ impl<'a> Ctx<'a> {
         let (rx, ry) = (rx as f64, ry as f64);
         let sign = if sweep < 0 { -1.0 } else { 1.0 };
         let span = (sweep as i32).unsigned_abs().min(360) as f64;
+        // The wedge is asked about every pixel of the figure, and the old test answered it with an
+        // `atan2`, a division and a `rem_euclid` each time: a 100-pixel-wide disc spent eight thousand
+        // transcendental calls to paint one frame, which was 54% of one sample pack's whole run. The
+        // same question is two cross products — the point's bearing measured against the sweep's start
+        // and end rays — and `in_wedge` is where that is written down and checked against the angle
+        // form it replaces.
+        let wedge = Wedge::new(start as f64, span, sign);
         let turn = |px: i32, py: i32| -> bool {
-            if span >= 360.0 || (px == cx && py == cy) {
-                return true;
-            }
-            let bearing = ((cy - py) as f64 / ry)
-                .atan2((px - cx) as f64 / rx)
-                .to_degrees();
-            ((bearing - start as f64) * sign).rem_euclid(360.0) <= span
+            wedge.contains((px - cx) as f64 / rx, (cy - py) as f64 / ry)
         };
         if filled {
             let c = self.st.fill.native();
@@ -1036,6 +1098,10 @@ impl<'a> Ctx<'a> {
                     continue;
                 }
                 let half = (rx * inside.sqrt()).floor() as i32;
+                // One pixel per call, which reads wasteful and measured *faster* than batching the
+                // row into spans: with a one-pixel span the paint call is small enough to inline, and
+                // the batched version paid a call per pixel through a loop the compiler left out of
+                // line. The pixels are identical either way.
                 for x in (cx - half)..=(cx + half) {
                     if turn(x, cy + dy) {
                         self.run(cy + dy, x, x, c);

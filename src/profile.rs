@@ -694,7 +694,9 @@ impl Flame {
 /// is empty, `Samples::every` is zero), for the same reason.
 pub struct Profile {
     on: bool,
-    epoch: Instant,
+    /// `None` until the profile is first armed. A host whose wall clock cannot be read (wasm32's
+    /// `Instant::now` traps) must not pay for a feature it never asked for.
+    epoch: Option<Instant>,
     tree: Tree,
 }
 
@@ -708,7 +710,7 @@ impl Profile {
     pub fn new() -> Self {
         Profile {
             on: false,
-            epoch: Instant::now(),
+            epoch: None,
             tree: Tree::new(),
         }
     }
@@ -722,6 +724,9 @@ impl Profile {
     /// reset", which is what someone flipping the switch mid-run means.
     pub fn set(&mut self, on: bool) {
         self.on = on;
+        if on && self.epoch.is_none() {
+            self.epoch = Some(Instant::now());
+        }
     }
 
     /// Throw away what has been folded so far.
@@ -735,7 +740,7 @@ impl Profile {
 
     /// Nanoseconds since this profile was built — the clock the tree's `nanos` are in.
     pub fn now(&self) -> u64 {
-        self.epoch.elapsed().as_nanos() as u64
+        self.epoch.map_or(0, |epoch| epoch.elapsed().as_nanos() as u64)
     }
 
     /// Open a frame, reading the wall clock if — and only if — this profile is armed.

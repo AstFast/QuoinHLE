@@ -76,6 +76,24 @@ fn version2() -> Vec<u8> {
 }
 
 #[test]
+fn condensing_a_version_2_face_narrows_cells_and_keeps_height() {
+    let face = Bbf::parse(&version2()).expect("a well-formed version-2 file");
+    let narrow = face.condensed(4).expect("a single-cell face condenses");
+    assert_eq!(narrow.height(), face.height(), "the cell height is untouched");
+    assert_eq!(narrow.ascent(), face.ascent());
+    assert_eq!(narrow.advance(0x3042), 4, "a full-width cell is four columns");
+    assert_eq!(narrow.advance(u16::from(b'A')), 2, "a half-width cell is half that");
+    assert_eq!(narrow.measure(&[0x3042, 0x3042]), 8);
+    assert!(narrow.bit(0, 0), "the leftmost ink survives the resample");
+    assert!(
+        !narrow.bit(1, 0),
+        "the second source column is not one of the four samples"
+    );
+    assert!(face.condensed(8).is_none(), "the same width is not a compression");
+    assert!(face.condensed(0).is_none());
+}
+
+#[test]
 fn a_version_0_face_reads_widths_metrics_and_ink() {
     let face = Bbf::parse(&version0()).expect("a well-formed version-0 file");
     assert_eq!(face.header().version, 0);
@@ -262,4 +280,23 @@ fn a_single_cell_face_thickens_inside_its_cells() {
         face.advance(0x41),
         "the cell's advance is unchanged"
     );
+}
+
+/// The single-byte katakana band is half a cell, in both key spaces.
+///
+/// `wHalfWidths` is one number and the band sits above it, so a face built from those code points
+/// used to advance a whole cell where the handset draws half. `devil4`'s dialog is the record: a
+/// 68-pixel box laid out for `ﾈｯﾄﾜｰｸ` and clipped on the right at every font size until the band
+/// was measured the way a handset measures it.
+#[test]
+fn half_width_katakana_advance_half_a_cell() {
+    let face = Bbf::parse(&version2()).unwrap();
+    assert_eq!(face.advance(0xff76), 4, "U+FF76 ﾈ is half a cell");
+    assert_eq!(face.advance(0xff9f), 4, "the last half-width kana too");
+    assert_eq!(face.advance(0x30cd), 8, "but ネ, its full-width form, is a whole one");
+
+    let device = face.with_key_space(KeySpace::Device);
+    assert_eq!(device.advance(0xa1), 4, "0xA1 ｡ in Shift-JIS");
+    assert_eq!(device.advance(0xdf), 4, "0xDF ﾟ is the band's end");
+    assert_eq!(device.advance(0x8341), 8, "a double-byte kanji is not in it");
 }

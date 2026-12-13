@@ -74,6 +74,45 @@ fn an_unreadable_root_is_an_empty_library_rather_than_a_refusal() {
 }
 
 #[test]
+fn the_scanner_hands_out_the_same_list_one_pack_at_a_time() {
+    // The window reads a library while it draws it, so the walk and the per-pack read are split. The
+    // split must not change the answer: same packs, same order, and the count known before the first
+    // manifest is opened.
+    let root = library_dir("scanner");
+    let _ = std::fs::remove_dir_all(&root);
+    let one = root.join("bravo/motQA30-320x240/1");
+    let two = root.join("alpha/283491");
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    std::fs::write(one.join("bravo.mod"), b"not really a module").unwrap();
+    std::fs::write(two.join("alpha.mod"), b"not really a module").unwrap();
+
+    let all = scan(&root);
+    assert_eq!(all.len(), 2, "{all:#?}");
+    let mut scanner = Scanner::new(&root);
+    assert_eq!(
+        scanner.total(),
+        2,
+        "the walk answers the count before any manifest is read"
+    );
+    let mut streamed = Vec::new();
+    while let Some(entry) = scanner.next() {
+        streamed.push(entry);
+    }
+    assert!(
+        scanner.next().is_none(),
+        "an exhausted scanner stays exhausted"
+    );
+    let names = |list: &[Entry]| -> Vec<(String, String, PathBuf)> {
+        list.iter()
+            .map(|e| (e.title.clone(), e.build.clone(), e.mod_path.clone()))
+            .collect()
+    };
+    assert_eq!(names(&streamed), names(&all));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn a_png_only_container_gives_the_pack_its_own_picture() {
     // Ten of the sample set's thirty-five builds carry three `image/png` images and no BMP, and the list
     // showed a blank space for each of them. The host already had a PNG reader; the library was asking
@@ -293,6 +332,10 @@ fn two_claim_row() -> Row {
             mod_path: std::path::PathBuf::from("g.mod"),
             screen: Some((240, 320)),
             icon: None,
+            app_name: None,
+            vendor: None,
+            version: None,
+            applet: None,
         },
         subtitle: "g-240x320  240x320".to_string(),
         detail: Vec::new(),
@@ -389,7 +432,7 @@ fn a_half_typed_size_is_not_a_screen() {
     assert_eq!(manual_size("320", ""), None);
     assert_eq!(manual_size("abc", "320"), None);
     assert_eq!(manual_size("70000", "320"), None, "outside a `u16`");
-    // The harness's own bound, `40..=1024` on each axis (`tools/games.ps1:156`): a frame is allocated in
+    // The harness's own bound, `40..=1024` on each axis: a frame is allocated in
     // the host, so a typed `65535x65535` is an eight-gigabyte canvas, and this machine's failure mode is
     // that it stops rather than that it errors.
     assert_eq!(manual_size("39", "320"), None, "below the smallest handset");
@@ -721,6 +764,10 @@ fn a_game_booted_from_the_library_arms_the_jit_backend() {
         mod_path: std::path::PathBuf::from(path),
         screen: None,
         icon: None,
+        app_name: None,
+        vendor: None,
+        version: None,
+        applet: None,
     };
     let rt = boot_at(&entry, None).expect("the library boots the pack");
     assert!(
@@ -885,4 +932,126 @@ fn a_sibling_with_no_applet_class_is_still_loaded_as_a_library() {
     assert_eq!(loaded.len(), 1, "{loaded:?}");
     assert_eq!(std::path::Path::new(&loaded[0]), other_mod, "{loaded:?}");
     let _ = std::fs::remove_dir_all(root);
+}
+/// A string as a manifest stores it: UTF-16 behind the little-endian byte-order mark the reader drops.
+fn manifest_string(text: &str) -> Vec<u8> {
+    let mut out = vec![0xff, 0xfe];
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn an_entry_carries_the_name_version_and_attribution_its_manifest_gives() {
+    use crate::resource::{synthetic_container, RESTYPE_BINARY, RESTYPE_STRING};
+    let root = std::env::temp_dir().join(format!("quoin-lib-meta-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("12345");
+    std::fs::create_dir_all(&dir).expect("a pack directory");
+    std::fs::write(dir.join("app.mod"), [0u8; 4]).expect("a module");
+
+    let name = manifest_string("Kettle Quest");
+    let vendor = manifest_string("Acme");
+    let version = manifest_string("1.2.3");
+    // The name sits above `AEEAppInfo.wIDBase` (1000 here, the value most manifests use), the version
+    // at the manifest's own `IDS_MIF_VERSION` slot (8).
+    let mut app_info = vec![0u8; 20];
+    app_info[0..4].copy_from_slice(&0x0113_f579u32.to_le_bytes());
+    app_info[8..10].copy_from_slice(&1000u16.to_le_bytes());
+    let records: Vec<(u16, u16, &[u8])> = vec![
+        (RESTYPE_BINARY, 2, &app_info),
+        (RESTYPE_STRING, 1000, &name),
+        (RESTYPE_STRING, 6, &vendor),
+        (RESTYPE_STRING, 8, &version),
+    ];
+    std::fs::write(root.join("12345.mif"), synthetic_container(&records, 0)).expect("a manifest");
+
+    let entries = scan(&root);
+    assert_eq!(entries.len(), 1);
+    let entry = &entries[0];
+    // The file name stays the identity: renaming packs because a manifest says something else would
+    // rewrite every saved list's references. The manifest's strings travel beside it.
+    assert_eq!(entry.title, "app");
+    assert_eq!(entry.app_name.as_deref(), Some("Kettle Quest"));
+    assert_eq!(entry.vendor.as_deref(), Some("Acme"));
+    assert_eq!(entry.version.as_deref(), Some("1.2.3"));
+    // The class the manifest declares, read out of the same record the name came from.
+    assert_eq!(entry.applet, Some(0x0113_f579));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The one use of `Entry::applet`: a module whose manifest declares nothing is the shape of a
+/// library, and the list marks it instead of offering it as a game. The declaration is not a verdict —
+/// a run still asks the module — so this test is about the field, not about launching.
+#[test]
+fn a_module_with_no_manifest_is_marked_as_a_library() {
+    let root = std::env::temp_dir().join(format!("quoin-lib-noapplet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("12345");
+    std::fs::create_dir_all(&dir).expect("a pack directory");
+    std::fs::write(dir.join("helper.mod"), [0u8; 4]).expect("a module");
+
+    let entries = scan(&root);
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].applet, None, "no manifest means no declared applet");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A 24-bit BMP of one flat colour: the shape `resource::image` decodes, kept small because the only
+/// thing under test here is which record the list chooses.
+fn flat_bmp(width: usize, height: usize) -> Vec<u8> {
+    let stride = (width * 3 + 3) & !3;
+    let pixels = stride * height;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"BM");
+    out.extend_from_slice(&((54 + pixels) as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&54u32.to_le_bytes());
+    out.extend_from_slice(&40u32.to_le_bytes());
+    out.extend_from_slice(&(width as u32).to_le_bytes());
+    out.extend_from_slice(&(height as u32).to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&(pixels as u32).to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&vec![0x20u8; pixels]);
+    out
+}
+
+#[test]
+fn the_icon_is_the_one_the_manifest_points_at_not_the_smallest_picture() {
+    use crate::resource::{synthetic_container, RESTYPE_BINARY, RESTYPE_IMAGE};
+    let root = std::env::temp_dir().join(format!("quoin-lib-icon-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let dir = root.join("555");
+    std::fs::create_dir_all(&dir).expect("a pack directory");
+    std::fs::write(dir.join("app.mod"), [0u8; 4]).expect("a module");
+
+    // `wIDBase + 1` is the documented icon. A smaller picture sits at a higher id, which is exactly
+    // the shape the old "smallest decodable picture wins" rule got wrong.
+    let mut app_info = vec![0u8; 20];
+    app_info[8..10].copy_from_slice(&40u16.to_le_bytes());
+    let icon = flat_bmp(4, 4);
+    let small = flat_bmp(1, 1);
+    let records: Vec<(u16, u16, &[u8])> = vec![
+        (RESTYPE_BINARY, 2, &app_info),
+        (RESTYPE_IMAGE, 41, &icon),
+        (RESTYPE_IMAGE, 90, &small),
+    ];
+    std::fs::write(root.join("555.mif"), synthetic_container(&records, 0)).expect("a manifest");
+
+    let entries = scan(&root);
+    assert_eq!(entries.len(), 1);
+    let chosen = entries[0].icon.as_ref().expect("an icon");
+    assert_eq!(
+        (chosen.width, chosen.height),
+        (4, 4),
+        "the manifest's own icon record, not the smallest picture in the container"
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }

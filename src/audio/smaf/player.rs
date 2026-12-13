@@ -34,6 +34,8 @@ struct Chan {
     expression: f32,
     pan: f32,
     bend: f64,
+    raw_bend: i32,
+    bend_range: i32,
     oct_shift: i32,
 }
 
@@ -49,6 +51,8 @@ impl Default for Chan {
             expression: 1.0,
             pan: 0.0,
             bend: 0.0,
+            raw_bend: 0,
+            bend_range: 2,
             oct_shift: 0,
         }
     }
@@ -278,6 +282,17 @@ impl Player {
         melody
     }
 
+    fn apply_fm_bend(&mut self, channel: usize) {
+        let bend = self.chans[channel].bend;
+        for i in 0..FM_POOL {
+            if !self.fm[i].active() || self.fm[i].channel != channel as i32 {
+                continue;
+            }
+            let freq = Self::note_to_freq(self.fm_midi[i]) * 2f64.powf(bend / 12.0);
+            self.fm[i].set_pitch(freq);
+        }
+    }
+
     fn fire(&mut self, event: Event) {
         let channel = (event.channel & 0x7f) as usize;
         match event.kind {
@@ -308,14 +323,17 @@ impl Player {
             Kind::Pan => self.chans[channel].pan = ((event.a & 0x7f) - 64) as f32 / 64.0,
             Kind::OctaveShift => self.chans[channel].oct_shift = event.a,
             Kind::PitchBend => {
-                self.chans[channel].bend = f64::from(event.a) / 8192.0 * 2.0;
-                let bend = self.chans[channel].bend;
-                for i in 0..FM_POOL {
-                    if !self.fm[i].active() || self.fm[i].channel != channel as i32 {
-                        continue;
-                    }
-                    let freq = Self::note_to_freq(self.fm_midi[i]) * 2f64.powf(bend / 12.0);
-                    self.fm[i].set_pitch(freq);
+                let c = &mut self.chans[channel];
+                c.raw_bend = event.a;
+                c.bend = f64::from(event.a) / 8192.0 * f64::from(c.bend_range);
+                self.apply_fm_bend(channel);
+            }
+            Kind::PitchBendRange => {
+                if (0..=24).contains(&event.a) {
+                    let c = &mut self.chans[channel];
+                    c.bend_range = event.a;
+                    c.bend = f64::from(c.raw_bend) / 8192.0 * f64::from(c.bend_range);
+                    self.apply_fm_bend(channel);
                 }
             }
             Kind::Modulation => {}

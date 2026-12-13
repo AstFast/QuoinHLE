@@ -72,6 +72,43 @@ pub struct Surface {
     /// Guest allocation lazily created for `IEGLGetColorBuffer` on a pbuffer. Window/pixmap
     /// surfaces use `target` directly instead.
     pub color_buffer: Option<u32>,
+    /// Pixels GL has written since they were last copied into `target`, as `x0, y0, x1, y1` with
+    /// the far edge exclusive — or `None` when nothing is pending.
+    ///
+    /// A handset's GL window and its `IDisplay` framebuffer are the same memory, so a GL write is
+    /// visible to whatever draws next, and only the pixels it touched are its own. Copying the
+    /// whole surface instead would put back the parts GL did *not* redraw this time, which is how a
+    /// pack that draws its frame, paints text, then draws one more quad loses that text. Keeping
+    /// the rectangle is what makes the copy mean "these pixels", not "the frame".
+    pub dirty: Option<[i32; 4]>,
+}
+
+impl Surface {
+    /// Note that GL wrote the pixel at `x`, `y`, growing the pending rectangle.
+    pub(crate) fn note_dirty(&mut self, x: i32, y: i32) {
+        self.dirty = Some(match self.dirty {
+            Some([x0, y0, x1, y1]) => [
+                x0.min(x),
+                y0.min(y),
+                x1.max(x + 1),
+                y1.max(y + 1),
+            ],
+            None => [x, y, x + 1, y + 1],
+        });
+    }
+
+    /// Note that GL wrote every pixel of `rect` (`x0, y0, x1, y1`, far edge exclusive).
+    pub(crate) fn note_dirty_rect(&mut self, rect: [i32; 4]) {
+        self.dirty = Some(match self.dirty {
+            Some([x0, y0, x1, y1]) => [
+                x0.min(rect[0]),
+                y0.min(rect[1]),
+                x1.max(rect[2]),
+                y1.max(rect[3]),
+            ],
+            None => rect,
+        });
+    }
 }
 
 fn cube_face(target: u32) -> Option<usize> {
@@ -207,6 +244,13 @@ pub struct Gles {
     blend: bool,
     logic_op: u32,
     logic_op_enabled: bool,
+    /// ES 1.1 capabilities the software rasteriser has no distinct behaviour for — it never
+    /// dithers and is always single-sampled — but that `glEnable`/`glDisable` may still name.
+    /// They are state so `glGetBooleanv`/`glIsEnabled` answer what the guest set, not an error.
+    dither: bool,
+    multisample: bool,
+    sample_alpha_to_coverage: bool,
+    sample_alpha_to_one: bool,
     sample_coverage: bool,
     sample_coverage_value: f32,
     sample_coverage_invert: bool,

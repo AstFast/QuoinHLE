@@ -524,6 +524,270 @@ fn qegl_window_surface_presents_into_the_guest_dib() {
     assert_eq!(mem.read_u16(b.px).unwrap() & 0xF800, 0xF800);
 }
 
+/// A window takes a new picture by watching `Display::presentations`; a GL-only title that swaps
+/// but never calls `IDisplay::Update` would otherwise sit on the last 2D frame forever.
+#[test]
+fn a_gl_swap_is_a_presentation_the_window_can_take() {
+    let (mut mem, mut display) = display_fixture();
+    let mut egl = Egl::new();
+    let mut gl = Gles::new();
+    let dpy = 0x5000;
+    let dib = display.device_bitmap();
+
+    let ret = mem.alloc(4, 4).unwrap();
+    egl.method10(
+        "CreateWindowSurface",
+        dpy,
+        &[dpy, 1, dib, 0, ret],
+        &mut mem,
+        &mut display,
+    )
+    .unwrap();
+    let surface = mem.read_u32(ret).unwrap();
+    let ctx_ret = mem.alloc(4, 4).unwrap();
+    egl.method10(
+        "CreateContext",
+        dpy,
+        &[dpy, 1, 0, 0, ctx_ret],
+        &mut mem,
+        &mut display,
+    )
+    .unwrap();
+    let ctx = mem.read_u32(ctx_ret).unwrap();
+    let ret = mem.alloc(4, 4).unwrap();
+    egl.method10(
+        "MakeCurrent",
+        dpy,
+        &[dpy, surface, surface, ctx, ret],
+        &mut mem,
+        &mut display,
+    )
+    .unwrap();
+
+    gl.method(
+        "IGL",
+        "ClearColorx",
+        &[65536, 0, 0, 65536],
+        &mut mem,
+        &mut egl,
+    )
+    .unwrap();
+    gl.method("IGL", "Clear", &[0x4000], &mut mem, &mut egl)
+        .unwrap();
+    let before = display.presentations;
+    let ret = mem.alloc(4, 4).unwrap();
+    egl.method10(
+        "SwapBuffers",
+        dpy,
+        &[dpy, surface, ret],
+        &mut mem,
+        &mut display,
+    )
+    .unwrap();
+    assert_eq!(
+        display.presentations,
+        before + 1,
+        "the swap carried a frame to the display, so the window has a new one to take"
+    );
+}
+
+/// A GL frame and the 2D layer share one framebuffer on a handset, so whichever drew last is on
+/// top. `eglSwapBuffers` runs after both and must not put the GL frame back over the text.
+#[test]
+fn a_2d_draw_after_a_gl_frame_survives_the_swap() {
+    let (mut mem, mut display) = display_fixture();
+    let mut egl = Egl::new();
+    let mut gl = Gles::new();
+    let dpy = 0x5000;
+    let dib = display.device_bitmap();
+
+    let ret = mem.alloc(4, 4).unwrap();
+    egl.method10(
+        "CreateWindowSurface",
+        dpy,
+        &[dpy, 1, dib, 0, ret],
+        &mut mem,
+        &mut display,
+    )
+    .unwrap();
+    let surface = mem.read_u32(ret).unwrap();
+    let ctx_ret = mem.alloc(4, 4).unwrap();
+    egl.method10(
+        "CreateContext",
+        dpy,
+        &[dpy, 1, 0, 0, ctx_ret],
+        &mut mem,
+        &mut display,
+    )
+    .unwrap();
+    let ctx = mem.read_u32(ctx_ret).unwrap();
+    let ret = mem.alloc(4, 4).unwrap();
+    egl.method10(
+        "MakeCurrent",
+        dpy,
+        &[dpy, surface, surface, ctx, ret],
+        &mut mem,
+        &mut display,
+    )
+    .unwrap();
+
+    // The GL frame: a red clear, which is the pack's background.
+    gl.method(
+        "IGL",
+        "ClearColorx",
+        &[65536, 0, 0, 65536],
+        &mut mem,
+        &mut egl,
+    )
+    .unwrap();
+    gl.method("IGL", "Clear", &[0x4000], &mut mem, &mut egl)
+        .unwrap();
+
+    // The 2D layer: exactly what `IDisplay` does before it paints — the pending GL pixels land
+    // first, then the text is drawn on top of them.
+    egl.flush_pending(&mut mem, &mut display).unwrap();
+    let b = display.device;
+    mem.write_u16(b.px, 0xFFFF).unwrap();
+
+    let ret = mem.alloc(4, 4).unwrap();
+    egl.method10(
+        "SwapBuffers",
+        dpy,
+        &[dpy, surface, ret],
+        &mut mem,
+        &mut display,
+    )
+    .unwrap();
+    assert_eq!(mem.read_u32(ret).unwrap(), 1);
+
+    assert_eq!(
+        mem.read_u16(b.px).unwrap(),
+        0xFFFF,
+        "the glyph the 2D layer drew is still on top of the GL frame"
+    );
+    let below = mem.read_u16(b.px + 4).unwrap();
+    assert_eq!(
+        below & 0xF800,
+        0xF800,
+        "and the GL frame is still there beside it: {below:#06x}"
+    );
+}
+
+/// The same rule one step further: a GL draw *after* the 2D layer owns only the pixels it touched.
+/// A handset's GL window and its display are one surface, so redrawing a corner does not put the
+/// whole frame back over the text that was painted in between.
+#[test]
+fn a_gl_draw_after_the_text_only_owns_the_pixels_it_touched() {
+    let (mut mem, mut display) = display_fixture();
+    let mut egl = Egl::new();
+    let mut gl = Gles::new();
+    let dpy = 0x5000;
+    let dib = display.device_bitmap();
+
+    let ret = mem.alloc(4, 4).unwrap();
+    egl.method10(
+        "CreateWindowSurface",
+        dpy,
+        &[dpy, 1, dib, 0, ret],
+        &mut mem,
+        &mut display,
+    )
+    .unwrap();
+    let surface = mem.read_u32(ret).unwrap();
+    let ctx_ret = mem.alloc(4, 4).unwrap();
+    egl.method10(
+        "CreateContext",
+        dpy,
+        &[dpy, 1, 0, 0, ctx_ret],
+        &mut mem,
+        &mut display,
+    )
+    .unwrap();
+    let ctx = mem.read_u32(ctx_ret).unwrap();
+    let ret = mem.alloc(4, 4).unwrap();
+    egl.method10(
+        "MakeCurrent",
+        dpy,
+        &[dpy, surface, surface, ctx, ret],
+        &mut mem,
+        &mut display,
+    )
+    .unwrap();
+
+    // A red frame, then the 2D layer on top of it.
+    gl.method(
+        "IGL",
+        "ClearColorx",
+        &[65536, 0, 0, 65536],
+        &mut mem,
+        &mut egl,
+    )
+    .unwrap();
+    gl.method("IGL", "Clear", &[0x4000], &mut mem, &mut egl)
+        .unwrap();
+    egl.flush_pending(&mut mem, &mut display).unwrap();
+    let b = display.device;
+    mem.write_u16(b.px, 0xFFFF).unwrap();
+
+    // Then GL draws again, but only a green corner.
+    gl.method(
+        "IGL",
+        "ClearColorx",
+        &[0, 65536, 0, 65536],
+        &mut mem,
+        &mut egl,
+    )
+    .unwrap();
+    gl.method("IGL", "Enable", &[GL_SCISSOR_TEST], &mut mem, &mut egl)
+        .unwrap();
+    gl.method("IGL", "Scissor", &[8, 8, 16, 16], &mut mem, &mut egl)
+        .unwrap();
+    gl.method("IGL", "Clear", &[0x4000], &mut mem, &mut egl)
+        .unwrap();
+
+    let ret = mem.alloc(4, 4).unwrap();
+    egl.method10(
+        "SwapBuffers",
+        dpy,
+        &[dpy, surface, ret],
+        &mut mem,
+        &mut display,
+    )
+    .unwrap();
+    assert_eq!(mem.read_u32(ret).unwrap(), 1);
+
+    assert_eq!(
+        mem.read_u16(b.px).unwrap(),
+        0xFFFF,
+        "the text outside the redrawn corner is untouched"
+    );
+    // The scissor is (8,8,16,16) on a 16x16 surface, so it covers 8x8 pixels. Which rows they land
+    // on depends on the row order the copy flips; what the test is about is that *only* they
+    // change, so count them instead of naming a row.
+    let at = |x: u32, y: u32| -> u32 {
+        let row = b.px as i64 + y as i64 * b.pitch as i64;
+        mem.read_u16((row + x as i64 * 2) as u32).unwrap()
+    };
+    let (mut green, mut red) = (0, 0);
+    for y in 0..16 {
+        for x in 0..16 {
+            let px = at(x, y);
+            let (r, g) = ((px >> 11) & 0x1f, (px >> 5) & 0x3f);
+            if g > 0 && r == 0 {
+                green += 1;
+            } else if r > 0 {
+                red += 1;
+            }
+        }
+    }
+    assert_eq!(green, 8 * 8, "the scissored clear is the only new GL pixels");
+    assert_eq!(
+        red,
+        16 * 16 - 8 * 8,
+        "and the rest of the frame is still the earlier red — the text pixel included, since a          white pixel is one with red in it"
+    );
+}
+
 #[test]
 fn composite_layers_blend_into_the_window_dib() {
     let (mut mem, mut display) = display_fixture();
@@ -2227,8 +2491,9 @@ fn a_paletted_texture_decodes_through_the_palette() {
     let (mut gl, mut egl, _id) = fixture(8, 8);
     let mut mem = Mem::new();
     mem.set_heap(crate::layout::HEAP_BASE, crate::layout::HEAP_LIMIT);
-    // PALETTE4_RGB8: u16 mipmap count, 16 palette entries, then 4-bit indices.
-    let mut data = vec![1u8, 0u8];
+    // PALETTE4_RGB8: 16 palette entries, then 4-bit indices. The mip count lives in
+    // `level`, not in a prefix in the blob.
+    let mut data = Vec::new();
     for _ in 0..16 {
         data.extend([255u8, 0, 0]);
     }
@@ -2266,6 +2531,49 @@ fn a_paletted_texture_decodes_through_the_palette() {
 }
 
 #[test]
+fn a_devil4_shaped_paletted_upload_decodes_without_a_prefix() {
+    let (mut gl, mut egl, _id) = fixture(8, 8);
+    let mut mem = Mem::new();
+    mem.set_heap(crate::layout::HEAP_BASE, crate::layout::HEAP_LIMIT);
+    // Devil4 uploads GL_PALETTE8_RGB5_A1 as 0x10200 bytes for a 256x256 image: exactly
+    // 256 palette entries plus one byte per texel. No mip-count prefix is present — the
+    // count lives in `level`. Reproduce that shape at 4x4.
+    let mut data = vec![0u8; 256 * 2 + 16];
+    data[0..2].copy_from_slice(&0xF801u16.to_le_bytes()); // red, alpha 1
+    let src = mem.alloc(data.len() as u32, 4).unwrap();
+    mem.write_bytes(src, &data).unwrap();
+    let n = mem.alloc(4, 4).unwrap();
+    call(&mut gl, &mut egl, &mut mem, "GenTextures", &[1, n]);
+    let t = mem.read_u32(n).unwrap();
+    call(
+        &mut gl,
+        &mut egl,
+        &mut mem,
+        "BindTexture",
+        &[GL_TEXTURE_2D, t],
+    );
+    call(
+        &mut gl,
+        &mut egl,
+        &mut mem,
+        "CompressedTexImage2D",
+        &[
+            GL_TEXTURE_2D,
+            0,
+            GL_PALETTE8_RGB5_A1_OES,
+            4,
+            4,
+            0,
+            data.len() as u32,
+            src,
+        ],
+    );
+    let tex = gl.textures.get(&t).unwrap();
+    assert!(tex.uploaded, "the image size is exactly the paletted blob");
+    assert_eq!(tex.rgba, vec![255, 0, 0, 255].repeat(16));
+}
+
+#[test]
 fn tex_gen_stores_and_reads_the_object_plane() {
     let mut gl = Gles::new();
     let mut egl = Egl::new();
@@ -2298,8 +2606,8 @@ fn a_4444_paletted_texture_expands_the_palette() {
     let (mut gl, mut egl, _id) = fixture(8, 8);
     let mut mem = Mem::new();
     mem.set_heap(crate::layout::HEAP_BASE, crate::layout::HEAP_LIMIT);
-    // PALETTE4_RGBA4: u16 mipmap count, 16 two-byte entries, then 4-bit indices.
-    let mut data = vec![1u8, 0u8];
+    // PALETTE4_RGBA4: 16 two-byte palette entries, then 4-bit indices.
+    let mut data = Vec::new();
     for _ in 0..16 {
         data.extend([0x0Fu8, 0xF0u8]);
     }
@@ -3223,6 +3531,164 @@ fn get_error_reports_the_first_invalid_enum_until_read() {
     call(&mut gl, &mut egl, &mut mem, "DrawArrays", &[0x9999, 0, 0]);
     assert_eq!(error(&mut gl, &mut egl, &mut mem), GL_INVALID_ENUM);
     assert_eq!(error(&mut gl, &mut egl, &mut mem), GL_NO_ERROR);
+}
+
+/// The BREW face is not the OpenGL spelling: `int GetError(pMe, AEEGLenum *ret)` writes the
+/// error through the pointer and returns the AEE status. A pack that reads the pointer (BioHazard
+/// 4 does, right after `GenTextures`) must see the error there, not just in `r0`.
+#[test]
+fn the_brew_gl_get_error_writes_through_the_pointer() {
+    let (mut gl, mut egl, _id) = fixture(8, 8);
+    let mut mem = Mem::new();
+    mem.set_heap(crate::layout::HEAP_BASE, crate::layout::HEAP_LIMIT);
+    let out = mem.alloc(4, 4).unwrap();
+    mem.write_u32(out, 0xDEAD_BEEF).unwrap();
+    call(&mut gl, &mut egl, &mut mem, "Enable", &[0x1234]);
+    let status = gl
+        .method("IGLES10", "GetError", &[out], &mut mem, &mut egl)
+        .unwrap();
+    assert_eq!(status, 0, "the BREW face returns the AEE status");
+    assert_eq!(mem.read_u32(out).unwrap(), GL_INVALID_ENUM);
+    gl.method("IGLES10", "GetError", &[out], &mut mem, &mut egl)
+        .unwrap();
+    assert_eq!(mem.read_u32(out).unwrap(), GL_NO_ERROR);
+}
+
+/// The explicit-alpha block is DXT3-shaped: eight bytes of 4-bit alphas, then the ATC colour block.
+/// Reading that half as the interpolated layout (endpoints plus 3-bit indices) is what turned the
+/// title's text masks into a checkerboard of holes.
+#[test]
+fn atc_explicit_alpha_reads_the_four_bit_alpha_half() {
+    let mut bytes = [0u8; 16];
+    for i in 0..16u32 {
+        let nibble = (i as u8) & 0xf;
+        let at = i as usize / 2;
+        if i % 2 == 0 {
+            bytes[at] |= nibble;
+        } else {
+            bytes[at] |= nibble << 4;
+        }
+    }
+    // A red ATC colour block: both endpoints 0x7c00 (R=31), every index zero.
+    bytes[8] = 0x00;
+    bytes[9] = 0x7c;
+    bytes[10] = 0x00;
+    bytes[11] = 0x7c;
+    let mut out = vec![0u32; 16];
+    helpers::decode_atc_rgba_explicit(&bytes, 4, 4, &mut out).unwrap();
+    assert_eq!(out[0], 0x00ff_0000, "texel 0 keeps alpha 0");
+    assert_eq!(out[1], 0x11ff_0000, "texel 1 is the high nibble of byte 0");
+    assert_eq!(out[15], 0xffff_0000, "and texel 15 the last nibble");
+}
+
+#[test]
+fn dither_and_multisample_are_switches_rather_than_name_errors() {
+    let (mut gl, mut egl, _id) = fixture(8, 8);
+    let mut mem = Mem::new();
+    for cap in [GL_DITHER, GL_MULTISAMPLE] {
+        call(&mut gl, &mut egl, &mut mem, "Disable", &[cap]);
+        call(&mut gl, &mut egl, &mut mem, "Enable", &[cap]);
+    }
+    assert_eq!(
+        gl.method("IGL", "GetError", &[], &mut mem, &mut egl)
+            .unwrap(),
+        GL_NO_ERROR
+    );
+}
+
+/// `glTexParameterf`/`glTexEnvf`/`glFogf` take a `GLfloat`, so a symbolic constant arrives as its
+/// numeric value, not as the float's bit pattern. Reading the bits made every such call a name
+/// error in packs that spell their state through the float entries.
+#[test]
+fn float_entry_points_take_enum_constants_as_their_numeric_value() {
+    let (mut gl, mut egl, _id) = fixture(8, 8);
+    let mut mem = Mem::new();
+    let error = |gl: &mut Gles, egl: &mut Egl, mem: &mut Mem| {
+        gl.method("IGL", "GetError", &[], mem, egl).unwrap()
+    };
+    call(
+        &mut gl,
+        &mut egl,
+        &mut mem,
+        "TexParameterf",
+        &[GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, bits(GL_LINEAR as f32)],
+    );
+    assert_eq!(error(&mut gl, &mut egl, &mut mem), GL_NO_ERROR);
+    call(
+        &mut gl,
+        &mut egl,
+        &mut mem,
+        "TexEnvf",
+        &[GL_TEXTURE_2D, GL_TEXTURE_ENV_MODE, bits(GL_REPLACE as f32)],
+    );
+    assert_eq!(error(&mut gl, &mut egl, &mut mem), GL_NO_ERROR);
+    call(
+        &mut gl,
+        &mut egl,
+        &mut mem,
+        "Fogf",
+        &[GL_FOG_MODE, bits(GL_EXP2 as f32)],
+    );
+    assert_eq!(error(&mut gl, &mut egl, &mut mem), GL_NO_ERROR);
+}
+
+/// The vector forms take every pname the scalar forms take; the value is one word in memory. The
+/// explicit-alpha anisotropy ratio is a fixed-point number in the fixed vector form.
+#[test]
+fn vector_state_calls_accept_scalar_pnames_and_fixed_anisotropy() {
+    let (mut gl, mut egl, _id) = fixture(8, 8);
+    let mut mem = Mem::new();
+    mem.set_heap(crate::layout::HEAP_BASE, crate::layout::HEAP_LIMIT);
+    let error = |gl: &mut Gles, egl: &mut Egl, mem: &mut Mem| {
+        gl.method("IGL", "GetError", &[], mem, egl).unwrap()
+    };
+    let word = mem.alloc(4, 4).unwrap();
+    mem.write_u32(word, GL_REPLACE).unwrap();
+    call(
+        &mut gl,
+        &mut egl,
+        &mut mem,
+        "TexEnvxv",
+        &[GL_TEXTURE_2D, GL_TEXTURE_ENV_MODE, word],
+    );
+    mem.write_u32(word, 0x0001_0000).unwrap(); // GLfixed 1.0
+    call(&mut gl, &mut egl, &mut mem, "Fogxv", &[GL_FOG_DENSITY, word]);
+    assert_eq!(error(&mut gl, &mut egl, &mut mem), GL_NO_ERROR);
+    mem.write_u32(word, 0x0002_0000).unwrap(); // GLfixed 2.0
+    call(
+        &mut gl,
+        &mut egl,
+        &mut mem,
+        "TexParameterxv",
+        &[GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, word],
+    );
+    assert_eq!(error(&mut gl, &mut egl, &mut mem), GL_NO_ERROR);
+}
+
+#[test]
+fn sample_alpha_caps_are_switches_and_saturate_is_source_only() {
+    let (mut gl, mut egl, _id) = fixture(8, 8);
+    let mut mem = Mem::new();
+    let error = |gl: &mut Gles, egl: &mut Egl, mem: &mut Mem| {
+        gl.method("IGL", "GetError", &[], mem, egl).unwrap()
+    };
+    for cap in [GL_SAMPLE_ALPHA_TO_COVERAGE, GL_SAMPLE_ALPHA_TO_ONE] {
+        call(&mut gl, &mut egl, &mut mem, "Enable", &[cap]);
+        call(&mut gl, &mut egl, &mut mem, "Disable", &[cap]);
+    }
+    assert_eq!(error(&mut gl, &mut egl, &mut mem), GL_NO_ERROR);
+    call(
+        &mut gl,
+        &mut egl,
+        &mut mem,
+        "BlendFunc",
+        &[GL_SRC_ALPHA_SATURATE, GL_SRC_ALPHA_SATURATE],
+    );
+    assert_eq!(
+        error(&mut gl, &mut egl, &mut mem),
+        GL_INVALID_ENUM,
+        "saturate is a source factor; a destination of it is a name error"
+    );
 }
 
 #[test]
@@ -6961,16 +7427,26 @@ fn compressed_sub_image_updates_a_paletted_region() {
         ],
     );
 
-    let mut data = vec![0u8; 58];
-    data[2 + 3..2 + 6].copy_from_slice(&[255, 0, 0]);
-    data[50..58].fill(0x11);
-    let src = mem.alloc(58, 4).unwrap();
+    let mut data = vec![0u8; 16 * 3 + 8];
+    data[3..6].copy_from_slice(&[255, 0, 0]);
+    data[48..56].fill(0x11);
+    let src = mem.alloc(data.len() as u32, 4).unwrap();
     mem.write_bytes(src, &data).unwrap();
     let result = gl
         .method(
             "IGL",
             "CompressedTexSubImage2D",
-            &[GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_PALETTE4_RGB8_OES, 58, src],
+            &[
+                GL_TEXTURE_2D,
+                0,
+                0,
+                0,
+                4,
+                4,
+                GL_PALETTE4_RGB8_OES,
+                data.len() as u32,
+                src,
+            ],
             &mut mem,
             &mut egl,
         )

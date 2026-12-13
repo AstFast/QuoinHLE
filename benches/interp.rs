@@ -171,7 +171,7 @@ fn timed(code: &[u32], thumb: bool, r0_at: usize, return_to: u32, budget: u64) -
 
 /// What one entry into the backend seam costs, at the cadence the HLE loop actually calls it.
 ///
-/// `Runtime` calls `cpu.run` once per `SVC` (`src/runtime/mod.rs:5987` and), so a busy frame
+/// `Runtime` calls `cpu.run` once per `SVC`, so a busy frame
 /// enters here thousands of times with a small remaining budget — the opposite shape from [`timed`],
 /// which hands over 200 M instructions in a single call and therefore cannot see this cost at all.
 /// That is why the throughput table above is not evidence that the seam is free.

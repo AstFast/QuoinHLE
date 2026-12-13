@@ -236,3 +236,48 @@ fn a_stretched_picture_on_a_one_bit_screen_keys_on_white() {
         "under COPY the white pixel is painted over the black one"
     );
 }
+
+#[test]
+fn a_filled_wedge_tests_the_same_points_as_the_angle_form_it_replaced() {
+    // The rasteriser asks this once per pixel, so it is two cross products now. The angle form is the
+    // definition — a bearing inside `[start, start + span]`, in the sweep's own direction — and the
+    // two must agree on every point, up to the rounding of the sin/cos they both go through.
+    let angle_form = |dx: f64, dy: f64, start: f64, span: f64, sign: f64| -> bool {
+        // The definition the rasteriser was written against also counted the centre itself as inside,
+        // because a wedge with a hole in the middle is not a filled figure.
+        if dx == 0.0 && dy == 0.0 {
+            return true;
+        }
+        let bearing = dy.atan2(dx).to_degrees();
+        (bearing - start)
+            .mul_add(sign, 0.0)
+            .rem_euclid(360.0)
+            <= span
+    };
+    let mut checked = 0;
+    for &start in &[-90.0f64, 0.0, 30.0, 45.0, 90.0, 135.0, 180.0, 270.0, 359.0] {
+        for &span in &[10.0f64, 90.0, 179.0, 180.0, 181.0, 270.0, 359.0, 360.0] {
+            let wedge = Wedge::new(start, span, 1.0);
+            let wedge_ccw = Wedge::new(start, span, -1.0);
+            for i in -20..=20 {
+                for j in -20..=20 {
+                    let (dx, dy) = (i as f64 / 7.0, j as f64 / 7.0);
+                    let want = angle_form(dx, dy, start, span, 1.0);
+                    assert_eq!(
+                        wedge.contains(dx, dy),
+                        want,
+                        "start={start} span={span} point=({dx}, {dy})"
+                    );
+                    let want_ccw = angle_form(dx, dy, start, span, -1.0);
+                    assert_eq!(
+                        wedge_ccw.contains(dx, dy),
+                        want_ccw,
+                        "clockwise start={start} span={span} point=({dx}, {dy})"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+    }
+    assert!(checked > 70_000, "the grid really was walked: {checked}");
+}

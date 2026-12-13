@@ -683,12 +683,18 @@ impl Runtime {
     /// `ISHELL_PostEvent` and `ISHELL_SendEvent`, and what the CLI's scripted input uses so that a
     /// session goes through the same one door a real applet's events go through.
     pub fn post_event(&mut self, evt: u32, wp: u32, dwp: u32) {
-        self.queue.push_back(Job::Event {
-            evt,
-            wp,
-            dwp,
-            owner: self.applet,
-        });
+        let owner = self.applet;
+        self.post_event_for(evt, wp, dwp, owner);
+    }
+
+    /// Queue an event for one specific applet rather than for whoever is running now.
+    ///
+    /// A key release belongs to the applet that was handed the press, even if a popup has taken the
+    /// loop in between: the applet under it is suspended, not gone, and giving the release to the
+    /// popup leaves the press's owner believing the key is still down — which turns every later
+    /// press into one the applet swallows.
+    pub fn post_event_for(&mut self, evt: u32, wp: u32, dwp: u32, owner: u32) {
+        self.queue.push_back(Job::Event { evt, wp, dwp, owner });
     }
 
     /// Queue one pointer event — `EVT_POINTER_DOWN`, `_MOVE` or `_UP` — at a screen position.
@@ -711,14 +717,39 @@ impl Runtime {
     /// Queue one key going down: `EVT_KEY_PRESS`, then the first `EVT_KEY` repeat, and start the
     /// device's autorepeat clock for as long as it stays down.
     pub fn post_key_press(&mut self, code: u32) {
-        self.post_event(g::EVT_KEY_PRESS, code, 0);
-        self.post_event(g::EVT_KEY, code, 0);
+        self.post_key_press_with(code, 0);
+    }
+
+    /// The same press with the `KB_*` modifier bits the device reported. The bits travel on the
+    /// press, the initial key event and every repeat; a modifier that is released while the key is
+    /// held is a separate key edge and does not rewrite the held entry.
+    pub fn post_key_press_with(&mut self, code: u32, modifiers: u32) {
+        self.post_event(g::EVT_KEY_PRESS, code, modifiers);
+        self.post_event(g::EVT_KEY, code, modifiers);
         let next = self.clock_ms.saturating_add(self.device.key_repeat_start);
         let owner = self.applet;
         if let Some(held) = self.held.iter_mut().find(|k| k.code == code) {
             held.next = next;
+            held.modifiers = modifiers;
         } else {
-            self.held.push(HeldKey { code, next, owner });
+            self.held.push(HeldKey {
+                code,
+                modifiers,
+                next,
+                owner,
+            });
+        }
+    }
+
+    /// One auto-repeat the window's keyboard produced. It is the same `EVT_KEY` the device would
+    /// send on its own schedule, so the entry in `held` is pushed forward rather than duplicated: a
+    /// keyboard repeating every 30 ms must not also get the device's 100 ms repeats on top.
+    pub fn post_key_repeat_with(&mut self, code: u32, modifiers: u32) {
+        let evt = g::EVT_KEY;
+        self.post_event(evt, code, modifiers | g::KB_AUTOREPEAT);
+        let next = self.clock_ms.saturating_add(self.device.key_repeat_rate);
+        if let Some(held) = self.held.iter_mut().find(|k| k.code == code) {
+            held.next = next;
         }
     }
 
@@ -734,7 +765,20 @@ impl Runtime {
     /// a script either, because every scripted route already pumps between the two. So the release
     /// waits for the next turn.
     pub fn post_key_release(&mut self, code: u32) {
+        self.post_key_release_with(code, 0);
+    }
+
+    /// The same release with the modifier bits the device reported.
+    pub fn post_key_release_with(&mut self, code: u32, modifiers: u32) {
         let running = self.applet;
+        // The applet that was given the press is the one that has to be told it came up. `held`
+        // remembers it; falling back to the running applet only covers a release with no press.
+        let owner = self
+            .held
+            .iter()
+            .find(|k| k.code == code)
+            .map(|k| k.owner)
+            .unwrap_or(running);
         if self.queue.iter().any(|job| {
             matches!(job, Job::Event { evt, wp, owner, .. }
                 if *evt == g::EVT_KEY_PRESS && *wp == code && owned(*owner, running))
@@ -743,10 +787,9 @@ impl Runtime {
             // key in a single batch, and a host that keeps one release per code then tells the applet
             // it went down twice and up once — which leaves a key stuck down in exactly the app this
             // deferral exists for.
-            let owner = self.applet;
-            self.pending_release.push((code, owner));
+            self.pending_release.push((code, owner, modifiers));
         } else {
-            self.post_event(g::EVT_KEY_RELEASE, code, 0);
+            self.post_event_for(g::EVT_KEY_RELEASE, code, modifiers, owner);
         }
         // The keyboard is one device, so a key coming up stops its repeats whoever was holding the
         // applet end: the entry leaves `held` whatever its owner. Attribution still matters, and it
@@ -764,8 +807,12 @@ impl Runtime {
     /// [`Runtime::post_key_release`] — which is what `--key` does explicitly, and what this route
     /// now makes every caller get whether it remembered to pump or not.
     pub fn post_key(&mut self, code: u32) {
-        self.post_key_press(code);
-        self.post_key_release(code);
+        self.post_key_with(code, 0);
+    }
+
+    pub fn post_key_with(&mut self, code: u32, modifiers: u32) {
+        self.post_key_press_with(code, modifiers);
+        self.post_key_release_with(code, modifiers);
     }
 
     /// Run the notify pair stored inside an `AEECallback`, which is both what `IShell::Resume` is
@@ -795,7 +842,15 @@ impl Runtime {
         }
         // The resource controller's wake is not a callback the app wrote either: it is this host's stand
         // for the `AEECallback` the reference record embeds, whose notify is the runtime's own
-        // `IResourceCtl_ObjNotify`. Reading the pair happens inside that hook, not here.
+        // `IResourceCtl_ObjNotify`. Reading the pair happens inside that hook, not here. An OEM
+        // controller keeps its own state, so its wake runs with that state swapped in.
+        if let Some(idx) = self
+            .oem_res_ctl
+            .iter()
+            .position(|(_, state)| state.wake != 0 && pcb == state.wake)
+        {
+            return self.oem_resource_obj_notify(idx);
+        }
         if self.res_ctl.wake != 0 && pcb == self.res_ctl.wake {
             return self.resource_obj_notify();
         }
@@ -1070,7 +1125,7 @@ impl Runtime {
         // A release held back a turn is the fourth thing of this kind, and it is the one this runtime
         // creates itself: the queue was cleared above, so without this the *next* pump finds this list
         // still holding the key, queues its release, and hands that to the applet that is gone.
-        self.pending_release.retain(|(_, owner)| !mine(*owner));
+        self.pending_release.retain(|(_, owner, _)| !mine(*owner));
         // The pad gets the same treatment as the keyboard, and for the same reason: a control held
         // across the close would still be held for whoever runs next.
         for pad in self.pads.iter_mut() {

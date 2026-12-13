@@ -652,6 +652,15 @@ pub const AEEBT_RADIO_OFF: u32 = 0x00000001;
 pub const AEEBT_RADIO_PAGE_SCANNING: u32 = 0x00000020;
 pub const AEEBT_RADIO_PAGING: u32 = 0x00000008;
 pub const AEEBT_RESULT_BASE: u32 = 0x00000000;
+pub const AEEBT_RESULT_SUCCESS: u32 = 0x00000000;
+pub const AEEBT_RESULT_BAD_PARAM: u32 = 0x00000001;
+pub const AEEBT_RESULT_NO_RESOURCE: u32 = 0x00000002;
+pub const AEEBT_RESULT_DB_FULL: u32 = 0x00000003;
+pub const AEEBT_RESULT_ENTRY_EXISTS: u32 = 0x00000004;
+pub const AEEBT_RESULT_ENTRY_NOT_FOUND: u32 = 0x00000005;
+pub const AEEBT_RESULT_UNKNOWN_ERR: u32 = 0x00000006;
+pub const AEEBT_RESULT_INVALID_HANDLE: u32 = 0x00000007;
+pub const AEEBT_RESULT_OUT_OF_MEMORY: u32 = 0x00000008;
 pub const AEEBT_RESULT_OBEX_BASE: u32 = 0x00001000;
 pub const AEEBT_SCU_ADVANCED_AUDIO_DISTRIBUTION: u32 = 0x0000110d;
 pub const AEEBT_SCU_AUDIO_SINK: u32 = 0x0000110b;
@@ -998,7 +1007,15 @@ pub const AEECLSID_BTA2DP: u32 = 0x01061c2c;
 pub const AEECLSID_BTA2DPNotifier: u32 = 0x01061c2d;
 pub const AEECLSID_BTAVRCPTarget: u32 = 0x01063574;
 pub const AEECLSID_BTAudioGateway: u32 = 0x0105aa4c;
+pub const AEECLSID_BTSIOPORT: u32 = 0x01002009;
+pub const AEECLSID_BTSDP: u32 = 0x0100200b;
+pub const AEECLSID_BTAG: u32 = 0x01002016;
 pub const AEECLSID_BTConnection: u32 = 0x01060fd4;
+pub const AEEIID_IBTDiscoverer: u32 = 0x01078e00;
+pub const AEEIID_IBTRadio: u32 = 0x01078dfe;
+pub const AEEIID_IBTMgr1: u32 = 0x01078dfc;
+pub const AEEIID_IBTClassFactory: u32 = 0x0108b589;
+pub const AEECLSID_BTClassFactory: u32 = 0x0108b588;
 pub const AEECLSID_BTMgr: u32 = 0x0105aa4d;
 pub const AEECLSID_BTServiceDiscovery: u32 = 0x01062f7f;
 pub const AEECLSID_BT_NOTIFIER: u32 = 0x0103b62b;
@@ -9747,6 +9764,15 @@ pub static CONST_TABLE: &[ConstRef] = &[
     ConstRef { name: "AEEBT_RADIO_PAGE_SCANNING", value: 0x00000020 },
     ConstRef { name: "AEEBT_RADIO_PAGING", value: 0x00000008 },
     ConstRef { name: "AEEBT_RESULT_BASE", value: 0x00000000 },
+    ConstRef { name: "AEEBT_RESULT_SUCCESS", value: 0x00000000 },
+    ConstRef { name: "AEEBT_RESULT_BAD_PARAM", value: 0x00000001 },
+    ConstRef { name: "AEEBT_RESULT_NO_RESOURCE", value: 0x00000002 },
+    ConstRef { name: "AEEBT_RESULT_DB_FULL", value: 0x00000003 },
+    ConstRef { name: "AEEBT_RESULT_ENTRY_EXISTS", value: 0x00000004 },
+    ConstRef { name: "AEEBT_RESULT_ENTRY_NOT_FOUND", value: 0x00000005 },
+    ConstRef { name: "AEEBT_RESULT_UNKNOWN_ERR", value: 0x00000006 },
+    ConstRef { name: "AEEBT_RESULT_INVALID_HANDLE", value: 0x00000007 },
+    ConstRef { name: "AEEBT_RESULT_OUT_OF_MEMORY", value: 0x00000008 },
     ConstRef { name: "AEEBT_RESULT_OBEX_BASE", value: 0x00001000 },
     ConstRef { name: "AEEBT_SCU_ADVANCED_AUDIO_DISTRIBUTION", value: 0x0000110d },
     ConstRef { name: "AEEBT_SCU_AUDIO_SINK", value: 0x0000110b },
@@ -10093,7 +10119,15 @@ pub static CONST_TABLE: &[ConstRef] = &[
     ConstRef { name: "AEECLSID_BTA2DPNotifier", value: 0x01061c2d },
     ConstRef { name: "AEECLSID_BTAVRCPTarget", value: 0x01063574 },
     ConstRef { name: "AEECLSID_BTAudioGateway", value: 0x0105aa4c },
+    ConstRef { name: "AEECLSID_BTSIOPORT", value: 0x01002009 },
+    ConstRef { name: "AEECLSID_BTSDP", value: 0x0100200b },
+    ConstRef { name: "AEECLSID_BTAG", value: 0x01002016 },
     ConstRef { name: "AEECLSID_BTConnection", value: 0x01060fd4 },
+    ConstRef { name: "AEEIID_IBTDiscoverer", value: 0x01078e00 },
+    ConstRef { name: "AEEIID_IBTRadio", value: 0x01078dfe },
+    ConstRef { name: "AEEIID_IBTMgr1", value: 0x01078dfc },
+    ConstRef { name: "AEEIID_IBTClassFactory", value: 0x0108b589 },
+    ConstRef { name: "AEECLSID_BTClassFactory", value: 0x0108b588 },
     ConstRef { name: "AEECLSID_BTMgr", value: 0x0105aa4d },
     ConstRef { name: "AEECLSID_BTServiceDiscovery", value: 0x01062f7f },
     ConstRef { name: "AEECLSID_BT_NOTIFIER", value: 0x0103b62b },

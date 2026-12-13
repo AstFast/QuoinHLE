@@ -13,7 +13,8 @@
 //!   "version": "1.2",
 //!   "platform": "classic-1.2.3",
 //!   "carrier": "ktf",
-//!   "convertbmp": "pixels"
+//!   "convertbmp": "pixels",
+//!   "color_depth": 32
 //! }
 //! ```
 //!
@@ -42,6 +43,10 @@
 //! They are kept as text here on purpose: this file's job is to read a declaration, and whether a
 //! name exists is decided by [`crate::spec`], where the error can say which names do. A declaration
 //! naming nothing keeps the default generation, which is the machine this host already is.
+//!
+//! `color_depth` (16 or 32) names what `AEEDeviceInfo::nColorDepth` answers while this pack runs,
+//! when the profile's own answer sends it down a drawing path that does not fit this host. It is an
+//! advertised number, not a frame format: the screen keeps whatever depth the profile backs.
 
 use std::path::Path;
 
@@ -81,6 +86,13 @@ pub struct Compat {
     pub platform: Option<String>,
     /// The operator extension set the pack expects, as written. `None` keeps the default.
     pub carrier: Option<String>,
+    /// The colour depth the pack expects the handset to answer, when it is not the profile's own.
+    ///
+    /// A pack can take a different drawing path for a 16-bit and a 32-bit answer — one that
+    /// composites tiles into an off-screen surface, for instance — and the wrong one is a picture of
+    /// magenta margins instead of a map. Naming the answer here is the declaration the sidecar exists
+    /// for: data about one pack, not a branch in the guest's blitter.
+    pub color_depth: Option<u16>,
 }
 
 impl Default for Compat {
@@ -91,6 +103,7 @@ impl Default for Compat {
             slack_fill: SlackFill::Keep,
             platform: None,
             carrier: None,
+            color_depth: None,
         }
     }
 }
@@ -125,6 +138,7 @@ pub fn parse(text: &str) -> Result<Compat, String> {
             "slack_fill",
             "platform",
             "carrier",
+            "color_depth",
             "_note",
         ],
     )?;
@@ -197,12 +211,25 @@ pub fn parse(text: &str) -> Result<Compat, String> {
     };
     let platform = name("platform")?;
     let carrier = name("carrier")?;
+    let color_depth = match map.get("color_depth") {
+        None => None,
+        Some(v) => match v.as_u64() {
+            Some(depth @ (16 | 32)) => Some(depth as u16),
+            Some(other) => {
+                return Err(format!(
+                    "\"color_depth\" is {other}; expected 16 or 32"
+                ))
+            }
+            None => return Err(format!("\"color_depth\" is {}", v.kind())),
+        },
+    };
     Ok(Compat {
         convertbmp,
         scope,
         slack_fill,
         platform,
         carrier,
+        color_depth,
     })
 }
 
@@ -251,6 +278,23 @@ mod tests {
                 ..Compat::default()
             }
         );
+    }
+
+    #[test]
+    fn a_declared_colour_depth_is_read_and_checked() {
+        assert_eq!(
+            parse(r#"{"version":"1.2","color_depth":32}"#)
+                .unwrap()
+                .color_depth,
+            Some(32)
+        );
+        assert_eq!(parse(r#"{"version":"1.2"}"#).unwrap().color_depth, None);
+        // A depth no screen backs is refused where the message can name both real answers, rather
+        // than reaching a blitter that would silently draw in the profile's format anyway.
+        let refused = parse(r#"{"version":"1.2","color_depth":24}"#).unwrap_err();
+        assert!(refused.contains("16 or 32"), "{refused}");
+        let wrong_kind = parse(r#"{"version":"1.2","color_depth":"32"}"#).unwrap_err();
+        assert!(wrong_kind.contains("color_depth"), "{wrong_kind}");
     }
 
     #[test]

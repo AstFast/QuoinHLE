@@ -66,7 +66,7 @@ pub fn install(rt: &mut Runtime, keep: &[u32]) {
         .copied()
         .filter(|id| !keep.contains(id))
         .collect();
-    if missing.is_empty() {
+    if missing.is_empty() && rt.font_class_px.is_empty() && rt.font_advance_px.is_none() {
         return;
     }
     // The italic designators are copies of the upright face and need no source font. When every
@@ -77,7 +77,18 @@ pub fn install(rt: &mut Runtime, keep: &[u32]) {
             *id,
             g::AEE_FONT_NORMAL | g::AEE_FONT_BOLD | g::AEE_FONT_LARGE
         )
-    });
+    }) || !rt.font_class_px.is_empty()
+        || rt.font_advance_px.is_some();
+    // A caller-named advance narrows every face this install produces, bitmap and step together.
+    // It is read once: the closure runs while the display and the class table are being written,
+    // and a borrow of `rt` held across those writes would not compile for good reason.
+    let advance_px = rt.font_advance_px;
+    let condense = |face: Arc<bbf::Bbf>| -> Arc<bbf::Bbf> {
+        match advance_px {
+            Some(px) => face.condensed(px).map(Arc::new).unwrap_or(face),
+            None => face,
+        }
+    };
     if !needs_source {
         install_derived(rt, &missing);
         return;
@@ -109,7 +120,7 @@ pub fn install(rt: &mut Runtime, keep: &[u32]) {
             continue;
         }
         let normal_size = rt.device.font_normal;
-        let normal = match wide_face_from(&path, &data, normal_size) {
+        let normal = match wide_face_from(&path, &data, normal_size).map(&condense) {
             Ok(face) => face,
             Err(error) => {
                 why.push(error);
@@ -122,7 +133,7 @@ pub fn install(rt: &mut Runtime, keep: &[u32]) {
         }
         let large_size = rt.device.font_large;
         let large = if wants_large {
-            match wide_face_from(&path, &data, large_size) {
+            match wide_face_from(&path, &data, large_size).map(&condense) {
                 Ok(face) => face,
                 Err(error) => {
                     rt.display.note(format!(
@@ -153,6 +164,36 @@ pub fn install(rt: &mut Runtime, keep: &[u32]) {
             rt.display.install_face(g::AEE_FONT_BOLD, base.emboldened());
         }
         install_derived(rt, &missing);
+        // A caller may name a cell for any of the eleven BREWFONTS classes. The normal cell is
+        // reused; every other size is rasterized from the same source. A size that cannot be drawn
+        // leaves the class on its `FONT_FACES` row rather than being answered with a smaller face.
+        let class_px: Vec<(u32, u16)> = rt
+            .font_class_px
+            .iter()
+            .map(|(cls, px)| (*cls, *px))
+            .collect();
+        for (cls, px) in class_px {
+            if px == 0 {
+                continue;
+            }
+            let face = if px == normal_size {
+                Some(Arc::clone(&normal))
+            } else {
+                wide_face_from(&path, &data, px)
+                    .ok()
+                    .filter(|face| face_has_wide_scripts(face))
+                    .map(&condense)
+            };
+            match face {
+                Some(face) => {
+                    rt.font_class_faces.insert(cls, Face::Bbf(face));
+                }
+                None => rt.display.note(format!(
+                    "no {px}-pixel face for font class {cls:#010x}; its row uses the nearest \
+                     designator"
+                )),
+            }
+        }
         // The carrier's family names a cell per class. A size the designator faces already have is
         // reused; the rest are rasterized. A size the source cannot draw is left to the
         // nearest-designator rows in `FONT_FACES`.
@@ -166,6 +207,7 @@ pub fn install(rt: &mut Runtime, keep: &[u32]) {
             wide_face_from(&path, &data, size)
                 .ok()
                 .filter(|face| face_has_wide_scripts(face))
+                .map(&condense)
         };
         let face12 = sized_face(12);
         let face16 = sized_face(16);

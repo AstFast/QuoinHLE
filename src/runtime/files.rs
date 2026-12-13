@@ -1505,16 +1505,16 @@ impl Runtime {
     }
 
     pub(crate) fn resource_status_notify(&mut self) -> Result<(), Error> {
+        let status = self.res_ctl.status();
+        self.resource_status_notify_if(status)
+    }
+
+    /// As [`Runtime::resource_status_notify`], but tests the mask against the states the caller says
+    /// the change touched rather than the one the record reports now. The OEM controller's
+    /// registration is persistent and fires on leaving a watched state as well as entering one.
+    pub(crate) fn resource_status_notify_if(&mut self, status: u32) -> Result<(), Error> {
         let (mask, pcb) = self.res_ctl.notify;
-        if pcb == 0 {
-            return Ok(());
-        }
-        let status = if self.res_ctl.held {
-            g::RESCTL_STATUS_ACQUIRED
-        } else {
-            g::RESCTL_STATUS_FREE
-        };
-        if mask & status == 0 {
+        if pcb == 0 || mask & status == 0 {
             return Ok(());
         }
         if self.res_ctl.wake == 0 {
@@ -1524,9 +1524,45 @@ impl Runtime {
         Ok(())
     }
 
+    /// The wake behind an OEM controller, with that controller's state swapped in for the call.
+    pub(crate) fn oem_resource_obj_notify(&mut self, idx: usize) -> Result<(), Error> {
+        let key = self.oem_res_ctl[idx].0;
+        let mut state = std::mem::take(&mut self.oem_res_ctl[idx].1);
+        std::mem::swap(&mut state, &mut self.res_ctl);
+        self.oem_res_ctl[idx].1 = state; // park the state the wake interrupted
+        let previous = self.oem_res_ctl_active;
+        self.oem_res_ctl_active = Some(idx);
+        let out = self.resource_obj_notify();
+        self.oem_res_ctl_active = previous;
+        // The callback may have released the controller that armed this wake. That path already
+        // put the parked state back and removed the entry, so the address is what is looked up —
+        // holding the index from before the call would read whatever moved into its slot.
+        self.restore_oem_state(key);
+        out
+    }
+
+    /// Put an OEM controller's parked state back after its guest code returned.
+    ///
+    /// A controller released from inside its own callback is gone from `oem_res_ctl` by now, and
+    /// [`Runtime::resource_ctl_died`] has already restored what the entry held. Finding nothing is
+    /// therefore a completed restore, not an error.
+    pub(crate) fn restore_oem_state(&mut self, key: u32) {
+        let Some(at) = self.oem_res_ctl.iter().position(|(obj, _)| *obj == key) else {
+            return;
+        };
+        let mut parked = std::mem::take(&mut self.oem_res_ctl[at].1);
+        std::mem::swap(&mut parked, &mut self.res_ctl);
+        self.oem_res_ctl[at].1 = parked;
+    }
+
     pub(crate) fn resource_obj_notify(&mut self) -> Result<(), Error> {
         let pcb = self.res_ctl.notify.1;
-        self.res_ctl.notify = (0, 0);
+        // The sound controller's registration is one-shot, as its manual says. The au 3D
+        // controller's is not: the pack registers once and expects a callback for each move of the
+        // state word, re-arming only when it changes what it is watching (its teardown does).
+        if !self.res_ctl.user_base {
+            self.res_ctl.notify = (0, 0);
+        }
         if pcb == 0 {
             return Ok(());
         }
@@ -1548,7 +1584,22 @@ impl Runtime {
         // release is where that entry goes, or a rebuilt controller of the same class would find the
         // previous one's status waiting for it.
         if let Some(idx) = self.oem_res_ctl.iter().position(|(obj, _)| *obj == addr) {
-            self.oem_res_ctl.remove(idx);
+            // While this controller's own wake runs, `res_ctl` holds *its* state and the entry
+            // holds the one that was current before. Put that one back before the entry goes, or
+            // the frame that is still unwinding would find the released controller's state hot.
+            if self.oem_res_ctl_active == Some(idx) {
+                let mut dead = self.oem_res_ctl.remove(idx).1;
+                std::mem::swap(&mut dead, &mut self.res_ctl);
+                self.oem_res_ctl_active = None;
+                if dead.wake != 0 {
+                    self.dispatcher.forget(dead.wake);
+                }
+                return Ok(());
+            }
+            let state = self.oem_res_ctl.remove(idx).1;
+            if state.wake != 0 {
+                self.dispatcher.forget(state.wake);
+            }
             return Ok(());
         }
         if self.resource_ctl == 0 || addr != self.resource_ctl {

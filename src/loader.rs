@@ -67,8 +67,7 @@ pub fn plausibly_arm(word: u32) -> bool {
 }
 
 /// What [`load`] would answer about these bytes **before it touches an address**, or `None` when it
-/// would go ahead.
-///
+/// would go ahead.///
 /// This is the load-time refusals pulled out into one public function so a caller that has to *describe*
 /// an image — `crate::probe`, which never builds a machine — cannot grow its own copy of the rules and
 /// quietly drift from them. `load` below calls it, so the two answers are the same answer by
@@ -156,6 +155,8 @@ pub fn load_at(
     })
 }
 
+/// The offset the header's entry trampoline branches to.
+const ENTRY: usize = 0x10;
 const IMAGE: usize = 0x18;
 const REFOFF: usize = 0x1c;
 /// How far the fixup stream sits inside the reference area. Everything before it is the table of
@@ -196,12 +197,70 @@ pub fn relocation(image: &[u8]) -> Option<Relocation> {
     })
 }
 
+/// The entry offset a `BREW` header declares, and where the two words above it branch to.
+///
+/// Measured on all 212 headered modules in the sample set: word 0 is `b <entry>` and word 1 is
+/// `b <entry + 8>`, with `entry` the word at `0x10` — 212 of 212, no exceptions. ARM reads the PC as
+/// the instruction's address plus eight, which is where the `+ 8` comes from; the first version of this
+/// note forgot it and the two offsets looked like `entry` and `entry + 4`.
+///
+/// That makes the trampoline a check of the header rather than a decoration: a file whose branches do
+/// not land where its header says is not the image that header describes, which is what a truncated or
+/// partly-overwritten module looks like from the outside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Trampoline {
+    /// The offset the header declares.
+    pub entry: u32,
+    /// Where the first instruction branches, as an offset in the file.
+    pub first: Option<u32>,
+    /// Where the second instruction branches.
+    pub second: Option<u32>,
+}
+
+impl Trampoline {
+    /// Whether both branches land where the header says the entry points are.
+    pub fn lands_on_entry(&self) -> bool {
+        self.first == Some(self.entry) && self.second == Some(self.entry.wrapping_add(8))
+    }
+}
+
+/// The header's entry word (`0x10`) and the two branches above it, or `None` for a flat image.
+pub fn entry_trampoline(image: &[u8]) -> Option<Trampoline> {
+    if image.get(0x08..0x0c) != Some(b"BREW") {
+        return None;
+    }
+    Some(Trampoline {
+        entry: word_at(image, ENTRY)?,
+        first: word_at(image, 0).and_then(|w| branch_target(w, 0)),
+        second: word_at(image, 4).and_then(|w| branch_target(w, 4)),
+    })
+}
+
+/// The word at `off`, or `None` when the file ends before it.
+fn word_at(image: &[u8], off: usize) -> Option<u32> {
+    image
+        .get(off..off + 4)
+        .and_then(|b| <[u8; 4]>::try_from(b).ok())
+        .map(u32::from_le_bytes)
+}
+
+/// Where an ARM `b` at file offset `at` lands, as an offset in the same file.
+fn branch_target(word: u32, at: u32) -> Option<u32> {
+    if word >> 24 != 0xea {
+        return None;
+    }
+    let mut imm = (word & 0x00ff_ffff) as i32;
+    if imm & 0x0080_0000 != 0 {
+        imm -= 0x0100_0000;
+    }
+    Some(at.wrapping_add(8).wrapping_add((imm * 4) as u32))
+}
+
 /// Whether the header's own range lands inside the bytes there are — **the same test `writable_area`
 /// applies**, including the part of it that ignores `image`: the bound is on the reference area's own
 /// offsets, not on the base-relative address. `false` is the loader's verdict that the header is not
 /// describing this file.
-pub fn relocation_describes(r: &Relocation, len: usize) -> bool {
-    r.ref_size != 0
+pub fn relocation_describes(r: &Relocation, len: usize) -> bool {    r.ref_size != 0
         && r.ref_off
             .checked_add(r.fixup_off)
             .and_then(|a| a.checked_add(r.ref_size))

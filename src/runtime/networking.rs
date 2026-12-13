@@ -7,6 +7,15 @@
 use super::*;
 
 impl Runtime {
+    /// Keep the socket layer's "internal" bit in step with the wireless mode. The window decides the
+    /// mode; the manager answers it; the core only copies the answer before a socket is touched.
+    fn sync_net_internal(&mut self) {
+        let internal = self.radio.internal_network();
+        if self.host_sockets.internal() != internal {
+            self.host_sockets.set_internal(internal);
+        }
+    }
+
     /// `INetUtils` — the network-utilities object, `AEECLSID_NETUTILS` / `AEEIID_INETUTILS`.
     ///
     /// Four slots and three are about **Packet Data Profiles**: "the configured Packet
@@ -120,6 +129,7 @@ impl Runtime {
         label: &str,
         name: &str,
     ) -> Result<u32, Error> {
+        self.sync_net_internal();
         let unimplemented = || HleError::Unimplemented {
             id,
             label: label.to_string(),
@@ -689,6 +699,7 @@ impl Runtime {
         label: &str,
         name: &str,
     ) -> Result<u32, Error> {
+        self.sync_net_internal();
         let unimplemented = || HleError::Unimplemented {
             id,
             label: label.to_string(),

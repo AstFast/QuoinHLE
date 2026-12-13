@@ -264,6 +264,7 @@ fn a_frame_of_two_taps_is_posted_in_the_order_it_was_collected() {
             Queued::Key {
                 code: g::AVK_SOFT1,
                 down: true,
+                modifiers: 0,
             },
             Queued::Contact {
                 event: g::EVT_POINTER_DOWN,
@@ -273,10 +274,12 @@ fn a_frame_of_two_taps_is_posted_in_the_order_it_was_collected() {
             Queued::Key {
                 code: g::AVK_SOFT1,
                 down: false,
+                modifiers: 0,
             },
             Queued::Key {
                 code: g::AVK_SOFT2,
                 down: true,
+                modifiers: 0,
             },
         ],
     )
@@ -304,7 +307,7 @@ fn a_frame_of_two_taps_is_posted_in_the_order_it_was_collected() {
     assert_eq!(
         rt.pending_release
             .iter()
-            .map(|(code, _)| *code)
+            .map(|(code, _, _)| *code)
             .collect::<Vec<_>>(),
         vec![g::AVK_SOFT1],
         "and A's release is still owed, because its press had not been handed over yet"
@@ -445,14 +448,14 @@ fn speed_moves_the_gate_not_the_slice() {
 /// One budgeted JIT run has **exactly one exit, the instruction count; there is no wall-clock exit**.
 ///
 /// `session::pace` only decides "when does a turn open" and "how many virtual milliseconds a turn
-/// simulates"; once inside a turn, the loop in `Cpu::run_jit` (`src/cpu/jit.rs:367-533`) returns
+/// simulates"; once inside a turn, the loop in `Cpu::run_jit` returns
 /// `Budget` only when `steps >= limit`, and coming back into Rust every 65536 instructions serves
 /// solely to synchronise state and sample the cancel bit — it never compares an `Instant`.
-/// `Runtime::run_bounded` moreover restarts its allowance at every HLE trap
-/// (`src/runtime/mod.rs:5114`). So `GAME_STEP_LIMIT` (32 M) / `GAME_STEP_CEILING` (1 G) become,
+/// `Runtime::run_bounded` moreover restarts its allowance at every HLE trap.
+/// So `GAME_STEP_LIMIT` (32 M) / `GAME_STEP_CEILING` (1 G) become,
 /// verbatim, the wall-clock time the worker is monopolised: at the interpreter's measured
 /// 60–86 M instr/s that is 0.4 s to 17 s, while the window's `FPS --` threshold is only 250 ms
-/// (`src/egui_window.rs:82`).
+/// (the window's FPS badge).
 ///
 /// The program here is a hand-written `b .` and reads no sample set: what is asserted is the semantics
 /// "the return happens exactly at the instruction budget", which depends neither on machine speed nor
@@ -862,4 +865,38 @@ fn a_default_status_does_not_claim_a_clock_rate() {
         None,
         "deterministic stepping by default: QUOIN_STATS shows no clock line, and the HUD matches the old text verbatim"
     );
+}
+
+/// A run with no sound has nothing to stream, and the report says exactly that rather than leaving the
+/// two numbers to be inferred from silence in a log.
+#[test]
+fn a_silent_run_reports_no_streams_and_no_underruns() {
+    let guest = Guest::start(Runtime::new(), Sound::Silent, None);
+    let finished = guest.finish();
+    assert_eq!(finished.streamed, 0, "nothing played, so nothing streamed");
+    assert_eq!(finished.underruns, 0, "and nothing ran dry");
+}
+
+/// The host's device drains this ring, so it has to hand back exactly what the worker rendered,
+/// count a short pull as an underrun, and drop (not block) when the device is not keeping up.
+#[test]
+fn the_pcm_ring_round_trips_and_counts_both_ends() {
+    let pcm = crate::session::Pcm::new(8_000, 1);
+    assert_eq!(pcm.rate(), 8_000);
+    let input: Vec<f32> = (0..4_000).map(|i| i as f32).collect();
+    assert_eq!(pcm.push(&input), input.len());
+    let mut out = vec![0.0f32; input.len()];
+    assert_eq!(pcm.pull(&mut out), input.len());
+    assert_eq!(out, input);
+    assert_eq!(pcm.underruns(), 0);
+
+    let mut short = vec![1.0f32; 16];
+    assert_eq!(pcm.pull(&mut short), 0);
+    assert_eq!(short, vec![0.0f32; 16], "an empty ring answers silence");
+    assert_eq!(pcm.underruns(), 1);
+
+    let over = vec![0.5f32; 100_000];
+    let pushed = pcm.push(&over);
+    assert!(pushed < over.len(), "a full ring drops rather than blocks");
+    assert_eq!(pcm.overruns(), (over.len() - pushed) as u64);
 }

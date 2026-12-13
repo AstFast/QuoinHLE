@@ -34,8 +34,6 @@ pub mod device;
 pub mod device_file;
 pub mod disasm;
 pub mod display;
-#[cfg(feature = "ui")]
-pub mod egui_window;
 pub mod encoding;
 pub mod file;
 pub mod firmware;
@@ -54,10 +52,6 @@ pub mod library;
 pub mod loader;
 pub mod locale;
 pub mod makebbf;
-#[cfg(feature = "ui")]
-pub mod manager;
-#[cfg(feature = "ui")]
-pub mod manager_data;
 pub mod mem;
 #[cfg_attr(target_arch = "wasm32", path = "net_stub.rs")]
 pub mod net;
@@ -88,6 +82,12 @@ pub mod store;
 pub mod symbol;
 pub mod systemfont;
 pub mod tls;
+
+/// The house rules that are checked rather than described. See [`test/comments.rs`].
+#[cfg(test)]
+#[path = "test/comments.rs"]
+mod comments;
+
 pub mod virtual_lib;
 pub mod web;
 pub mod widget;
@@ -152,4 +152,16 @@ pub mod layout {
     pub const STACK_RESERVE: u32 = 0x0000_1000;
     /// Returned to the dispatcher when the guest branches here instead of a real stub.
     pub const HALT: u32 = 0x0fff_fff0;
+}
+
+/// The host-facing seam of the WebAssembly backend, re-exported so a host (the browser entry)
+/// implements it without depending on Rynarmic itself. Present only with `jit-wasm`; the desktop
+/// build never names these types, which is what keeps that feature optional.
+#[cfg(feature = "jit-wasm")]
+pub mod wasm {
+    pub use rynarmic::backend::wasm::layout::MemoryWords;
+    pub use rynarmic::backend::wasm::{
+        CompileTicket, Compiled, SideExit, WasmInstance, WasmLayout, WasmRuntime,
+        WasmRuntimeError, WasmWindow, WindowSpec,
+    };
 }

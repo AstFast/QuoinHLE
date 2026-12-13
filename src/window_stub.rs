@@ -12,7 +12,7 @@
 //! - `main.rs` shapes a run around `window::show` unconditionally. Absent, every one of those lines
 //!   would need a `cfg`, and `--window raw` would become a hole in the command line rather than an
 //!   answer to it.
-//! - `crate::window` is linked from other modules' documentation (`egui_window`, `handset`), and a
+//! - `crate::window` is linked from other modules' documentation (`handset`), and a
 //!   doc link to a module that does not exist on this target is a broken link.
 //!
 //! So the door stays where it is and what is behind it says what is true. **This is the shape a

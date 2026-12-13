@@ -1,5 +1,5 @@
 use crate::socket::Pipe::{Accept, Datagrams, Ring};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
@@ -328,7 +328,16 @@ pub struct Manager {
     /// The clock at the last [`Manager::clear_traffic`], for the same reason the report carries it.
     cleared_at: Option<u64>,
     policy: Policy,
+    /// "Internal": guest sockets talk to the machine's own loopback only, which is what lets two
+    /// QuoinHLE instances on one computer meet. Nothing is sent to the LAN or the internet.
+    internal: bool,
     traffic: Traffic,
+    /// Listener slots that own a real loopback listener, and their accepted-but-not-yet-taken
+    /// streams. Only `internal` runs create these.
+    #[cfg(not(target_arch = "wasm32"))]
+    listeners: HashMap<usize, std::net::TcpListener>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending: HashMap<usize, VecDeque<std::net::TcpStream>>,
 }
 
 /// One host connection, non-blocking, behind a model slot.
@@ -463,7 +472,12 @@ impl Manager {
             bytes: HashMap::new(),
             cleared_at: None,
             policy: Policy::default(),
+            internal: false,
             traffic: Traffic::default(),
+            #[cfg(not(target_arch = "wasm32"))]
+            listeners: HashMap::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pending: HashMap::new(),
         }
     }
 
@@ -636,6 +650,17 @@ impl Manager {
             return Done::refused(EFAULT);
         }
         if port == 0 {
+            if self.internal && snapshot.family == FAMILY_INET && snapshot.protocol == 0 {
+                // The real listener chooses the port in `listen`; a model port here would be a
+                // number the machine's own stack never heard of.
+                let mut record = self.take(slot);
+                record.family = FAMILY_INET;
+                record.addr = addr;
+                record.port = 0;
+                record.flags |= 2;
+                self.put(slot, record);
+                return Done::ok();
+            }
             let candidate = self.next_bind_port(snapshot.protocol);
             let mut record = self.take(slot);
             record.family = FAMILY_INET;
@@ -693,6 +718,26 @@ impl Manager {
             record.last_error = EISCONN;
             Done::refused(EISCONN)
         } else {
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.internal && record.family == FAMILY_INET {
+                // The OS loopback is the internal network: a port bound here is reachable from any
+                // QuoinHLE instance on this machine, and from nothing else.
+                let host_port = record.port;
+                match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, host_port)) {
+                    Ok(listener) if listener.set_nonblocking(true).is_ok() => {
+                        if let Ok(actual) = listener.local_addr() {
+                            record.port = actual.port();
+                        }
+                        self.listeners.insert(slot, listener);
+                        self.pending.entry(slot).or_default();
+                    }
+                    _ => {
+                        record.last_error = EADDRINUSE;
+                        self.put(slot, record);
+                        return Done::refused(EADDRINUSE);
+                    }
+                }
+            }
             record.pipe = Accept {
                 backlog: if backlog > ACCEPT_MAX as i32 {
                     ACCEPT_MAX
@@ -739,6 +784,14 @@ impl Manager {
             if let Some(reply) = self.routes.reply_for(addr, port) {
                 return self.connect_script(slot, port, addr, reply);
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.internal && family == FAMILY_INET {
+            // "Internal" means the machine's own loopback, whatever address the guest named: a pack
+            // that dials 10.0.0.5:7000 reaches another QuoinHLE instance that listens on that port.
+            let target =
+                SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), port);
+            return self.connect_internal(slot, port, addr, target);
         }
         if self.policy.real && family == FAMILY_INET {
             return self.connect_real(slot, port, addr);
@@ -840,6 +893,15 @@ impl Manager {
             self.touch(slot, EFAULT);
             return Accept2::Refused(Done::refused(EFAULT));
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.listeners.contains_key(&slot) {
+            self.pump_listener(slot);
+            if let Some(stream) = self.pending.get_mut(&slot).and_then(|queue| queue.pop_front()) {
+                return Accept2::Taken(self.adopt_stream(stream));
+            }
+            self.touch(slot, EWOULDBLOCK);
+            return Accept2::Blocked(Done::blocked(EWOULDBLOCK));
+        }
         let record = self.record(slot).expect("live");
         if record.flags & 1 == 0 {
             self.touch(slot, EBADF);
@@ -874,7 +936,16 @@ impl Manager {
         Accept2::Taken(server)
     }
 
-    pub fn is_readable(&self, slot: usize) -> u32 {
+    pub fn is_readable(&mut self, slot: usize) -> u32 {
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.listeners.contains_key(&slot) {
+            self.pump_listener(slot);
+            return if self.pending.get(&slot).is_some_and(|queue| !queue.is_empty()) {
+                0
+            } else {
+                EWOULDBLOCK
+            };
+        }
         if self.script.contains_key(&slot) {
             // Data or an end of stream: both are "there is something to read", and the read itself
             // says which (a zero-length answer is the stream's end).
@@ -1377,6 +1448,11 @@ impl Manager {
     }
 
     pub fn close(&mut self, slot: usize) -> Done {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.listeners.remove(&slot);
+            self.pending.remove(&slot);
+        }
         // The host connection goes first: the record path below is what the ABI sees, and it must not
         // report a socket as closed while the descriptor is still open.
         #[cfg(not(target_arch = "wasm32"))]
@@ -1643,6 +1719,15 @@ impl Manager {
         out
     }
 
+    /// Whether guest sockets stay on the machine's own loopback.
+    pub fn internal(&self) -> bool {
+        self.internal
+    }
+
+    pub fn set_internal(&mut self, on: bool) {
+        self.internal = on;
+    }
+
     pub fn policy(&self) -> Policy {
         self.policy
     }
@@ -1759,6 +1844,72 @@ impl Manager {
         self.traffic.connects += 1;
         Ok(Connected {
             // A real connection has no loopback server end to name.
+            server: usize::MAX,
+            done,
+        })
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn pump_listener(&mut self, slot: usize) {
+        let Some(listener) = self.listeners.remove(&slot) else {
+            return;
+        };
+        loop {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    let _ = stream.set_nonblocking(true);
+                    self.pending.entry(slot).or_default().push_back(stream);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                Err(_) => break,
+            }
+        }
+        self.listeners.insert(slot, listener);
+    }
+
+    /// Turn an accepted loopback stream into a model slot, so the rest of the socket ABI reads it
+    /// exactly like a connection that came from the emulated loopback.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn adopt_stream(&mut self, stream: std::net::TcpStream) -> usize {
+        let slot = self.slots.len();
+        self.slots.push(Some(Record {
+            flags: 1,
+            family: FAMILY_INET,
+            protocol: 0,
+            ..Record::default()
+        }));
+        self.order.insert(0, slot);
+        self.real.insert(
+            slot,
+            Real {
+                socket: socket2::Socket::from(stream),
+                error: 0,
+                dgram: false,
+            },
+        );
+        self.bytes.insert(slot, (0, 0));
+        slot
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn connect_internal(
+        &mut self,
+        slot: usize,
+        port: u16,
+        addr: u32,
+        target: SocketAddr,
+    ) -> Result<Connected, Done> {
+        let done = self.real_tcp_connect(slot, target);
+        if done.ret < 0 {
+            return Err(done);
+        }
+        let mut record = self.take(slot);
+        record.family = FAMILY_INET;
+        record.addr = addr;
+        record.port = port;
+        self.put(slot, record);
+        self.traffic.connects += 1;
+        Ok(Connected {
             server: usize::MAX,
             done,
         })

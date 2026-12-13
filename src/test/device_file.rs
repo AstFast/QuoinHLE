@@ -127,6 +127,7 @@ fn a_profile_goes_out_and_comes_back_whole() {
     different.platform_id = 0x0102;
     different.device_info_size = 60;
     different.ktf = true;
+    different.kddi = true;
     different.dib_pixel_offset = 128;
     different.dib_depth = 32;
     different.graphics_canvas_offset = 24;

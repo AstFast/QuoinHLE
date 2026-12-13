@@ -117,7 +117,7 @@ fn a_single_numeric_manifest_is_the_app_own() {
     std::fs::write(root.join("app.mod"), b"x").unwrap();
     std::fs::write(
         root.join("18555.mif"),
-        synthetic_container(&[(RESTYPE_BINARY, 2, b"app-info")], 0),
+        synthetic_container(&[(RESTYPE_BINARY, 2, b"............app-info")], 0),
     )
     .unwrap();
     std::fs::write(
@@ -146,7 +146,7 @@ fn a_same_stem_art_bar_does_not_outvote_the_numeric_manifest() {
     std::fs::write(root.join("app.mod"), b"x").unwrap();
     std::fs::write(
         root.join("15099.mif"),
-        synthetic_container(&[(RESTYPE_BINARY, 2, b"info-15099")], 0),
+        synthetic_container(&[(RESTYPE_BINARY, 2, b"..........info-15099")], 0),
     )
     .unwrap();
     std::fs::write(
@@ -185,4 +185,126 @@ fn a_flat_directory_with_no_same_named_manifest_gives_the_app_no_own() {
     );
     assert!(store.own.is_none(), "and nothing adopted");
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// A string as a manifest stores it: UTF-16 behind the little-endian byte-order mark the reader drops.
+fn manifest_string(text: &str) -> Vec<u8> {
+    let mut out = vec![0xff, 0xfe];
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out
+}
+
+#[test]
+fn a_manifest_names_the_pack_and_lists_the_classes_it_needs() {
+    // The three strings a handset puts on its app list, and the external-class record beside them.
+    // Ids 20/6/7 are what the manifests in the sample set use for name, attribution and version; the
+    // classes are `RESTYPE_BINARY` id 3.
+    let root = scratch("manifest-meta");
+    let dir = root.join("12345");
+    std::fs::create_dir_all(&dir).unwrap();
+    let mod_path = dir.join("app.mod");
+    std::fs::write(&mod_path, [0u8; 4]).unwrap();
+
+    let name = manifest_string("Kettle Quest");
+    let vendor = manifest_string("Acme");
+    let version = manifest_string("1.2.3");
+    // `wIDBase` is 1000 here because that is the value most manifests use; the name sits above it, not
+    // at a fixed id.
+    let mut app_info = vec![0u8; 20];
+    app_info[0..4].copy_from_slice(&0x0113_f579u32.to_le_bytes());
+    app_info[8..10].copy_from_slice(&1000u16.to_le_bytes());
+    let mut classes = Vec::new();
+    for cls in [0x0102_8839u32, 0x0104_31da] {
+        classes.extend_from_slice(&cls.to_le_bytes());
+    }
+    classes.extend_from_slice(&0u32.to_le_bytes());
+
+    let records: Vec<(u16, u16, &[u8])> = vec![
+        (RESTYPE_BINARY, 2, &app_info),
+        (RESTYPE_STRING, 1000, &name),
+        (RESTYPE_STRING, 6, &vendor),
+        (RESTYPE_STRING, 8, &version),
+        (RESTYPE_BINARY, 3, &classes),
+    ];
+    std::fs::write(root.join("12345.mif"), synthetic_container(&records, 0)).unwrap();
+
+    let mut store = Store::default();
+    store.mount_beside(&mod_path);
+    assert_eq!(store.app_name().as_deref(), Some("Kettle Quest"));
+    assert_eq!(store.vendor().as_deref(), Some("Acme"));
+    assert_eq!(store.version().as_deref(), Some("1.2.3"));
+    assert_eq!(
+        store.external_classes(),
+        vec![0x0102_8839, 0x0104_31da],
+        "the class list stops at its zero word"
+    );
+
+    // The other common base, with the name above it: the rule is `wIDBase`, not either of the two
+    // values the corpus happens to use most.
+    let other = scratch("manifest-base20");
+    let other_dir = other.join("20");
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other_mod = other_dir.join("app.mod");
+    std::fs::write(&other_mod, [0u8; 4]).unwrap();
+    let mut other_info = vec![0u8; 20];
+    other_info[8..10].copy_from_slice(&20u16.to_le_bytes());
+    let other_records: Vec<(u16, u16, &[u8])> = vec![
+        (RESTYPE_BINARY, 2, &other_info),
+        (RESTYPE_STRING, 20, &name),
+    ];
+    std::fs::write(other.join("20.mif"), synthetic_container(&other_records, 0)).unwrap();
+    let mut store = Store::default();
+    store.mount_beside(&other_mod);
+    assert_eq!(store.app_name().as_deref(), Some("Kettle Quest"));
+    let _ = std::fs::remove_dir_all(&other);
+
+    // A manifest with no such records answers nothing rather than an empty-looking string: a caller
+    // that showed "" would be claiming the pack declared a blank name.
+    let bare = scratch("manifest-bare");
+    let bare_dir = bare.join("77");
+    std::fs::create_dir_all(&bare_dir).unwrap();
+    let bare_mod = bare_dir.join("app.mod");
+    std::fs::write(&bare_mod, [0u8; 4]).unwrap();
+    std::fs::write(bare.join("77.mif"), synthetic_container(&[(RESTYPE_BINARY, 2, &app_info)], 0))
+        .unwrap();
+    let mut store = Store::default();
+    store.mount_beside(&bare_mod);
+    assert_eq!(store.app_name(), None);
+    assert_eq!(store.external_classes(), Vec::<u32>::new());
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&bare);
+}
+
+/// The browser path mounts containers from memory. The manifest is still chosen by name — the
+/// app's directory first, then the module's stem — so an imported folder cannot hand the app
+/// another title's strings as its own app-info.
+#[test]
+fn containers_from_memory_choose_the_manifest_by_name() {
+    let files = vec![
+        ("app.mod".to_string(), b"image".to_vec()),
+        (
+            "someone-else.mif".to_string(),
+            synthetic_container(&[(RESTYPE_IMAGE, 8, b"BMother")], 0),
+        ),
+        (
+            "app.mif".to_string(),
+            synthetic_container(&[(RESTYPE_IMAGE, 7, b"BMown"), (RESTYPE_IMAGE, 8, b"BMtail")], 1),
+        ),
+    ];
+    let mut store = Store::default();
+    let mounted = store.mount_memory("app", "app.mod", &files);
+    assert!(mounted.iter().any(|name| name == "app.mif"), "{mounted:?}");
+    assert_eq!(
+        store.own.as_deref(),
+        Some("app.mif"),
+        "the module's own manifest, not the first container offered"
+    );
+    let found = store
+        .find(None, RESTYPE_IMAGE, 7)
+        .expect("the own container answers an unnamed lookup");
+    assert_eq!(found.body, b"BMown");
+    assert_eq!(found.from, "app.mif");
 }

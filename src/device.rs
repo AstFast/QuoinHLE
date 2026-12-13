@@ -415,7 +415,7 @@ impl Default for GlCaps {
 ///
 /// A pack that came with its own save data carries absolute pointers into the region the
 /// firmware's writable memory lived in — `0x01FA2B68` in `yongman2`'s `save.dat`, `0x01FF0010`
-/// across four versions of 영웅서기, `0x01B2BA18` in 월드오브드래곤. On the handset those addresses
+/// across four versions of `영웅서기`, `0x01B2BA18` in `월드오브드래곤`. On the handset those addresses
 /// are real, writable memory; on this host they fall in the hole between the stub page and the
 /// frames this host owns, so the first `ldr` from one is a data abort.
 ///
@@ -463,6 +463,10 @@ pub struct Declared {
     pub object_premap: bool,
     /// `loader.module_base` — where this handset links a `.mod` image.
     pub module_base: bool,
+    /// `abi.ktf` — this handset runs the KTF firmware's private class set.
+    pub ktf: bool,
+    /// `abi.kddi` — this handset runs the au firmware's private class set.
+    pub kddi: bool,
 }
 
 impl Declared {
@@ -478,6 +482,8 @@ impl Declared {
             ("heap_premap", self.heap_premap),
             ("object_premap", self.object_premap),
             ("module_base", self.module_base),
+            ("ktf", self.ktf),
+            ("kddi", self.kddi),
         ]
         .into_iter()
         .filter_map(|(name, said)| said.then_some(name))
@@ -623,6 +629,11 @@ pub struct DeviceProfile {
     /// does not name — the `0x018000fe` device-info class first — and this selects them without
     /// changing what `AEEDeviceInfo` reports. It is a host policy, not a guest-visible field.
     pub ktf: bool,
+    /// Whether this is an au (KDDI) handset. The KDDI extension set — `IKDDIPHONESYSTEM`,
+    /// `IKDDIPPP` and the au resource controllers — is served only while this is set, the same
+    /// host policy `ktf` is for the MultiPack classes. `--carrier kddi` (or a sample directory
+    /// that names it) sets it; a device file may state it explicitly.
+    pub kddi: bool,
     pub flags: DeviceFlags,
     /// Identity strings, each reported through the `AEE_DEVICEITEM_*` documented for it.
     ///
@@ -757,6 +768,7 @@ impl DeviceProfile {
             heap_premap: 0,
             object_premap: 0,
             ktf: false,
+            kddi: false,
             flags: DeviceFlags {
                 vibrator: true,
                 ext_speaker: true,

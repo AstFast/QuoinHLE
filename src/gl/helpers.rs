@@ -279,8 +279,52 @@ pub(crate) fn unpack_pixels(
     Ok(rgba)
 }
 
-/// `GL_OES_compressed_paletted_texture`: `u16` mipmap count, then a 16- or 256-entry palette
-/// (3 or 4 bytes each), then 4- or 8-bit indices. Only level 0 is decoded here.
+/// `GL_ATC_RGBA_EXPLICIT_ALPHA_AMD`: the RGBA block is the DXT3 shape — eight bytes of 4-bit
+/// alphas (texel 0 in the low nibble of byte 0, row-major) followed by the eight-byte ATC colour
+/// block. `texture2ddecoder`'s `decode_atc_rgba8` reads that half as the *interpolated* layout
+/// (two 8-bit endpoints and 3-bit indices), which turns an explicit text mask into a checkerboard
+/// of holes. This is the format the enum names.
+pub(crate) fn decode_atc_rgba_explicit(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    out: &mut [u32],
+) -> Result<(), &'static str> {
+    let (w, h) = (width as usize, height as usize);
+    let (blocks_x, blocks_y) = (w.div_ceil(4), h.div_ceil(4));
+    if bytes.len() < blocks_x * blocks_y * 16 {
+        return Err("Not enough data to decode image!");
+    }
+    if out.len() < w * h {
+        return Err("Image buffer is too small!");
+    }
+    for by in 0..blocks_y {
+        for bx in 0..blocks_x {
+            let at = (by * blocks_x + bx) * 16;
+            let alphas = u64::from_le_bytes(
+                bytes[at..at + 8]
+                    .try_into()
+                    .expect("the slice is eight bytes"),
+            );
+            let mut block = [0u32; 16];
+            texture2ddecoder::decode_atc_rgb4_block(&bytes[at + 8..at + 16], &mut block);
+            for (i, px) in block.into_iter().enumerate() {
+                let x = bx * 4 + i % 4;
+                let y = by * 4 + i / 4;
+                if x < w && y < h {
+                    let alpha = ((alphas >> (4 * i)) & 0xf) as u32 * 17;
+                    out[y * w + x] = (px & 0x00ff_ffff) | (alpha << 24);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `GL_OES_compressed_paletted_texture`: the blob starts with the palette (16 or 256
+/// entries of 3 or 4 bytes), followed by 4- or 8-bit indices. The number of mip levels is
+/// carried by `level` (negative means more than one), not by a prefix in the data. Only
+/// level 0 is decoded here.
 pub(crate) fn decode_paletted(
     bytes: &[u8],
     width: u32,
@@ -300,11 +344,8 @@ pub(crate) fn decode_paletted(
         GL_PALETTE8_RGB5_A1_OES => (8usize, 2usize, true, true),
         _ => return None,
     };
-    if bytes.len() < 2 {
-        return None;
-    }
     let palette_len = (1usize << bits) * entry;
-    let mut offset = 2;
+    let mut offset = 0;
     if bytes.len() < offset + palette_len {
         return None;
     }

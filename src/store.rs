@@ -122,6 +122,30 @@ impl Store {
                 }
             }
         }
+        // The layout a *device* uses, and the one `--install` produces: the modules live under
+        // `fs/mod/<appid>/` and every manifest under `fs/mif/<appid>.mif`, so the manifest is in a
+        // sibling directory rather than beside the module or above it. Without this rule a pack
+        // installed the way a handset installs it reads as having no manifest at all, and the
+        // launcher then has nothing to name the applet by — `--start auto` falls back to the class
+        // ids in the module's own image, which for a wrapper module are its internal selectors.
+        //
+        // `devil4.mod` is the record: `fs/mod/1073745955/devil4.mod` with `fs/mif/1073745955.mif`
+        // beside it starts, and the same file with the manifest invisible answers `AEE_EFAILED`
+        // for all eight of its image classes.
+        if self.own.is_none() {
+            if let (Some(appid), Some(mods)) = (dir.file_name(), dir.parent()) {
+                if let Some(fs) = mods.parent() {
+                    let mut manifest = std::ffi::OsString::from(appid);
+                    manifest.push(".mif");
+                    let path = fs.join("mif").join(manifest);
+                    let before = mounted.len();
+                    self.mount_file(&path, &mut mounted);
+                    if self.own.is_none() && mounted.len() > before {
+                        self.own = mounted.get(before).cloned();
+                    }
+                }
+            }
+        }
         // The other layout the collection ships: the manifest **beside** the module, named for the
         // module itself — `app.mod` next to `app.mif`, which is
         // how every one of the 257 system applets is laid out. Those files were already offered to the
@@ -181,6 +205,68 @@ impl Store {
                 .collect();
             if let [only] = manifests.as_slice() {
                 self.own = Some((*only).clone());
+            }
+        }
+        mounted
+    }
+
+    /// Mount containers the caller already holds in memory. `dir_name` and `module_name` are the
+    /// names [`Store::mount_beside`] would have read from the path: the app's directory (which
+    /// names its manifest) and the module file (whose stem names a flat manifest).
+    pub fn mount_memory(
+        &mut self,
+        dir_name: &str,
+        module_name: &str,
+        files: &[(String, Vec<u8>)],
+    ) -> Vec<String> {
+        let mut mounted = Vec::new();
+        for (path, bytes) in files {
+            if bytes.len() as u64 > CONTAINER_LIMIT {
+                continue;
+            }
+            let name = path
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or(path)
+                .to_owned();
+            if Container::parse(bytes).is_ok() {
+                mounted.push(name.clone());
+                self.files.push((name, bytes.clone()));
+            } else if par::is_par(bytes) {
+                if let Ok(resources) = par::read(bytes) {
+                    if !resources.is_empty() {
+                        mounted.push(name.clone());
+                        self.packs.push((name, resources));
+                    }
+                }
+            }
+        }
+        // The same order `mount_beside` reads: the directory's manifest, then one named for the
+        // module, then a lone manifest that really carries the app-info record.
+        let named = |want: String| {
+            mounted
+                .iter()
+                .find(|name| name.eq_ignore_ascii_case(&want))
+                .cloned()
+        };
+        let stem = std::path::Path::new(module_name)
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("");
+        if self.own.is_none() {
+            self.own = named(format!("{dir_name}.mif"))
+                .or_else(|| named(format!("{stem}.mif")))
+                .or_else(|| named(format!("{stem}.bar")));
+        }
+        if self.own.is_none() {
+            let mifs: Vec<&String> = mounted
+                .iter()
+                .filter(|name| name.to_ascii_lowercase().ends_with(".mif"))
+                .collect();
+            if let [only] = mifs.as_slice() {
+                if self.has_app_info(only) {
+                    self.own = Some((*only).clone());
+                }
             }
         }
         mounted
@@ -428,6 +514,77 @@ impl Store {
             first.push(0);
         }
         Some(first)
+    }
+
+    /// The pack's own name: the string at the applet's own `wIDBase` (`IDR_NAME_OFFSET` is 0).
+    ///
+    /// The base id is not a constant — of 854 manifests measured, 501 use 1000, 310 use 20, and the rest
+    /// are spread over four other values — so a fixed id finds the name for a third of the corpus at
+    /// best. The documented rule is `AEEAppInfo.wIDBase + IDR_NAME_OFFSET`, and it lands for 819 of 822
+    /// manifests.
+    ///
+    /// A pack is named in three places — its directory, its module file, and this string — and only this
+    /// one is what a handset printed in its app list. The library keeps the file name as the identity and
+    /// shows this where it exists, because a directory name is something a packer typed.
+    pub fn app_name(&self) -> Option<String> {
+        let base = self.applet_id_base()?;
+        self.text(base)
+    }
+
+    /// Who published the pack: `IDS_MIF_COMPANY` (6). The header calls it the company name.
+    pub fn vendor(&self) -> Option<String> {
+        self.text(6)
+    }
+
+    /// The module version: `IDS_MIF_VERSION` (8), which is the slot the header documents for it.
+    ///
+    /// Not id 7: that one is `IDS_MIF_COPYRIGHT`, and a pack that filled it with `Eidos` would show a
+    /// publisher where a version belongs. Where a pack wrote its version into 7 as well — several do —
+    /// id 8 still carries the string when the pack has a version at all (637 of 1053 manifests), and a
+    /// manifest with neither shows nothing rather than a guess.
+    pub fn version(&self) -> Option<String> {
+        self.text(8)
+    }
+
+    /// `AEEAppInfo.wIDBase`: the id the applet's own resources sit above.
+    ///
+    /// Read through the ABI table rather than at a literal offset, because this is a field of a
+    /// published structure and the table is the only place its position is recorded.
+    fn applet_id_base(&self) -> Option<u16> {
+        let info = self.applet_info()?;
+        let at = usize::try_from(crate::abi::offset_of("AEEAppInfo", "wIDBase")?).ok()?;
+        let bytes = info.get(at..at + 2)?;
+        Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+    }
+
+    /// The classes a manifest declares as *external*: the `RESTYPE_BINARY` record of id 3.
+    ///
+    /// A little-endian `AEECLSID` array closed by a zero word. Measured over the sample set: 364
+    /// manifests carry one, and **none of them contains its own `AEEAppInfo.cls`** — the list is what
+    /// the module expects to find elsewhere, not what it offers. That is what makes it evidence about
+    /// a pack's dependencies rather than about its applet.
+    pub fn external_classes(&self) -> Vec<u32> {
+        let Some(own) = self.own.as_deref() else {
+            return Vec::new();
+        };
+        let Some(found) = self.find(Some(own), resource::RESTYPE_BINARY, 3) else {
+            return Vec::new();
+        };
+        found
+            .body
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .take_while(|w| *w != 0)
+            .collect()
+    }
+
+    /// One of the manifest's own strings as text, with the terminator and padding dropped.
+    fn text(&self, id: u16) -> Option<String> {
+        let own = self.own.as_deref()?;
+        let units = self.string(Some(own), id)?;
+        let text = crate::encoding::TextEncoding::Unicode.units_to_string(&units);
+        let trimmed = text.trim_matches('\0').trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_string())
     }
 }
 

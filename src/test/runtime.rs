@@ -310,6 +310,63 @@ fn two_taps_of_one_key_in_one_batch_are_two_releases() {
     );
 }
 
+/// A release held back for its press belongs to the applet that was given the press — not to the
+/// one running when the release is finally posted.
+///
+/// A popup takes the loop between the two, and the applet under it is suspended rather than gone.
+/// Queueing the release against the popup hands it to a module that never saw the press, while the
+/// applet that did is left believing the key is still down; the next press then has no edge to
+/// answer and the player has to tap twice.
+#[test]
+fn a_deferred_release_keeps_the_applet_that_owns_the_press() {
+    let mut rt = Runtime::new();
+    let f = fake_module(&mut rt);
+    let start = abi::method_of("IShell", "StartApplet").unwrap();
+    let shell = rt.shell;
+    call_many(&mut rt, start, shell, &[f.cls, 0, 0]).unwrap();
+    let base = rt.applet;
+    rt.post_key_press(g::AVK_SOFT1);
+    rt.post_key_release(g::AVK_SOFT1);
+    assert_eq!(
+        codes(&rt.pending_release),
+        vec![g::AVK_SOFT1],
+        "a tap shorter than a turn leaves its release waiting"
+    );
+    let press = rt.pump(1).unwrap();
+    assert_eq!(press.events, 2, "the press and its first key reach the applet");
+    assert_eq!(
+        codes(&rt.pending_release),
+        vec![g::AVK_SOFT1],
+        "the release was still waiting when that turn began"
+    );
+
+    // A popup takes the loop before the release can be posted.
+    rt.applet = base + 0x100;
+    let popup = rt.pump(1).unwrap();
+    assert_eq!(
+        popup.events, 0,
+        "the popup is not handed the base applet's release"
+    );
+    assert!(
+        rt.queue.iter().any(|job| matches!(job,
+            Job::Event { evt, wp, owner, .. }
+                if *evt == g::EVT_KEY_RELEASE && *wp == g::AVK_SOFT1 && *owner == base)),
+        "the release is queued for the applet that was given the press"
+    );
+    assert_eq!(
+        rt.cpu.mem.read_u32(f.log).unwrap(),
+        g::EVT_KEY,
+        "and the applet has not been told the key came up"
+    );
+
+    // The popup closes and the applet underneath runs again: now the release arrives.
+    rt.applet = base;
+    let back = rt.pump(1).unwrap();
+    assert_eq!(back.events, 1, "its own release is the only thing owed");
+    assert_eq!(rt.cpu.mem.read_u32(f.log).unwrap(), g::EVT_KEY_RELEASE);
+    assert!(rt.held.is_empty(), "nothing is down any more");
+}
+
 #[test]
 fn a_key_held_past_the_devices_start_delay_repeats_and_says_so() {
     // The header: repeats begin `KB_AUTOREPEAT_START` ms after the initial `EVT_KEY`, come
@@ -356,6 +413,119 @@ fn a_key_held_past_the_devices_start_delay_repeats_and_says_so() {
     assert_eq!(seen(&rt), (g::EVT_KEY_RELEASE, g::AVK_DOWN, 0));
     assert_eq!(rt.hle.downcall_count(f.handle) - began, 6);
     assert!(rt.held.is_empty(), "nothing is down any more");
+}
+
+/// A repeat the window's keyboard produced is forwarded as one, and it pushes the device's own
+/// schedule back instead of stacking a second repeat on top of it.
+///
+/// The two rates are different: a keyboard repeats every ~30 ms and the device profile says every
+/// 100 ms. Forwarding the first without moving the second would double the rate for exactly the
+/// keys a person holds longest.
+#[test]
+fn a_host_repeat_is_forwarded_and_moves_the_devices_own_schedule() {
+    let mut rt = Runtime::new();
+    let f = fake_module(&mut rt);
+    let shell = rt.shell;
+    let start = abi::method_of("IShell", "StartApplet").unwrap();
+    call_many(&mut rt, start, shell, &[f.cls, 0, 0]).unwrap();
+    rt.post_key_press(g::AVK_DOWN);
+    rt.pump(1).unwrap();
+    rt.post_key_repeat_with(g::AVK_DOWN, 0);
+    rt.pump(1).unwrap();
+    assert_eq!(
+        (
+            rt.cpu.mem.read_u32(f.log).unwrap(),
+            rt.cpu.mem.read_u32(f.log + 4).unwrap(),
+            rt.cpu.mem.read_u32(f.log + 8).unwrap(),
+        ),
+        (g::EVT_KEY, g::AVK_DOWN, g::KB_AUTOREPEAT),
+        "the host's repeat reaches the applet as a repeat, not as a second press"
+    );
+    assert!(
+        rt.held[0].next >= rt.clock_ms + rt.device.key_repeat_rate - 1,
+        "and the device's own next repeat is pushed back rather than fired alongside it"
+    );
+}
+
+/// The modifier bits are part of the key, not a decoration on one event: the press, the initial
+/// `EVT_KEY`, every repeat and the release all carry the same `KB_*` mask. A host that drops them
+/// when a key is held turns Shift+Down into Down in the applet's hands.
+#[test]
+fn modifiers_travel_with_the_press_repeat_and_release() {
+    let mut rt = Runtime::new();
+    let f = fake_module(&mut rt);
+    let shell = rt.shell;
+    let start = abi::method_of("IShell", "StartApplet").unwrap();
+    call_many(&mut rt, start, shell, &[f.cls, 0, 0]).unwrap();
+    let seen = |rt: &Runtime| {
+        (
+            rt.cpu.mem.read_u32(f.log).unwrap(),
+            rt.cpu.mem.read_u32(f.log + 4).unwrap(),
+            rt.cpu.mem.read_u32(f.log + 8).unwrap(),
+        )
+    };
+    let bits = g::KB_LSHIFT | g::KB_EXTERNAL;
+
+    rt.post_key_press_with(g::AVK_DOWN, bits);
+    rt.pump(1).unwrap();
+    assert_eq!(
+        seen(&rt),
+        (g::EVT_KEY, g::AVK_DOWN, bits),
+        "the initial key event carries the modifier mask"
+    );
+    rt.pump(1_501).unwrap();
+    assert_eq!(
+        seen(&rt),
+        (g::EVT_KEY, g::AVK_DOWN, bits | g::KB_AUTOREPEAT),
+        "a repeat keeps the mask and adds the repeat bit"
+    );
+    rt.post_key_release_with(g::AVK_DOWN, bits);
+    rt.pump(1).unwrap();
+    assert_eq!(
+        seen(&rt),
+        (g::EVT_KEY_RELEASE, g::AVK_DOWN, bits),
+        "the release carries the same mask"
+    );
+}
+
+/// `EVT_CHAR` is a character, not an AVK: its `wParam` is an `AECHAR` and its `dwParam` the same
+/// modifier mask. The host queued it through the same dispatcher, so the applet sees it in order.
+#[test]
+fn a_char_event_reaches_the_applet_with_its_modifiers() {
+    let mut rt = Runtime::new();
+    let f = fake_module(&mut rt);
+    let shell = rt.shell;
+    let start = abi::method_of("IShell", "StartApplet").unwrap();
+    call_many(&mut rt, start, shell, &[f.cls, 0, 0]).unwrap();
+    rt.post_event(g::EVT_CHAR, 'A' as u32, g::KB_LSHIFT);
+    rt.pump(1).unwrap();
+    assert_eq!(
+        (
+            rt.cpu.mem.read_u32(f.log).unwrap(),
+            rt.cpu.mem.read_u32(f.log + 4).unwrap(),
+            rt.cpu.mem.read_u32(f.log + 8).unwrap(),
+        ),
+        (g::EVT_CHAR, 'A' as u32, g::KB_LSHIFT)
+    );
+}
+
+#[test]
+fn an_update_char_event_reaches_the_applet_with_its_modifiers() {
+    let mut rt = Runtime::new();
+    let f = fake_module(&mut rt);
+    let shell = rt.shell;
+    let start = abi::method_of("IShell", "StartApplet").unwrap();
+    call_many(&mut rt, start, shell, &[f.cls, 0, 0]).unwrap();
+    rt.post_event(g::EVT_UPDATECHAR, '中' as u32, g::KB_LSHIFT);
+    rt.pump(1).unwrap();
+    assert_eq!(
+        (
+            rt.cpu.mem.read_u32(f.log).unwrap(),
+            rt.cpu.mem.read_u32(f.log + 4).unwrap(),
+            rt.cpu.mem.read_u32(f.log + 8).unwrap(),
+        ),
+        (g::EVT_UPDATECHAR, '中' as u32, g::KB_LSHIFT)
+    );
 }
 
 #[test]
@@ -4050,6 +4220,7 @@ fn the_tone_player_hands_back_the_routing_it_was_given() {
 #[test]
 fn an_oem_resource_controller_answers_the_slots_the_3d_packs_use() {
     let mut rt = Runtime::new();
+    rt.device.kddi = true; // the au controllers are the KDDI carrier's classes
     let create = abi::method_of("IShell", "CreateInstance").unwrap();
     let shell = rt.shell;
     let request = abi::method_of("IResourceCtl", "Request").unwrap();
@@ -4082,18 +4253,31 @@ fn an_oem_resource_controller_answers_the_slots_the_3d_packs_use() {
     );
     assert_eq!(
         rt.cpu.mem.read_u32(status).unwrap(),
-        g::RESCTL_STATUS_ACQUIRED,
-        "one client, so taking the resource succeeds instead of answering BUSY"
+        g::RESCTL_STATUS_USER_BASE,
+        "the 3D controller reports the granted state in the user-status word"
     );
     let reason = rt.cpu.mem.alloc(4, 4).unwrap();
     assert_eq!(
         call_many(&mut rt, get_status, ctl, &[reason]).unwrap(),
-        g::RESCTL_STATUS_ACQUIRED
+        g::RESCTL_STATUS_USER_BASE
     );
     assert_eq!(
         rt.cpu.mem.read_u32(reason).unwrap(),
         0x0104_31da,
         "the OEM reason is the word GetStatus hands back"
+    );
+
+    // The 3D packs' ready callback asks for a second capability; that is the attach step, and the
+    // status becomes the generic ACQUIRED its release branch reads.
+    rt.cpu.mem.write_u32(status, 0xffff_ffff).unwrap();
+    assert_eq!(
+        call_many(&mut rt, request, ctl, &[0x0104_5f35, status]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_eq!(
+        rt.cpu.mem.read_u32(status).unwrap(),
+        g::RESCTL_STATUS_ACQUIRED,
+        "a different capability moves the granted controller to the attach state"
     );
 
     // A second class is a second resource: the Flash controller must not see the 3D one's status.
@@ -4129,6 +4313,250 @@ fn an_oem_resource_controller_answers_the_slots_the_3d_packs_use() {
     assert!(
         !rt.oem_res_ctl.iter().any(|(obj, _)| *obj == ctl),
         "the state goes with the object"
+    );
+}
+
+/// The au 3D controllers register the **user** status base (`0x00010000`), take the resource, and
+/// wait for the notification. Dropping that registration leaves a title on its loading screen, so the
+/// OEM controller has to queue the same wake the sound controller does.
+#[test]
+fn an_oem_resource_controller_delivers_the_status_change_its_client_armed() {
+    let mut rt = Runtime::new();
+    rt.device.kddi = true; // the au controllers are the KDDI carrier's classes
+    let shell = rt.shell;
+    let create = abi::method_of("IShell", "CreateInstance").unwrap();
+    let notify = abi::method_of("IResourceCtl", "OnStatusChangeNotify").unwrap();
+    let request = abi::method_of("IResourceCtl", "Request").unwrap();
+    let disp = service(&mut rt, g::AEECLSID_Dispatcher);
+    let dispatch = abi::method_of("IDispatcher", "Dispatch").unwrap();
+    let at = |field: &str| abi::offset_of("_AEECallback", field).unwrap();
+
+    let slot = rt.cpu.mem.alloc(4, 4).unwrap();
+    assert_eq!(
+        call_many(&mut rt, create, shell, &[0x0104_6da0, slot]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    let ctl = rt.cpu.mem.read_u32(slot).unwrap();
+
+    let cell = rt.cpu.mem.alloc(8, 4).unwrap();
+    let cb = arm_callback_counting(&mut rt, cell);
+    let pcb = rt.cpu.mem.alloc(28, 4).unwrap();
+    rt.cpu.mem.write_u32(pcb + at("pfnNotify"), cb).unwrap();
+    rt.cpu.mem.write_u32(pcb + at("pNotifyData"), pcb).unwrap();
+
+    // The 3D packs' registration, verbatim: the user base, then the OEM reason.
+    assert_eq!(
+        call_many(&mut rt, notify, ctl, &[g::RESCTL_STATUS_USER_BASE, pcb]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    let status = rt.cpu.mem.alloc(4, 4).unwrap();
+    assert_eq!(
+        call_many(&mut rt, request, ctl, &[0x0104_31da, status]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_eq!(
+        rt.cpu.mem.read_u32(status).unwrap(),
+        g::RESCTL_STATUS_USER_BASE
+    );
+
+    let state = |rt: &Runtime| {
+        rt.oem_res_ctl
+            .iter()
+            .find(|(obj, _)| *obj == ctl)
+            .map(|(_, state)| state.clone())
+            .unwrap()
+    };
+    let held = state(&rt);
+    assert_eq!(
+        held.notify,
+        (g::RESCTL_STATUS_USER_BASE, pcb),
+        "the registration lives on the controller, not in a reply"
+    );
+    assert_ne!(held.wake, 0, "taking the resource arms the wake");
+    assert!(
+        rt.dispatcher.ready.contains(&held.wake),
+        "and the dispatcher queue holds it"
+    );
+
+    call_many(&mut rt, dispatch, disp, &[]).unwrap();
+    assert_eq!(
+        rt.cpu.mem.read_u32(cell).unwrap(),
+        1,
+        "the pack's own notify function ran"
+    );
+    assert_eq!(
+        state(&rt).notify,
+        (g::RESCTL_STATUS_USER_BASE, pcb),
+        "the au controller keeps the registration; the pack re-arms only to change what it watches"
+    );
+}
+
+/// Releasing an au controller from inside its own wake leaves the frame that ran the wake with a
+/// stale index: the entry is gone by the time the callback returns. The parked state has to be put
+/// back before the entry goes, and a restore that finds nothing is a completed restore.
+#[test]
+fn an_oem_controller_released_inside_its_wake_puts_the_previous_state_back() {
+    let mut rt = Runtime::new();
+    let mut parked = ResourceCtl::default();
+    parked.reason = 0x1122_3344; // the state that was current before the wake
+    rt.res_ctl.reason = 0x55aa_55aa; // the controller's own state
+    rt.oem_res_ctl.push((0x2001_0000, parked));
+    rt.oem_res_ctl_active = Some(0);
+
+    rt.resource_ctl_died(0x2001_0000).unwrap();
+
+    assert!(
+        rt.oem_res_ctl.is_empty(),
+        "the released controller's entry goes"
+    );
+    assert_eq!(
+        rt.res_ctl.reason, 0x1122_3344,
+        "the state the wake interrupted is hot again"
+    );
+    assert_eq!(rt.oem_res_ctl_active, None);
+    // What the unwinding frame does next: the address no longer names an entry.
+    rt.restore_oem_state(0x2001_0000);
+}
+
+
+/// The same au 3D packs tear the resource down in the other order: release first, then arm `FREE`.
+/// The notification is level-triggered, so arming for a status the controller already reports has to
+/// queue the wake immediately — otherwise the pack waits for a change that already happened, which is
+/// BioHazard 4's pre-brew loading screen.
+#[test]
+fn arming_for_the_status_the_controller_already_reports_delivers_at_once() {
+    let mut rt = Runtime::new();
+    rt.device.kddi = true; // the au controllers are the KDDI carrier's classes
+    let shell = rt.shell;
+    let create = abi::method_of("IShell", "CreateInstance").unwrap();
+    let notify = abi::method_of("IResourceCtl", "OnStatusChangeNotify").unwrap();
+    let request = abi::method_of("IResourceCtl", "Request").unwrap();
+    let disp = service(&mut rt, g::AEECLSID_Dispatcher);
+    let dispatch = abi::method_of("IDispatcher", "Dispatch").unwrap();
+    let at = |field: &str| abi::offset_of("_AEECallback", field).unwrap();
+
+    let slot = rt.cpu.mem.alloc(4, 4).unwrap();
+    assert_eq!(
+        call_many(&mut rt, create, shell, &[0x0104_6da0, slot]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    let ctl = rt.cpu.mem.read_u32(slot).unwrap();
+
+    let cell = rt.cpu.mem.alloc(8, 4).unwrap();
+    let cb = arm_callback_counting(&mut rt, cell);
+    let pcb = rt.cpu.mem.alloc(28, 4).unwrap();
+    rt.cpu.mem.write_u32(pcb + at("pfnNotify"), cb).unwrap();
+    rt.cpu.mem.write_u32(pcb + at("pNotifyData"), pcb).unwrap();
+
+    let status = rt.cpu.mem.alloc(4, 4).unwrap();
+    assert_eq!(
+        call_many(&mut rt, request, ctl, &[0x0104_31da, status]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_eq!(
+        rt.cpu.mem.read_u32(status).unwrap(),
+        g::RESCTL_STATUS_USER_BASE
+    );
+    assert_eq!(
+        call_many(&mut rt, request, ctl, &[g::RESCTL_REASON_BASE, status]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_eq!(
+        rt.cpu.mem.read_u32(status).unwrap(),
+        g::RESCTL_STATUS_FREE,
+        "the release happened before the arm"
+    );
+
+    // The teardown's arm, after the change: the status already matches, so the wake has to exist now.
+    assert_eq!(
+        call_many(&mut rt, notify, ctl, &[g::RESCTL_STATUS_FREE, pcb]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    let state = |rt: &Runtime| {
+        rt.oem_res_ctl
+            .iter()
+            .find(|(obj, _)| *obj == ctl)
+            .map(|(_, state)| state.clone())
+            .unwrap()
+    };
+    let armed = state(&rt);
+    assert_ne!(armed.wake, 0, "a matching arm queues its wake on the spot");
+    assert!(rt.dispatcher.ready.contains(&armed.wake));
+
+    call_many(&mut rt, dispatch, disp, &[]).unwrap();
+    assert_eq!(
+        rt.cpu.mem.read_u32(cell).unwrap(),
+        1,
+        "the pack's notify function ran without any later status change"
+    );
+    assert_eq!(
+        state(&rt).notify,
+        (g::RESCTL_STATUS_FREE, pcb),
+        "the au registration stays until the pack replaces it"
+    );
+}
+
+/// The pack's callback re-reads `GetStatus` and does not re-register from its user-base branch, so
+/// the attach that turns USER_BASE into ACQUIRED has to reach the same block. One registration, two
+/// callbacks; the mask names the state the first call reported, and leaving it counts too.
+#[test]
+fn the_oem_controller_keeps_reporting_the_attach_after_the_user_base_callback() {
+    let mut rt = Runtime::new();
+    rt.device.kddi = true; // the au controllers are the KDDI carrier's classes
+    let shell = rt.shell;
+    let create = abi::method_of("IShell", "CreateInstance").unwrap();
+    let notify = abi::method_of("IResourceCtl", "OnStatusChangeNotify").unwrap();
+    let request = abi::method_of("IResourceCtl", "Request").unwrap();
+    let get_status = abi::method_of("IResourceCtl", "GetStatus").unwrap();
+    let disp = service(&mut rt, g::AEECLSID_Dispatcher);
+    let dispatch = abi::method_of("IDispatcher", "Dispatch").unwrap();
+    let at = |field: &str| abi::offset_of("_AEECallback", field).unwrap();
+
+    let slot = rt.cpu.mem.alloc(4, 4).unwrap();
+    assert_eq!(
+        call_many(&mut rt, create, shell, &[0x0104_6da0, slot]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    let ctl = rt.cpu.mem.read_u32(slot).unwrap();
+
+    let cell = rt.cpu.mem.alloc(8, 4).unwrap();
+    let cb = arm_callback_counting(&mut rt, cell);
+    let pcb = rt.cpu.mem.alloc(28, 4).unwrap();
+    rt.cpu.mem.write_u32(pcb + at("pfnNotify"), cb).unwrap();
+    rt.cpu.mem.write_u32(pcb + at("pNotifyData"), pcb).unwrap();
+    let status = rt.cpu.mem.alloc(4, 4).unwrap();
+
+    // One registration, the user base only, as the pack arms it.
+    assert_eq!(
+        call_many(&mut rt, notify, ctl, &[g::RESCTL_STATUS_USER_BASE, pcb]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_eq!(
+        call_many(&mut rt, request, ctl, &[0x0104_31da, status]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    call_many(&mut rt, dispatch, disp, &[]).unwrap();
+    assert_eq!(rt.cpu.mem.read_u32(cell).unwrap(), 1);
+
+    // The attach: the resource leaves USER_BASE for ACQUIRED. The mask names the state being left.
+    assert_eq!(
+        call_many(&mut rt, request, ctl, &[0x0104_5f35, status]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_eq!(
+        rt.cpu.mem.read_u32(status).unwrap(),
+        g::RESCTL_STATUS_ACQUIRED
+    );
+    call_many(&mut rt, dispatch, disp, &[]).unwrap();
+    assert_eq!(
+        rt.cpu.mem.read_u32(cell).unwrap(),
+        2,
+        "the attach reached the block that was registered for the user base"
+    );
+    let status_out = rt.cpu.mem.alloc(4, 4).unwrap();
+    assert_eq!(
+        call_many(&mut rt, get_status, ctl, &[status_out]).unwrap(),
+        g::RESCTL_STATUS_ACQUIRED
     );
 }
 
@@ -5157,10 +5585,258 @@ fn a_profile_answers_the_premium_class_and_its_auth_slot() {
     let object = rt.cpu.mem.read_u32(slot).unwrap();
     assert_ne!(object, 0, "the class has an object");
 
+    // `Auth(code, record)`: the record is the caller's own buffer, as the pack passes it.
+    let codes = rt.cpu.mem.alloc(18, 4).unwrap();
+    let record = rt.cpu.mem.alloc(crate::auth::RESULT_RECORD as u32, 4).unwrap();
     let auth = abi::premium_id(crate::auth::premium_slots::AUTH);
-    assert_eq!(call(&mut rt, auth, object).unwrap(), 0, "authorized");
+    assert_eq!(
+        call_many(&mut rt, auth, object, &[codes, record]).unwrap(),
+        0,
+        "authorized"
+    );
     let release = abi::premium_id(crate::auth::premium_slots::RELEASE);
     assert_eq!(call(&mut rt, release, object).unwrap(), 0, "last release");
+}
+
+#[test]
+fn a_profile_answers_the_older_ipremium_class_with_the_same_object() {
+    // `0x01057b58` is the class the 4.01 middleware builds for the same provider. Without a
+    // profile it must stay refused, exactly like the public premium class; with one it gets the
+    // same four-slot object, because the pack only reaches `Auth`.
+    let create = abi::method_of("IShell", "CreateInstance").unwrap();
+    let class = crate::auth::AEECLSID_IPREMIUM;
+
+    let mut without = Runtime::new();
+    assert!(!without.query_class_known(class));
+    let shell = without.shell;
+    let slot = without.cpu.mem.alloc(4, 4).unwrap();
+    assert_eq!(
+        call_many(&mut without, create, shell, &[class, slot]).unwrap(),
+        g::AEE_ECLASSNOTSUPPORT,
+        "no profile means the old refusal"
+    );
+    assert_eq!(without.cpu.mem.read_u32(slot).unwrap(), 0, "NULL on refusal");
+
+    let text = r#"{
+        "subscriber_number": "09012345678",
+        "apps": [{"id": "dragonslayer4", "mode": "authorized"}]
+    }"#;
+    let profile = crate::auth::Profile::from_json(text, std::path::Path::new("auth.json")).unwrap();
+    let mut rt = Runtime::new();
+    rt.set_authorization(profile, "dragonslayer4".into());
+    assert!(rt.query_class_known(class));
+
+    let shell = rt.shell;
+    let slot = rt.cpu.mem.alloc(4, 4).unwrap();
+    assert_eq!(
+        call_many(&mut rt, create, shell, &[class, slot]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    let object = rt.cpu.mem.read_u32(slot).unwrap();
+    assert_ne!(object, 0, "the class has an object");
+
+    // `Auth(code, record)`: the record is the caller's own buffer, as the pack passes it.
+    let codes = rt.cpu.mem.alloc(18, 4).unwrap();
+    let record = rt.cpu.mem.alloc(crate::auth::RESULT_RECORD as u32, 4).unwrap();
+    let auth = abi::premium_id(crate::auth::premium_slots::AUTH);
+    assert_eq!(
+        call_many(&mut rt, auth, object, &[codes, record]).unwrap(),
+        0,
+        "authorized"
+    );
+    let release = abi::premium_id(crate::auth::premium_slots::RELEASE);
+    assert_eq!(call(&mut rt, release, object).unwrap(), 0, "last release");
+}
+
+/// The premium object a profile builds, ready for an `Auth` call.
+fn premium_object(rt: &mut Runtime, class: u32) -> u32 {
+    let create = abi::method_of("IShell", "CreateInstance").unwrap();
+    let shell = rt.shell;
+    let slot = rt.cpu.mem.alloc(4, 4).unwrap();
+    assert_eq!(
+        call_many(rt, create, shell, &[class, slot]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    rt.cpu.mem.read_u32(slot).unwrap()
+}
+
+/// The first queued event, as `(evt, wParam, dwParam)`.
+fn first_queued_event(rt: &Runtime) -> Option<(u32, u32, u32)> {
+    rt.queue.iter().find_map(|job| match job {
+        crate::runtime::Job::Event { evt, wp, dwp, .. } => Some((*evt, *wp, *dwp)),
+        _ => None,
+    })
+}
+
+#[test]
+fn premium_auth_fills_the_result_record_and_posts_its_stage() {
+    // The shipped pack reads the result from the *record* at `Auth`'s third argument, with `atoi`,
+    // and only then looks at what happened; that record is what a virtual middleware has to fill.
+    // The completion event is the other half, and its `wp` is the stage.
+    let text = r#"{
+        "subscriber_number": "09012345678",
+        "apps": [{"id": "dragonslayer4", "mode": "authorized"}]
+    }"#;
+    let profile = crate::auth::Profile::from_json(text, std::path::Path::new("auth.json")).unwrap();
+    let mut rt = Runtime::new();
+    rt.set_authorization(profile, "dragonslayer4".into());
+    let object = premium_object(&mut rt, crate::auth::AEECLSID_IPREMIUM);
+
+    let codes = rt.cpu.mem.alloc(18, 4).unwrap();
+    let record = rt.cpu.mem.alloc(crate::auth::RESULT_RECORD as u32, 4).unwrap();
+    let auth = abi::premium_id(crate::auth::premium_slots::AUTH);
+    assert_eq!(
+        call_many(&mut rt, auth, object, &[codes, record]).unwrap(),
+        0,
+        "authorized"
+    );
+
+    let head = rt.cpu.mem.read_bytes(record, 10).unwrap();
+    assert_eq!(&head[0..3], b"000", "rslt_cd is decimal text");
+    assert_eq!(&head[3..6], b"000", "rsn_cd is decimal text");
+    assert_eq!(&head[7..10], b"999", "remaining count");
+    let expiry = rt.cpu.mem.read_bytes(record + 0xb, 12).unwrap();
+    assert_eq!(&expiry[..], b"209912312359", "expiry stamp");
+
+    assert_eq!(
+        first_queued_event(&rt),
+        Some((crate::auth::PREMIUM_COMPLETE_EVENT, 1, 0)),
+        "the first stage's completion is queued, not delivered inside the call"
+    );
+}
+
+#[test]
+fn a_denied_premium_auth_fills_nothing_and_posts_nothing() {
+    let profile =
+        crate::auth::Profile::from_json(r#"{"apps": []}"#, std::path::Path::new("a.json")).unwrap();
+    let mut rt = Runtime::new();
+    rt.set_authorization(profile, "dragonslayer4".into());
+    let object = premium_object(&mut rt, crate::auth::AEECLSID_IPREMIUM);
+
+    let codes = rt.cpu.mem.alloc(18, 4).unwrap();
+    let record = rt.cpu.mem.alloc(crate::auth::RESULT_RECORD as u32, 4).unwrap();
+    let auth = abi::premium_id(crate::auth::premium_slots::AUTH);
+    assert_eq!(
+        call_many(&mut rt, auth, object, &[codes, record]).unwrap(),
+        2,
+        "denied"
+    );
+    assert_eq!(
+        rt.cpu.mem.read_bytes(record, 3).unwrap(),
+        vec![0, 0, 0],
+        "a refusal writes no record"
+    );
+    assert_eq!(first_queued_event(&rt), None, "and posts no completion");
+}
+
+#[test]
+fn a_builtin_premium_answers_without_a_profile() {
+    // The window's "load iPremium" choice: no profile file at all. The host's own provider serves
+    // the class and answers authorized for the title the run was started for, which is the one
+    // thing that switch says.
+    let mut rt = Runtime::new();
+    assert!(!rt.query_class_known(crate::auth::AEECLSID_IPREMIUM), "off by default");
+    rt.set_builtin_premium("dragonslayer4".into());
+    assert!(rt.query_class_known(crate::auth::AEECLSID_IPREMIUM));
+    assert!(rt.query_class_known(crate::auth::AEECLSID_KDDIPREMIUM));
+
+    let object = premium_object(&mut rt, crate::auth::AEECLSID_IPREMIUM);
+    let codes = rt.cpu.mem.alloc(18, 4).unwrap();
+    let record = rt.cpu.mem.alloc(crate::auth::RESULT_RECORD as u32, 4).unwrap();
+    let auth = abi::premium_id(crate::auth::premium_slots::AUTH);
+    assert_eq!(
+        call_many(&mut rt, auth, object, &[codes, record]).unwrap(),
+        0,
+        "authorized"
+    );
+    let head = rt.cpu.mem.read_bytes(record, 10).unwrap();
+    assert_eq!(&head[0..3], b"000", "the record is filled");
+    assert_eq!(
+        first_queued_event(&rt),
+        Some((crate::auth::PREMIUM_COMPLETE_EVENT, 1, 0))
+    );
+}
+
+#[test]
+fn each_follow_on_slot_answers_the_next_stage() {
+    // `SAKNReq` .. `SKTReq` are slots 4..8. A pack that acknowledges a stage and asks for the next
+    // one gets the next stage's answer on the same record and the same event.
+    let text = r#"{
+        "subscriber_number": "09012345678",
+        "apps": [{"id": "dragonslayer4", "mode": "authorized"}]
+    }"#;
+    let profile = crate::auth::Profile::from_json(text, std::path::Path::new("auth.json")).unwrap();
+    let mut rt = Runtime::new();
+    rt.set_authorization(profile, "dragonslayer4".into());
+    let object = premium_object(&mut rt, crate::auth::AEECLSID_IPREMIUM);
+    let codes = rt.cpu.mem.alloc(18, 4).unwrap();
+    let record = rt.cpu.mem.alloc(crate::auth::RESULT_RECORD as u32, 4).unwrap();
+    let auth = abi::premium_id(crate::auth::premium_slots::AUTH);
+    call_many(&mut rt, auth, object, &[codes, record]).unwrap();
+
+    for (slot, stage) in [
+        (crate::auth::premium_slots::SAKN_REQ, 2),
+        (crate::auth::premium_slots::SVNS_REQ, 3),
+        (crate::auth::premium_slots::SVKN_REQ, 4),
+        (crate::auth::premium_slots::SVKY_REQ, 5),
+        (crate::auth::premium_slots::SKT_REQ, 6),
+    ] {
+        rt.queue.clear();
+        let id = abi::premium_id(slot);
+        assert_eq!(call(&mut rt, id, object).unwrap(), 0, "slot {slot} answers");
+        assert_eq!(
+            first_queued_event(&rt),
+            Some((crate::auth::PREMIUM_COMPLETE_EVENT, stage, 0)),
+            "slot {slot} completes stage {stage}"
+        );
+    }
+    // A stage past the last one keeps answering the last: the transaction has nowhere else to go.
+    rt.queue.clear();
+    let id = abi::premium_id(crate::auth::premium_slots::SKT_REQ);
+    call(&mut rt, id, object).unwrap();
+    assert_eq!(
+        first_queued_event(&rt),
+        Some((crate::auth::PREMIUM_COMPLETE_EVENT, crate::auth::STAGES, 0))
+    );
+}
+
+#[test]
+fn the_premium_object_answers_the_slot_the_pack_forwards_events_to() {
+    // The shipped pack stores the object and forwards every applet event to `[vtable + 0x24]`.
+    // An object whose table stops at `Auth` reads a zero there and the wrapper jumps through it —
+    // the fault the shipped title produced before this slot existed.
+    let text = r#"{
+        "subscriber_number": "09012345678",
+        "apps": [{"id": "dragonslayer4", "mode": "authorized"}]
+    }"#;
+    let profile = crate::auth::Profile::from_json(text, std::path::Path::new("auth.json")).unwrap();
+    let mut rt = Runtime::new();
+    rt.set_authorization(profile, "dragonslayer4".into());
+    let object = premium_object(&mut rt, crate::auth::AEECLSID_IPREMIUM);
+
+    let iface = abi::host_iface(abi::PREMIUM_IFACE).expect("the host table");
+    assert_eq!(iface.methods.len(), 10, "ten slots, the reference layout");
+
+    let vtable = rt.cpu.mem.read_u32(object).unwrap();
+    let word = rt
+        .cpu
+        .mem
+        .read_u32(vtable + 4 * crate::auth::premium_slots::HANDLE_EVENT)
+        .unwrap();
+    assert_ne!(word, 0, "the event slot has a stub, not a hole");
+
+    let handle = abi::premium_id(crate::auth::premium_slots::HANDLE_EVENT);
+    assert_eq!(
+        call_many(
+            &mut rt,
+            handle,
+            object,
+            &[crate::auth::PREMIUM_COMPLETE_EVENT, 1, 0]
+        )
+        .unwrap(),
+        0,
+        "FALSE: the event is not the object's, and the pack reads the record itself"
+    );
 }
 
 #[test]
@@ -5363,6 +6039,129 @@ fn the_bmp_handler_names_a_class_create_instance_builds() {
         g::AEE_SUCCESS
     );
     assert_ne!(rt.cpu.mem.read_u32(slot).unwrap(), 0);
+}
+
+/// iMelody is the one media class whose MIME packs spell two ways: the header's `audio/imy` and the
+/// `audio/imelody` the sample set's own system apps write. Both have to reach a class that
+/// `CreateInstance` really builds — a lookup that names a class the shell cannot make sends the
+/// caller one step into a refusal, which is the failure the BMP test above exists for.
+#[test]
+fn the_imelody_handler_answers_both_spellings_with_a_class_that_builds() {
+    let mut rt = Runtime::new();
+    let shell = rt.shell;
+    let get = abi::method_of("IShell", "GetHandler").unwrap();
+    for spelling in [
+        crate::audio::MIME_IMELODY,
+        crate::audio::MIME_IMELODY_LEGACY,
+    ] {
+        let name = put_cstr(&mut rt, spelling);
+        assert_eq!(
+            call_many(&mut rt, get, shell, &[g::AEECLSID_MEDIA, name]).unwrap(),
+            g::AEECLSID_MEDIAIMELODY,
+            "{spelling}"
+        );
+    }
+    let create = abi::method_of("IShell", "CreateInstance").unwrap();
+    let slot = rt.cpu.mem.alloc(4, 4).unwrap();
+    assert_eq!(
+        call_many(&mut rt, create, shell, &[g::AEECLSID_MEDIAIMELODY, slot]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_ne!(rt.cpu.mem.read_u32(slot).unwrap(), 0, "and it has an object");
+}
+
+/// The 4.0.2 format table files `audio/wav` under `AEECLSID_MEDIAADPCM` — the IMA-ADPCM player,
+/// which is the WAV player for a device that has one. The host decodes both the container and the
+/// payload, so the row has to name a class `CreateInstance` builds; before this it named nothing,
+/// and a pack that detected a WAV and asked who plays it was told nobody.
+#[test]
+fn the_wav_handler_names_the_adpcm_class_the_format_table_files_it_under() {
+    let mut rt = Runtime::new();
+    let shell = rt.shell;
+    let name = put_cstr(&mut rt, crate::audio::MIME_WAV);
+    let get = abi::method_of("IShell", "GetHandler").unwrap();
+    assert_eq!(
+        call_many(&mut rt, get, shell, &[g::AEECLSID_MEDIA, name]).unwrap(),
+        g::AEECLSID_MEDIAADPCM
+    );
+    let create = abi::method_of("IShell", "CreateInstance").unwrap();
+    let slot = rt.cpu.mem.alloc(4, 4).unwrap();
+    assert_eq!(
+        call_many(&mut rt, create, shell, &[g::AEECLSID_MEDIAADPCM, slot]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_ne!(rt.cpu.mem.read_u32(slot).unwrap(), 0);
+}
+
+/// `AEECLSID_MEDIADLS` is a bank, not a player: a pack creates it, hands `IDLS::Load` the bytes, and
+/// asks `IsLoaded`. The object exists for one reason — the audio module has read DLS since `dls.rs`
+/// landed, and nothing in the runtime could reach it.
+///
+/// The failure half matters as much as the success: a bank that does not parse must leave the object
+/// **unloaded** and answer with an error code, because a `IsLoaded` that says TRUE over a failed
+/// parse is a lie the caller cannot recover from.
+#[test]
+fn a_dls_object_loads_a_bank_and_reports_whether_it_holds_one() {
+    let mut rt = Runtime::new();
+    let shell = rt.shell;
+    let create = abi::method_of("IShell", "CreateInstance").unwrap();
+    let slot = rt.cpu.mem.alloc(4, 4).unwrap();
+    assert_eq!(
+        call_many(&mut rt, create, shell, &[g::AEECLSID_MEDIADLS, slot]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    let object = rt.cpu.mem.read_u32(slot).unwrap();
+    assert_ne!(object, 0, "the class has an object");
+
+    let loaded = abi::method_of("IDLS", "IsLoaded").unwrap();
+    let load = abi::method_of("IDLS", "Load").unwrap();
+    let unload = abi::method_of("IDLS", "Unload").unwrap();
+
+    let mut flag = rt.cpu.mem.alloc(4, 4).unwrap();
+    assert_eq!(call_many(&mut rt, loaded, object, &[flag]).unwrap(), g::AEE_SUCCESS);
+    assert_eq!(rt.cpu.mem.read_u32(flag).unwrap(), g::FALSE, "nothing loaded yet");
+
+    // A bank that is not one: the object has to stay unloaded and say so.
+    let junk = rt.cpu.mem.alloc(64, 4).unwrap();
+    rt.cpu.mem.write_bytes(junk, &[0x42u8; 64]).unwrap();
+    let outcome = rt.cpu.mem.alloc(4, 4).unwrap();
+    let junk_data = rt.cpu.mem.alloc(12, 4).unwrap();
+    let at = |field: &str| abi::offset_of("AEEMediaData", field).expect("the struct is in the tables");
+    rt.cpu.mem.write_u32(junk_data + at("clsData"), g::MMD_BUFFER).unwrap();
+    rt.cpu.mem.write_u32(junk_data + at("pData"), junk).unwrap();
+    rt.cpu.mem.write_u32(junk_data + at("dwSize"), 64).unwrap();
+    assert_eq!(
+        call_many(&mut rt, load, object, &[junk_data, 0, outcome]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_ne!(rt.cpu.mem.read_u32(outcome).unwrap(), 0, "and the parse failed");
+    assert_eq!(call_many(&mut rt, loaded, object, &[flag]).unwrap(), g::AEE_SUCCESS);
+    assert_eq!(rt.cpu.mem.read_u32(flag).unwrap(), g::FALSE, "still unloaded");
+
+    // A real one.
+    let bank = crate::audio::dls::tests::build(&crate::audio::dls::tests::Fixture::default());
+    let buffer = rt.cpu.mem.alloc(bank.len() as u32, 4).unwrap();
+    rt.cpu.mem.write_bytes(buffer, &bank).unwrap();
+    let data = rt.cpu.mem.alloc(12, 4).unwrap();
+    rt.cpu.mem.write_u32(data + at("clsData"), g::MMD_BUFFER).unwrap();
+    rt.cpu.mem.write_u32(data + at("pData"), buffer).unwrap();
+    rt.cpu.mem.write_u32(data + at("dwSize"), bank.len() as u32).unwrap();
+    assert_eq!(
+        call_many(&mut rt, load, object, &[data, 0, outcome]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_eq!(rt.cpu.mem.read_u32(outcome).unwrap(), 0, "this one parsed");
+    assert_eq!(call_many(&mut rt, loaded, object, &[flag]).unwrap(), g::AEE_SUCCESS);
+    assert_eq!(rt.cpu.mem.read_u32(flag).unwrap(), g::TRUE, "and it is held");
+    assert!(rt.dls.contains_key(&object), "the runtime kept the bank");
+
+    assert_eq!(
+        call_many(&mut rt, unload, object, &[0, outcome]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_eq!(call_many(&mut rt, loaded, object, &[flag]).unwrap(), g::AEE_SUCCESS);
+    assert_eq!(rt.cpu.mem.read_u32(flag).unwrap(), g::FALSE, "unloaded again");
+    assert!(!rt.dls.contains_key(&object));
 }
 
 #[test]
@@ -9300,7 +10099,7 @@ fn the_heap_statistics_move_with_the_heap_and_agree_across_both_routes() {
     // Returning the block has to come back down, or the figure is a high-water mark wearing the
     // name of a live one. Not asserted equal to `before`: this arena's free list does not give
     // every byte back — a tail below `MIN_SPLIT` is deliberately kept by the block it came out of
-    // (`src/mem.rs:92`) — so the properties that matter are "comes down" and "never below what was
+    // — so the properties that matter are "comes down" and "never below what was
     // live before anything was allocated". An earlier version asserted equality and failed; the
     // comment then blamed the bump cursor, which was also wrong, so it now says only what is
     // checked.
@@ -11070,7 +11869,7 @@ fn the_host_answers_the_file_manager_class_with_an_object_of_its_own() {
     // reportable one rather than a branch into the unknown.
     //
     // ⚠ This asserts the *synthesis*, and deliberately says nothing about which slots are filled:
-    // the file manager's own scoreboard is `tools/abi_coverage.py`'s business, and the slot that
+    // the file manager's own scoreboard is the coverage tool's business, and the slot that
     // used to be named here as a missing one moved out to
     // `a_slot_the_host_has_not_answered_is_named_and_not_guessed_at` when `ResolvePath` landed.
     let vtbl = rt.cpu.mem.read_u32(mgr).unwrap();
@@ -15247,6 +16046,56 @@ fn a_text_control_holds_thirty_two_characters_until_it_is_told_otherwise() {
     );
 }
 
+/// The reference text control's character path: both `EVT_CHAR` and `EVT_UPDATECHAR` append, an
+/// update leaves the character provisional, the next update or the commit replaces it, and `AVK_CLR`
+/// removes it. Stacking updates would leave every keystroke of a pinyin composition in the field.
+#[test]
+fn a_text_control_replaces_an_ime_provisional_character_instead_of_stacking_it() {
+    let mut rt = Runtime::new();
+    fake_module(&mut rt);
+    let ctl = service(&mut rt, g::AEECLSID_TEXTCTL);
+    let set_text = abi::method_of("ITextCtl", "SetText").unwrap();
+    let initial = put_aecho(&mut rt, "ab");
+    call_many(&mut rt, set_text, ctl, &[initial, u32::MAX]).unwrap();
+    rt.widgets.set_active(ctl, 1, false).unwrap();
+    let text = |rt: &Runtime| {
+        let at = rt.widgets.text(ctl).unwrap();
+        rt.cpu.mem.read_u16str(at, 64).unwrap()
+    };
+
+    rt.control_handle_event(ctl, g::EVT_UPDATECHAR, 'x' as u32, 0)
+        .unwrap();
+    assert_eq!(text(&rt), vec!['a' as u16, 'b' as u16, 'x' as u16]);
+    rt.control_handle_event(ctl, g::EVT_UPDATECHAR, 'y' as u32, 0)
+        .unwrap();
+    assert_eq!(
+        text(&rt),
+        vec!['a' as u16, 'b' as u16, 'y' as u16],
+        "an update replaces the provisional character"
+    );
+    rt.control_handle_event(ctl, g::EVT_CHAR, 'z' as u32, 0)
+        .unwrap();
+    assert_eq!(
+        text(&rt),
+        vec!['a' as u16, 'b' as u16, 'z' as u16],
+        "the commit replaces it once"
+    );
+    rt.control_handle_event(ctl, g::EVT_CHAR, 'w' as u32, 0)
+        .unwrap();
+    assert_eq!(
+        text(&rt),
+        vec!['a' as u16, 'b' as u16, 'z' as u16, 'w' as u16],
+        "later committed characters append"
+    );
+    rt.control_handle_event(ctl, g::EVT_KEY, g::AVK_CLR, 0)
+        .unwrap();
+    assert_eq!(
+        text(&rt),
+        vec!['a' as u16, 'b' as u16, 'z' as u16],
+        "CLR removes the last character"
+    );
+}
+
 /// `ILicense::SetUsesRemaining` is refused with the header's own code for this host's licence type:
 /// "EFAILED: if AEELicenseType is not of LT_USES", and `GetInfo` answers
 /// `LT_NONE` here. The two macros that reach this slot — `ILICENSE_IncrementUsesRemaining` and
@@ -15606,6 +16455,167 @@ fn a_battery_item_is_answered_by_the_bodys_own_codes() {
     );
 }
 
+/// `IFlip` is a query service, and the header's rule is that a device without a hinge must not
+/// create it. The default profile says `bFlip` is clear, so the class is refused; a profile that
+/// sets the flag gets one primary hinge at the closed position, and every id the device does not
+/// have is refused rather than answered with a made-up angle.
+#[test]
+fn a_flip_capable_device_answers_the_read_only_hinge_queries() {
+    let mut rt = Runtime::new();
+    let create = abi::method_of("IShell", "CreateInstance").unwrap();
+    let shell = rt.shell;
+    let ppv = rt.cpu.mem.alloc(4, 4).unwrap();
+    rt.cpu.mem.write_u32(ppv, 0).unwrap();
+    assert_eq!(
+        call_many(&mut rt, create, shell, &[g::AEECLSID_FLIP, ppv]).unwrap(),
+        g::AEE_ECLASSNOTSUPPORT,
+        "the default profile has no hinge"
+    );
+
+    rt.device.flags.flip = true;
+    let flip = new_service(&mut rt, g::AEECLSID_FLIP);
+
+    let qi = abi::method_of("IFlip", "QueryInterface").unwrap();
+    for iid in [g::AEEIID_IFLIP, g::AEECLSID_FLIP] {
+        rt.cpu.mem.write_u32(ppv, 0).unwrap();
+        assert_eq!(
+            call_many(&mut rt, qi, flip, &[iid, ppv]).unwrap(),
+            g::AEE_SUCCESS
+        );
+        assert_eq!(rt.cpu.mem.read_u32(ppv).unwrap(), flip);
+    }
+    rt.cpu.mem.write_u32(ppv, 0xffff_ffff).unwrap();
+    assert_eq!(
+        call_many(&mut rt, qi, flip, &[0x1234_5678, ppv]).unwrap(),
+        g::AEE_ECLASSNOTSUPPORT
+    );
+    assert_eq!(rt.cpu.mem.read_u32(ppv).unwrap(), 0, "a refusal clears the slot");
+
+    // The list: one flip, id zero, and the count is written even when the list is too small.
+    let list = abi::method_of("IFlip", "GetFlipIDList").unwrap();
+    let count = rt.cpu.mem.alloc(2, 2).unwrap();
+    rt.cpu.mem.write_u16(count, 0).unwrap();
+    assert_eq!(
+        call_many(&mut rt, list, flip, &[0, count]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_eq!(rt.cpu.mem.read_u16(count).unwrap(), 1);
+    let one = rt.cpu.mem.alloc(4, 4).unwrap();
+    rt.cpu.mem.write_u32(one, 0xdead_beef).unwrap();
+    rt.cpu.mem.write_u16(count, 0).unwrap();
+    assert_eq!(
+        call_many(&mut rt, list, flip, &[one, count]).unwrap(),
+        g::AEE_EBUFFERTOOSMALL
+    );
+    assert_eq!(rt.cpu.mem.read_u16(count).unwrap(), 1);
+    assert_eq!(
+        rt.cpu.mem.read_u32(one).unwrap(),
+        0xdead_beef,
+        "a list that cannot hold the flip is not written"
+    );
+    rt.cpu.mem.write_u16(count, 1).unwrap();
+    assert_eq!(
+        call_many(&mut rt, list, flip, &[one, count]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_eq!(rt.cpu.mem.read_u32(one).unwrap(), 0);
+    assert_eq!(
+        call_many(&mut rt, list, flip, &[one, 0]).unwrap(),
+        g::AEE_EBADPARM
+    );
+
+    // The extended info: size first, then the flip id.
+    let info_ex = rt.cpu.mem.alloc(16, 4).unwrap();
+    let get_info = abi::method_of("IFlip", "GetFlipInfoEx").unwrap();
+    rt.cpu.mem.write_u16(info_ex, 16).unwrap();
+    rt.cpu.mem.write_u32(info_ex + 4, 0).unwrap();
+    assert_eq!(
+        call_many(&mut rt, get_info, flip, &[info_ex]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_eq!(rt.cpu.mem.read_u32(info_ex + 4).unwrap(), 0);
+    assert_eq!(
+        rt.cpu.mem.read_u32(info_ex + 8).unwrap(),
+        g::NMASK_DEVICENOTIFIER_FLIP
+    );
+    assert_eq!(rt.cpu.mem.read_u32(info_ex + 12).unwrap(), 0);
+    rt.cpu.mem.write_u16(info_ex, 12).unwrap();
+    assert_eq!(
+        call_many(&mut rt, get_info, flip, &[info_ex]).unwrap(),
+        g::AEE_EVERSIONNOTSUPPORT
+    );
+    rt.cpu.mem.write_u16(info_ex, 16).unwrap();
+    rt.cpu.mem.write_u32(info_ex + 4, 1).unwrap();
+    assert_eq!(
+        call_many(&mut rt, get_info, flip, &[info_ex]).unwrap(),
+        g::AEE_EUNSUPPORTED
+    );
+    assert_eq!(
+        call_many(&mut rt, get_info, flip, &[0]).unwrap(),
+        g::AEE_EBADPARM
+    );
+
+    // Current, min and max are the same closed position for the one id.
+    let position = abi::method_of("IFlip", "GetFlipPosition").unwrap();
+    let info = rt.cpu.mem.alloc(4, 4).unwrap();
+    for desired in [1, 2, 3] {
+        rt.cpu.mem.write_u32(info, 0).unwrap();
+        assert_eq!(
+            call_many(&mut rt, position, flip, &[info, desired]).unwrap(),
+            g::AEE_SUCCESS
+        );
+        assert_eq!(rt.cpu.mem.read_u32(info).unwrap(), 0);
+    }
+    rt.cpu.mem.write_u32(info, 1).unwrap();
+    assert_eq!(
+        call_many(&mut rt, position, flip, &[info, 1]).unwrap(),
+        g::AEE_EUNSUPPORTED
+    );
+    assert_eq!(
+        rt.cpu.mem.read_u32(info).unwrap(),
+        1,
+        "an unsupported id leaves the caller's word alone"
+    );
+    rt.cpu.mem.write_u32(info, 0).unwrap();
+    assert_eq!(
+        call_many(&mut rt, position, flip, &[info, 0]).unwrap(),
+        g::AEE_EBADPARM
+    );
+    assert_eq!(
+        call_many(&mut rt, position, flip, &[0, 1]).unwrap(),
+        g::AEE_EBADPARM
+    );
+
+    // No writable parm; the one readable parm is the support query itself.
+    let set = abi::method_of("IFlip", "SetParm").unwrap();
+    assert_eq!(
+        call_many(&mut rt, set, flip, &[0, 1, 0, 0]).unwrap(),
+        g::AEE_EUNSUPPORTED
+    );
+    let get = abi::method_of("IFlip", "GetParm").unwrap();
+    let out = rt.cpu.mem.alloc(4, 4).unwrap();
+    rt.cpu.mem.write_u32(out, 0xdead_beef).unwrap();
+    assert_eq!(
+        call_many(&mut rt, get, flip, &[0, 1, 1, out]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_eq!(rt.cpu.mem.read_u32(out).unwrap(), 1);
+    rt.cpu.mem.write_u32(out, 0xdead_beef).unwrap();
+    assert_eq!(
+        call_many(&mut rt, get, flip, &[0, 1, 2, out]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_eq!(rt.cpu.mem.read_u32(out).unwrap(), 0);
+    assert_eq!(
+        call_many(&mut rt, get, flip, &[0, 2, 0, out]).unwrap(),
+        g::AEE_EUNSUPPORTED
+    );
+    assert_eq!(
+        call_many(&mut rt, get, flip, &[1, 1, 1, out]).unwrap(),
+        g::AEE_EBADPARM
+    );
+}
+
 /// The handler registry: `SetHandler` writes a name, `GetHandler` reads it back, and the body's own
 /// codes are the branches this test walks.
 ///
@@ -15815,7 +16825,7 @@ fn the_numbered_displays_answer_the_default_display_state() {
 
 /// The Carrier media module's three faces are one body: `IMediaMA3.dll` registers `audio/mid`,
 /// `audio/mmf` and `audio/spf` against three class ids and implements them with the same 14-slot
-/// `IMedia` (`BREW_JP_ABI.md` §6.1). The SPF face is served for the same reason the MMF row is —
+/// `IMedia` (the KDDI ABI note). The SPF face is served for the same reason the MMF row is —
 /// the player behind it is this host's SMAF engine — and a lookup has to land on it, because the
 /// J2B runtime creates the class by id rather than through the registry.
 #[test]
@@ -16677,6 +17687,31 @@ fn start_applet_builds_the_applet_and_runs_its_event_loop() {
         rt.send_event(g::EVT_KEY, 0, 0),
         Err(Error::Hle(HleError::NoApplet))
     ));
+    // A pack's own constructor may post itself a private event before the shell adopts the
+    // applet: the class is on `creating` and `applet` is still 0. The async post is queued for
+    // whatever starts; the synchronous one has no applet to call and keeps the refusal.
+    rt.creating.push(f.cls);
+    assert_eq!(
+        call_many(
+            &mut rt,
+            send,
+            shell,
+            &[g::EVTFLG_ASYNC, f.cls, private, 0, 1]
+        )
+        .unwrap(),
+        g::TRUE,
+        "a private event posted from the constructor is queued for the applet it names"
+    );
+    assert!(
+        matches!(rt.queue.back(), Some(Job::Event { evt, owner: 0, .. }) if *evt == private),
+        "queued with no owner yet, which `owned` hands to whatever starts"
+    );
+    assert_eq!(
+        call_many(&mut rt, send, shell, &[0, f.cls, private, 0, 1]).unwrap(),
+        g::FALSE,
+        "a synchronous send has no applet to deliver to before adoption"
+    );
+    rt.creating.pop();
 }
 
 /// The same fake applet, reshaped into Brew MP's `AEEApplet`: `pvt` at 0 pointing at the table,
@@ -20496,6 +21531,79 @@ fn the_bmp_decoder_is_one_object_with_two_faces() {
     );
 }
 
+/// `AEECLSID_PNGDECODER` has the same two faces as the BMP decoder, but answering with the BMP
+/// class would make a caller that checks the class id believe it got something else. The round trip
+/// also has to use the picture decoder rather than `resource::bmp`: PNG bytes fed to a BMP decoder
+/// are not a BMP, while the same bytes fed here are a picture.
+#[test]
+fn the_png_decoder_keeps_its_own_class_and_decodes_png_bytes() {
+    let mut rt = Runtime::new();
+    fake_module(&mut rt);
+    let ppv = rt.cpu.mem.alloc(4, 4).unwrap();
+    rt.cpu.mem.write_u32(ppv, 0xffff_ffff).unwrap();
+    let create = abi::method_of("IShell", "CreateInstance").unwrap();
+    let shell = rt.shell;
+    assert_eq!(
+        call_many(&mut rt, create, shell, &[g::AEECLSID_PNGDECODER, ppv]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    let decoder = rt.cpu.mem.read_u32(ppv).unwrap();
+    assert_eq!(
+        rt.hle.object(decoder).map(|o| o.iface),
+        Some("IImageDecoder"),
+        "the first face is the one `HOST_SERVICES` lists first"
+    );
+
+    let qi = abi::method_of("IImageDecoder", "QueryInterface").unwrap();
+    rt.cpu.mem.write_u32(ppv, 0).unwrap();
+    assert_eq!(
+        call_many(&mut rt, qi, decoder, &[g::AEEIID_IForceFeed, ppv]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    let feed = rt.cpu.mem.read_u32(ppv).unwrap();
+    assert_ne!(feed, decoder);
+    assert_eq!(rt.hle.object(feed).map(|o| o.iface), Some("IForceFeed"));
+    // A query for the class id goes through `answer_qi`, which uses the class the object was built
+    // with. Asserting it here is what stops the shared vtable from answering as the BMP decoder.
+    rt.cpu.mem.write_u32(ppv, 0).unwrap();
+    assert_eq!(
+        call_many(&mut rt, qi, decoder, &[g::AEECLSID_PNGDECODER, ppv]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_eq!(rt.cpu.mem.read_u32(ppv).unwrap(), decoder);
+
+    let png = grey_png(7, 5);
+    let src = rt.cpu.mem.alloc(png.len() as u32, 1).unwrap();
+    rt.cpu.mem.write_bytes(src, &png).unwrap();
+    let write = abi::method_of("IForceFeed", "Write").unwrap();
+    assert_eq!(
+        call_many(&mut rt, write, feed, &[src, png.len() as u32]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    let out = rt.cpu.mem.alloc(4, 4).unwrap();
+    let get = abi::method_of("IImageDecoder", "GetBitmap").unwrap();
+    rt.cpu.mem.write_u32(out, 0).unwrap();
+    assert_eq!(call_many(&mut rt, get, decoder, &[out]).unwrap(), g::AEE_SUCCESS);
+    assert_ne!(rt.cpu.mem.read_u32(out).unwrap(), 0, "a decoded bitmap");
+    let rop = abi::method_of("IImageDecoder", "GetRop").unwrap();
+    assert_eq!(call_many(&mut rt, rop, decoder, &[]).unwrap(), g::AEE_RO_COPY);
+
+    rt.cpu.mem.write_u32(out, 0).unwrap();
+    assert_eq!(
+        call_many(&mut rt, get, decoder, &[out]).unwrap(),
+        g::AEE_EFAILED,
+        "GetBitmap consumes the feed"
+    );
+    let reset = abi::method_of("IForceFeed", "Reset").unwrap();
+    assert_eq!(call_many(&mut rt, reset, feed, &[]).unwrap(), 0);
+    assert_eq!(
+        call_many(&mut rt, write, feed, &[src, png.len() as u32]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    rt.cpu.mem.write_u32(out, 0).unwrap();
+    assert_eq!(call_many(&mut rt, get, decoder, &[out]).unwrap(), g::AEE_SUCCESS);
+}
+
 /// `IBitmapRot` — the rotation face of a bitmap, reached the way its header says: "obtained by calling a
 /// **bitmap's** `QueryInterface` method with an interface ID of `AEEIID_BITMAPROT`".
 ///
@@ -21141,12 +22249,12 @@ fn a_notification_reaches_the_applet_that_asked_for_it() {
 
     // A delivery whose applet raises another one. The applet's `HandleEvent` becomes this slot's own
     // trap site — one `SVC`, i.e. the second call arriving while the first is still delivering —
-    // which is the shape `EREENTERED` exists for ().
+    // which is the shape `EREENTERED` exists for.
     //
     // ⚠ Two things about this device are worth spelling out, because the first version of it was
     // inert in exactly the way a reset-class assertion is inert:
     //
-    // 1. `Cpu::supervisor` (`cpu/mod.rs:682-687`) takes an `SVC` by branching to `LR` — a stub stands
+    // 1. `Cpu::supervisor` takes an `SVC` by branching to `LR` — a stub stands
     //    in for a function reached with `BLX` — so **nothing after the `SVC` in a stub ever runs**.
     // 2. The registers the `SVC` sees are the caller's, and the caller here is the delivery itself,
     //    which hands over `(EVT_NOTIFY, 0, note)`. With `r2` as the mask, a bare `SVC` lands on the
@@ -21539,6 +22647,99 @@ fn a_stream_handed_to_an_image_becomes_the_picture_it_reports() {
         "the refusal is said: {:?}",
         rt.display.quiet
     );
+}
+
+/// `AEECLSID_JPEG` is the viewer class, not `AEECLSID_JPEGDECODER`: the constructor creates the
+/// decoder and hands it to the generic viewer, and the viewer class adds no state. Serving it as an
+/// `IImage` is therefore the same door the PNG and BMP viewers use, and a JPEG stream has to become
+/// the picture that door reports.
+#[test]
+fn the_jpeg_viewer_is_an_image_that_decodes_a_jpeg_stream() {
+    let mut rt = Runtime::new();
+    new_display(&mut rt);
+    let image = new_service(&mut rt, g::AEECLSID_JPEG);
+    assert_eq!(
+        rt.hle.object(image).map(|o| o.iface),
+        Some("IImage"),
+        "the viewer class is the image interface"
+    );
+
+    let jpeg = crate::resource::JPEG_GRAY;
+    let data = rt.cpu.mem.alloc(jpeg.len() as u32, 1).unwrap();
+    rt.cpu.mem.write_bytes(data, jpeg).unwrap();
+    let stream = new_service(&mut rt, g::AEECLSID_MEMASTREAM);
+    let set = abi::method_of("IMemAStream", "Set").unwrap();
+    call_many(
+        &mut rt,
+        set,
+        stream,
+        &[data, jpeg.len() as u32, 0, 0],
+    )
+    .unwrap();
+    let set_stream = abi::method_of("IImage", "SetStream").unwrap();
+    call_many(&mut rt, set_stream, image, &[stream]).unwrap();
+    assert!(
+        rt.display.quiet.is_empty(),
+        "a JPEG this host can decode must not be noted as a refusal: {:?}",
+        rt.display.quiet
+    );
+
+    let info = rt.cpu.mem.alloc(10, 2).unwrap();
+    let get = abi::method_of("IImage", "GetInfo").unwrap();
+    call_many(&mut rt, get, image, &[info]).unwrap();
+    assert_eq!(rt.cpu.mem.read_u16(info).unwrap(), 3);
+    assert_eq!(rt.cpu.mem.read_u16(info + 2).unwrap(), 2);
+}
+
+/// `AEECLSID_GIF` is the other viewer class in the same block (`AEECLSID_VIEW+3`), and `AEECGIF.h`
+/// names `IImage` as its only interface. The class adds no state; the GIF decoder and its frame list
+/// already exist, so this is the same `SetStream` door as the PNG and JPEG viewers.
+#[test]
+fn the_gif_viewer_is_an_image_that_decodes_a_gif_stream() {
+    fn gif(w: u16, h: u16) -> Vec<u8> {
+        let palette = [0u8, 0, 0, 255, 255, 255];
+        let mut out = Vec::new();
+        {
+            let mut enc = gif::Encoder::new(&mut out, w, h, &palette).unwrap();
+            enc.write_frame(&gif::Frame::from_indexed_pixels(
+                w,
+                h,
+                vec![0u8; (w * h) as usize],
+                None,
+            ))
+            .unwrap();
+        }
+        out
+    }
+
+    let mut rt = Runtime::new();
+    new_display(&mut rt);
+    let image = new_service(&mut rt, g::AEECLSID_GIF);
+    assert_eq!(
+        rt.hle.object(image).map(|o| o.iface),
+        Some("IImage"),
+        "the viewer class is the image interface"
+    );
+
+    let bytes = gif(4, 2);
+    let data = rt.cpu.mem.alloc(bytes.len() as u32, 1).unwrap();
+    rt.cpu.mem.write_bytes(data, &bytes).unwrap();
+    let stream = new_service(&mut rt, g::AEECLSID_MEMASTREAM);
+    let set = abi::method_of("IMemAStream", "Set").unwrap();
+    call_many(&mut rt, set, stream, &[data, bytes.len() as u32, 0, 0]).unwrap();
+    let set_stream = abi::method_of("IImage", "SetStream").unwrap();
+    call_many(&mut rt, set_stream, image, &[stream]).unwrap();
+    assert!(
+        rt.display.quiet.is_empty(),
+        "a GIF this host can decode must not be noted as a refusal: {:?}",
+        rt.display.quiet
+    );
+
+    let info = rt.cpu.mem.alloc(10, 2).unwrap();
+    let get = abi::method_of("IImage", "GetInfo").unwrap();
+    call_many(&mut rt, get, image, &[info]).unwrap();
+    assert_eq!(rt.cpu.mem.read_u16(info).unwrap(), 4);
+    assert_eq!(rt.cpu.mem.read_u16(info + 2).unwrap(), 2);
 }
 
 /// A picture a test can hand the guest: `w` x `h` of one mid-grey, so an assertion can name both
@@ -23755,7 +24956,17 @@ fn the_host_ships_only_the_handlers_it_can_stand_behind() {
     // come from a document, not from one file. The ask that reaches us is the extension-shaped
     // one above, and no `.midi` file exists in the classic sample set at all (9 audio files, all
     // `.mid`, all parseable as SMF).
-    for mime in ["audio/wav", "audio/midi", "video/pmd"] {
+    // `audio/wav` used to be in this list, and the row that takes it out is the format table's
+    // own: 4.0.2 files `audio/wav` under `AEECLSID_MEDIAADPCM` (extension `wav`, "IMA-ADPCM",
+    // "[CMX-based devices only]"). Both halves now exist — the host decodes RIFF/WAVE and its
+    // ADPCM payload, and the class is served — so the lookup names a class `CreateInstance` really
+    // builds, which is the whole rule this test exists to hold.
+    assert_eq!(
+        ask(&mut rt, g::AEECLSID_MEDIA, audio::MIME_WAV),
+        g::AEECLSID_MEDIAADPCM,
+        "the WAV row comes from the format table, and the class behind it is served"
+    );
+    for mime in ["audio/midi", "video/pmd"] {
         assert_eq!(
             ask(&mut rt, g::AEECLSID_MEDIA, mime),
             0,
@@ -23807,15 +25018,28 @@ fn the_host_ships_only_the_handlers_it_can_stand_behind() {
         0,
         "and the class the row names is one the shell builds an object for"
     );
-    // GIF and JPEG stay out for the same reason BMP was out before the row: no `HOST_SERVICES`
-    // entry exists for either, so naming one would hand the caller a refusal one step later.
-    for mime in ["image/gif", "image/jpeg"] {
-        assert_eq!(
-            ask(&mut rt, g::HTYPE_VIEWER, mime),
-            0,
-            "{mime} names no class this host can create"
-        );
-    }
+    // JPEG has both halves too: the `IImage` in `HOST_SERVICES` and the row here.
+    let jpeg_cls = ask(&mut rt, g::HTYPE_VIEWER, crate::resource::MIME_JPEG);
+    assert_eq!(jpeg_cls, g::AEECLSID_JPEG);
+    assert_ne!(
+        new_service(&mut rt, jpeg_cls),
+        0,
+        "and the class the row names is one the shell builds an object for"
+    );
+    // GIF has both halves now too. The negative case is a format with no viewer class at all, so
+    // the row cannot be confused with a name that is merely unimplemented.
+    let gif_cls = ask(&mut rt, g::HTYPE_VIEWER, crate::resource::MIME_GIF);
+    assert_eq!(gif_cls, g::AEECLSID_GIF);
+    assert_ne!(
+        new_service(&mut rt, gif_cls),
+        0,
+        "and the class the row names is one the shell builds an object for"
+    );
+    assert_eq!(
+        ask(&mut rt, g::HTYPE_VIEWER, "image/tiff"),
+        0,
+        "a format with no viewer class has no handler"
+    );
     // Two bases are two questions, and a row must not answer across them: a pack looking for the sound
     // handler that were handed an image viewer would create an `IImage` and reach for `IMedia`'s slots.
     assert_eq!(
@@ -27090,7 +28314,7 @@ fn a_resource_string_is_bounded_by_the_byte_size_the_caller_named() {
 /// own units: the buffer a pack reads is the same kind of string it would have built itself.
 #[test]
 fn a_resource_string_reaches_the_guest_in_the_devices_units() {
-    // A carrier container marker (S_JIS) followed by はじから.
+    // A carrier container marker (S_JIS) followed by `はじから`.
     let body = [0xfd, 0xfe, 0x82, 0xcd, 0x82, 0xb6, 0x82, 0xa9, 0x82, 0xe7];
     let dir = resource_dir(
         "string-sjis",
@@ -27163,11 +28387,12 @@ fn a_size_only_resource_query_answers_minus_one_and_the_size() {
     )
     .unwrap();
     assert_eq!(answer, u32::MAX, "the documented answer to a size query");
-    // The size is the record as the container stores it, property block included: the twelve-byte
-    // `image/bmp` block and the four-byte payload. That is the same count `LoadResData` copies.
+    // A binary record is its payload from the first byte — the property block belongs to the two
+    // kinds the shell hands back as objects and as text. So the size is the four bytes the fixture
+    // wrote, which is also what `LoadResData` copies.
     assert_eq!(
         rt.cpu.mem.read_u32(psize).unwrap(),
-        16,
+        4,
         "and the size it measured lands in the caller's word"
     );
     let _ = std::fs::remove_dir_all(&dir);
@@ -27972,8 +29197,8 @@ fn a_free_of_space_the_arena_never_owed_is_recorded_as_a_refusal() {
 }
 
 /// The key codes a held-back-release list is holding, without its owner column.
-fn codes(list: &[(u32, u32)]) -> Vec<u32> {
-    list.iter().map(|(code, _)| *code).collect()
+fn codes(list: &[(u32, u32, u32)]) -> Vec<u32> {
+    list.iter().map(|(code, _, _)| *code).collect()
 }
 
 /// A queued event is delivered to the applet it was posted for, not to whoever is running.
@@ -28050,6 +29275,7 @@ fn closing_an_applet_leaves_the_work_of_the_one_under_it_alone() {
     });
     rt.held.push(HeldKey {
         code: g::AVK_DOWN,
+        modifiers: 0,
         next: rt.clock_ms + 50,
         owner: PARENT,
     });
@@ -28345,10 +29571,11 @@ fn a_snapshot_carries_the_work_a_run_still_has_to_do() {
     });
     rt.held.push(HeldKey {
         code: 5,
+        modifiers: 0,
         next: 1500,
         owner: applet,
     });
-    rt.pending_release.push((5, applet));
+    rt.pending_release.push((5, applet, 0));
 
     let block = rt.snapshot();
     // Empty every one of them, then roll back.
@@ -28385,7 +29612,7 @@ fn a_snapshot_carries_the_work_a_run_still_has_to_do() {
     assert_eq!(rt.held[0].next, 1500, "with its next repeat");
     assert_eq!(
         rt.pending_release,
-        vec![(5, applet)],
+        vec![(5, applet, 0)],
         "and the release it is waiting on"
     );
     assert_eq!(
@@ -48959,5 +50186,63 @@ fn an_igraphics_mirrors_its_canvas_where_the_private_record_keeps_it() {
         rt.hle.object(other).expect("an object").len,
         8,
         "zero is the off switch: no word is reserved for a mirror"
+    );
+}
+
+#[test]
+fn the_clock_helpers_answer_from_the_clock_without_the_generic_dispatch() {
+    // `dispatch_inner` takes these three before the label lookup and the interface match, because one
+    // pack in the sample set asked for the uptime 9.4 million times in four seconds. The fast path is
+    // only allowed to answer what the helper would have answered, so the two are pinned together here:
+    // the same id, the same number, and the seconds one divided.
+    let id = |name: &str| abi::helper_id(abi::offset_of("AEEHelperFuncs", name).unwrap());
+    let (label, answer) = clock_helper(id("aee_GetUpTimeMS"), 4321).expect("a clock helper");
+    assert!(label.ends_with("aee_GetUpTimeMS"), "{label}");
+    assert_eq!(answer, 4321);
+    assert_eq!(clock_helper(id("aee_GetTimeMS"), 4321).unwrap().1, 4321);
+    assert_eq!(clock_helper(id("aee_GetSeconds"), 4321).unwrap().1, 4);
+    // Every other dispatch — including an id that is not a helper at all — still takes the long way.
+    assert!(clock_helper(id("aee_GetRand"), 4321).is_none());
+    assert!(clock_helper(0, 4321).is_none());
+}
+
+/// A media class this host knows of and does not build is refused **by name**, with the reason, rather
+/// than by the same silent `ENOTSUP` a typo would get.
+///
+/// The reason is the part that matters to whoever reads a run: "AMR has no reference vectors to check
+/// a decoder against" is a different absence from "SAF is described nowhere", and a person deciding
+/// whether to implement one of them needs to know which they are looking at.
+#[test]
+fn an_unserved_media_class_is_refused_with_its_reason() {
+    let create = abi::method_of("IShell", "CreateInstance").unwrap();
+    let mut rt = Runtime::new();
+    let shell = rt.shell;
+    let slot = rt.cpu.mem.alloc(4, 4).unwrap();
+    assert_eq!(
+        call_many(&mut rt, create, shell, &[g::AEECLSID_MEDIAAMR, slot]).unwrap(),
+        g::AEE_ECLASSNOTSUPPORT,
+        "the class is not built, so the call refuses"
+    );
+    assert_eq!(rt.cpu.mem.read_u32(slot).unwrap(), 0, "a refusal leaves NULL");
+    assert!(
+        rt.display
+            .quiet
+            .iter()
+            .any(|note| note.contains("MEDIAAMR") && note.contains("reference vectors")),
+        "the note has to name the class and why: {:?}",
+        rt.display.quiet
+    );
+
+    // And the control: a class this host *does* build is still built, so the new arm is not a
+    // refusal that swallowed the working table.
+    let slot2 = rt.cpu.mem.alloc(4, 4).unwrap();
+    assert_eq!(
+        call_many(&mut rt, create, shell, &[g::AEECLSID_MEDIAMIDI, slot2]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_ne!(
+        rt.cpu.mem.read_u32(slot2).unwrap(),
+        0,
+        "a served class still hands back an object"
     );
 }

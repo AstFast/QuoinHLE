@@ -3,8 +3,8 @@
 //! [`crate::runtime`] follows the naming an `ISoundPlayer` is handed to the bytes behind it and
 //! stops there, deliberately. Decoding is not the runtime's job, and a run that has to stay
 //! reproducible to the byte cannot depend on a sound card existing. This module is the other half —
-//! what turns those bytes into noise — and it sits beside [`crate::egui_window`] because it has the
-//! same two properties that put the window there: it needs a real device, and none of it runs
+//! what turns those bytes into noise — and it lives behind the same switch the window does
+//! (`device`, and a front end to open a speaker to): it needs a real device, and none of it runs
 //! unless a person is watching.
 //!
 //! # Why these crates
@@ -23,10 +23,10 @@
 //! here is what lets the forward window and a reverse one share a decoder; both crates are pure Rust,
 //! so the audio path still needs no C toolchain.
 //!
-//! [`cpal`] is the device. It is the lower half of the pair on purpose: what this host has is a
-//! stream it renders, not a file it opens, so the bottom of the stack wants a callback to fill
-//! rather than a player with a queue. It reaches WASAPI, CoreAudio and ALSA from one piece of code,
-//! and on Windows it needs no feature flag and no extra toolchain.
+//! The device is the front end's, not this crate's: [`Speaker::mix`] renders whatever frames the
+//! host's clock asks for, and QuoinUI turns those into cpal, WebAudio or a libretro audio batch.
+//! That is what keeps a sound card out of the kernel's dependency set and lets one mixer serve the
+//! desktop window, the browser worker and RetroArch alike.
 //!
 //! # When a clip is parsed, which is the decision this file got wrong once
 //!
@@ -95,8 +95,8 @@
 //! what the two strong records say, not what the instrument inside the phone was made of.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::fs::File;
-use std::io::{BufReader, Cursor};
+use std::io::Cursor;
+use std::sync::atomic::AtomicBool;
 use std::path::Path;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
@@ -129,12 +129,9 @@ pub fn tracing() -> bool {
     audio_trace_enabled()
 }
 
-#[cfg(feature = "device")]
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-#[cfg(feature = "device")]
-use cpal::{FromSample, SizedSample};
 use midly::live::LiveEvent;
 use midly::{MetaMessage, MidiMessage, Smf, Timing, TrackEventKind};
+use crate::audio::engine::VoiceEngine;
 use rustysynth::{MidiFile, SoundFont, Synthesizer, SynthesizerSettings};
 
 use crate::abi::generated as g;
@@ -171,7 +168,20 @@ const MAX_SPEED: usize = 4;
 /// effect a scene touches — and it is a few per cent of what the same pack's images already cost.
 /// Nothing is lost when a clip goes: the mixer holds its own `Arc` to the samples, so a clip that is
 /// playing keeps playing and only a *later* play of the evicted one decodes again.
+///
+/// **It bounds the cache, and only the cache.** A clip past [`STREAM_ABOVE_FRAMES`] is never stored
+/// here: it is read as it plays through a decoder thread, so its cost is the fixed 32 KB of ring the
+/// stream owns rather than anything proportional to its length. A three-minute track therefore costs
+/// the same as a three-second one, and the number below stays a statement about *short* clips — the
+/// sound effects and stingers a scene holds at once.
 const PCM_BUDGET_SAMPLES: usize = 8 << 20;
+
+/// The most samples a clip may be converted to when it is handed to the mixer at the mixer's own
+/// rate. The conversion is a transient copy — the mixer takes it and the voice drops it — so this is
+/// a bound on the peak, not on a cache. Thirty-two megabytes is about a minute at 44.1 kHz, which
+/// covers an effect, a ringtone and a menu loop; a longer clip keeps the per-sample read rather than
+/// doubling itself in flight.
+const RESAMPLE_CAP_SAMPLES: usize = 8 << 20;
 
 /// Sources at least this big are decoded on the helper thread rather than on the caller's.
 ///
@@ -404,7 +414,7 @@ impl Clip {
 /// [`Clip::parse`], and the synth owns all voice state. Keeping the event list here is also what makes
 /// a future reverse window possible without another decoder.
 struct Sequencer {
-    synthesizer: Synthesizer,
+    engine: Box<dyn VoiceEngine>,
     clip: Option<Arc<Clip>>,
     speed: f64,
     /// Semitones to shift every sounding key by, from `ISoundPlayer::SetTune`.
@@ -425,10 +435,10 @@ struct Sequencer {
 }
 
 impl Sequencer {
-    fn new(synthesizer: Synthesizer) -> Self {
-        let block_wrote = synthesizer.get_block_size();
+    fn new(engine: Box<dyn VoiceEngine>) -> Self {
+        let block_wrote = engine.block_size();
         Self {
-            synthesizer,
+            engine,
             clip: None,
             speed: 1.0,
             tune: 0,
@@ -444,14 +454,14 @@ impl Sequencer {
 
     fn play(&mut self, clip: &Arc<Clip>) {
         self.clip = Some(Arc::clone(clip));
-        self.block_wrote = self.synthesizer.get_block_size();
+        self.block_wrote = self.engine.block_size();
         self.current_time = 0.0;
         self.event_index = 0;
         self.reverse = false;
         self.window_start = 0.0;
         self.window_stop = clip.length;
         self.finished = false;
-        self.synthesizer.reset();
+        self.engine.reset();
     }
 
     /// Place the current clip on a media window, in milliseconds. Reverse windows play the mirrored
@@ -483,14 +493,14 @@ impl Sequencer {
             &clip.events
         };
         self.event_index = events.partition_point(|event| event.time < start);
-        self.block_wrote = self.synthesizer.get_block_size();
+        self.block_wrote = self.engine.block_size();
         self.finished = false;
-        self.synthesizer.reset();
+        self.engine.reset();
     }
 
     fn stop(&mut self) {
         self.clip = None;
-        self.synthesizer.reset();
+        self.engine.reset();
     }
 
     #[cfg(test)]
@@ -506,12 +516,7 @@ impl Sequencer {
             let Some(key) = shift_key(self.tune, channel, command, data1) else {
                 return;
             };
-            self.synthesizer.process_midi_message(
-                i32::from(channel),
-                i32::from(command),
-                i32::from(key),
-                i32::from(data2),
-            );
+            self.engine.message(channel, command, key, data2);
         }
     }
 
@@ -526,7 +531,7 @@ impl Sequencer {
             return;
         }
         self.tune = step;
-        self.synthesizer.note_off_all(false);
+        self.engine.note_off_all(false);
     }
 
     fn set_speed(&mut self, value: f64) {
@@ -544,7 +549,7 @@ impl Sequencer {
         );
         let mut wrote = 0;
         while wrote < left.len() {
-            if self.block_wrote == self.synthesizer.get_block_size() {
+            if self.block_wrote == self.engine.block_size() {
                 // The window's stop is the only end condition there is, and a zero-length one is a
                 // window that ends at once — the same rule the PCM sources follow. It used to
                 // require `window_stop > window_start` here, which turned `MM_PARM_POS` saying
@@ -554,7 +559,7 @@ impl Sequencer {
                 // them. A pack asking for nothing got a drone instead.
                 if self.current_time >= self.window_stop {
                     if !self.finished {
-                        self.synthesizer.note_off_all(false);
+                        self.engine.note_off_all(false);
                         self.finished = true;
                     }
                 } else {
@@ -562,16 +567,16 @@ impl Sequencer {
                 }
                 self.block_wrote = 0;
                 if !self.finished {
-                    self.current_time += self.speed * self.synthesizer.get_block_size() as f64
-                        / self.synthesizer.get_sample_rate() as f64;
+                    self.current_time += self.speed * self.engine.block_size() as f64
+                        / self.engine.sample_rate() as f64;
                     if self.current_time >= self.window_stop {
                         self.current_time = self.window_stop;
                     }
                 }
             }
-            let block = self.synthesizer.get_block_size();
+            let block = self.engine.block_size();
             let rem = (block - self.block_wrote).min(left.len() - wrote);
-            self.synthesizer.render(
+            self.engine.render(
                 &mut left[wrote..wrote + rem],
                 &mut right[wrote..wrote + rem],
             );
@@ -602,12 +607,8 @@ impl Sequencer {
                 self.event_index += 1;
                 continue;
             };
-            self.synthesizer.process_midi_message(
-                i32::from(event.channel),
-                i32::from(event.command),
-                i32::from(key),
-                i32::from(event.data2),
-            );
+            self.engine
+                .message(event.channel, event.command, key, event.data2);
             self.event_index += 1;
         }
     }
@@ -738,30 +739,45 @@ pub enum Request {
 ///
 /// The backend is independent of the output device and of the MIDI synthesizer: MIDI always goes
 /// through `midly`/`rustysynth`, while this choice decides who decodes QCP/MP3/AAC/WAV/ADPCM. The
-/// Rust backend is the default and the only one linked into this build; `Ffmpeg` is the reserved
-/// optional backend and is reported unavailable rather than silently falling back.
+/// Rust backend is the default and the only one linked into this build unless the `ffmpeg` or
+/// `vgmstream` feature is named; those are reported unavailable rather than silently replaced.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum AudioBackend {
     #[default]
     Rust,
     Ffmpeg,
+    Vgmstream,
 }
 
 impl AudioBackend {
-    pub const ALL: [AudioBackend; 2] = [Self::Rust, Self::Ffmpeg];
+    pub const ALL: [AudioBackend; 3] = [Self::Rust, Self::Ffmpeg, Self::Vgmstream];
 
     pub const fn name(self) -> &'static str {
         match self {
             Self::Rust => "rust",
             Self::Ffmpeg => "ffmpeg",
+            Self::Vgmstream => "vgmstream",
         }
     }
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Rust => "Rust (Symphonia/QCP)",
-            Self::Ffmpeg => "FFmpeg (not built)",
+            Self::Ffmpeg => {
+                if cfg!(feature = "ffmpeg") {
+                    "FFmpeg"
+                } else {
+                    "FFmpeg (not built)"
+                }
+            }
+            Self::Vgmstream => {
+                if cfg!(feature = "vgmstream") {
+                    "vgmstream"
+                } else {
+                    "vgmstream (not built)"
+                }
+            }
         }
     }
 
@@ -769,20 +785,25 @@ impl AudioBackend {
         match value.trim().to_ascii_lowercase().as_str() {
             "rust" => Some(Self::Rust),
             "ffmpeg" => Some(Self::Ffmpeg),
+            "vgmstream" => Some(Self::Vgmstream),
             _ => None,
         }
     }
 
     /// Whether this binary actually contains the backend.
     pub const fn available(self) -> bool {
-        matches!(self, Self::Rust) || cfg!(feature = "ffmpeg")
+        match self {
+            Self::Rust => true,
+            Self::Ffmpeg => cfg!(feature = "ffmpeg"),
+            Self::Vgmstream => cfg!(feature = "vgmstream"),
+        }
     }
 
     pub(crate) fn from_u8(value: u8) -> Self {
-        if value == Self::Ffmpeg as u8 {
-            Self::Ffmpeg
-        } else {
-            Self::Rust
+        match value {
+            x if x == Self::Ffmpeg as u8 => Self::Ffmpeg,
+            x if x == Self::Vgmstream as u8 => Self::Vgmstream,
+            _ => Self::Rust,
         }
     }
 }
@@ -1123,6 +1144,12 @@ enum Command {
     Play {
         voice: u32,
         clip: Arc<Clip>,
+        /// The bank this clip plays through, when the object that named it has one of its own.
+        ///
+        /// Nothing in the platform requires a MIDI object to keep the device's bank: a pack may
+        /// create a DLS bank, link it to an `IMedia`, and expect its instruments. That is what this
+        /// carries, and `None` means "whatever the speaker was opened with".
+        bank: Option<Arc<SoundFont>>,
     },
     /// Play a pre-decoded mono PCM clip. `rate` is the source sample rate; the mixer resamples it to
     /// its own rate and applies the same tempo/rate factors as a MIDI voice.
@@ -1135,6 +1162,16 @@ enum Command {
     PcmSource {
         voice: u32,
         source: PcmSource,
+    },
+    /// A long clip, handed over as a decoder rather than as samples.
+    ///
+    /// The threshold is in [`wants_stream`]: a clip short enough to hold whole is decoded once and
+    /// cached, because that is faster to play and can be seeked; a clip long enough that holding it
+    /// whole would cost megabytes is read as it plays instead.
+    PcmStream {
+        voice: u32,
+        frames: Box<dyn Frames>,
+        rate: u32,
     },
     Stop {
         voice: u32,
@@ -1195,6 +1232,55 @@ const WINDOW_CHUNK: usize = 256;
 /// because the two kinds answer it differently: a decoded buffer is a sample offset and a
 /// direction, while a score has to be replayed — its voices at 20 s are the ones 20 s of rendering
 /// leave behind. Both answer it *here*, on the caller's thread, not on the audio callback.
+/// Where a streamed source's frames come from.
+///
+/// One interface, two lives: `Inline` decodes inside the callback, which is deterministic and is what
+/// `--serve`, a libretro core and every test use; a ring-backed implementation reads from a decoder
+/// thread, which is what a device needs and what keeps a decode out of the realtime budget. The two
+/// are not an "either later" — a source that can only stream one way would make a pulled run depend
+/// on the operating system's scheduling, which is exactly what `Speaker::set_async_decode` exists to
+/// prevent.
+pub(crate) trait Frames: Send {
+    /// Fill `out` with frames, returning how many. Zero means the clip has ended.
+    fn read(&mut self, out: &mut [f32]) -> usize;
+}
+
+/// Frames decoded where they are needed.
+///
+/// Nothing in the runtime builds one yet: a streamed source is only used by the tests until the step
+/// that hands `Speaker` a decoder — the plan stages that after the ring exists, because decoding a
+/// long clip inside the device callback is a stall and not a saving.
+#[allow(dead_code)]
+pub(crate) struct Inline {
+    decoder: Box<dyn crate::audio::decode::Decoder>,
+}
+
+#[allow(dead_code)]
+impl Inline {
+    pub(crate) fn new(decoder: Box<dyn crate::audio::decode::Decoder>) -> Self {
+        Inline { decoder }
+    }
+}
+
+impl Frames for Inline {
+    fn read(&mut self, out: &mut [f32]) -> usize {
+        match self.decoder.read(out) {
+            Ok(read) => read,
+            // A decoder that fails mid-clip ends the clip: the alternative is asking it again every
+            // sample for the rest of the run.
+            Err(_) => 0,
+        }
+    }
+}
+
+/// Frames read ahead of the sample being played, in one streamed source.
+///
+/// A window rather than a decoder call per sample: `next` is the 0.85 ns path, and a `Result`-returning
+/// call into a decoder on every sample would put it back above 5. The trade is one `copy_within` per
+/// window, not per frame.
+#[allow(dead_code)]
+const STREAM_WINDOW: usize = 1_024;
+
 enum PcmSource {
     Buffer {
         samples: Arc<Vec<f32>>,
@@ -1205,6 +1291,23 @@ enum PcmSource {
         /// Play from `at` down to `stop`, which is what `MM_PARM_POS` asks for when its start is
         /// past its stop.
         reverse: bool,
+    },
+    /// A clip that is read as it plays, instead of held whole.
+    ///
+    /// Same arithmetic as [`PcmSource::Buffer`] — `at` in source frames, the same interpolation —
+    /// with a window in front of the decoder so that the per-sample read does not become a decoder
+    /// call per sample. What it cannot do is go backwards: `set_window` turns a streamed source back
+    /// into a whole-file one, because none of this host's decoders can seek.
+    Stream {
+        frames: Box<dyn Frames>,
+        /// Frames read ahead of `at`, and where `window[0]` sits in the source.
+        window: Vec<f32>,
+        filled: usize,
+        base: f64,
+        at: f64,
+        rate: u32,
+        stop: f64,
+        ended: bool,
     },
     Smaf {
         player: Box<SmafPlayer>,
@@ -1245,9 +1348,29 @@ impl PcmSource {
         }
     }
 
+    /// A source that reads its frames as it plays them.
+    ///
+    /// Constructed by the tests until `Speaker` streams: the plan stages that after the ring exists,
+    /// because decoding a long clip in the device callback would be a stall rather than a saving.
+    #[allow(dead_code)]
+    fn stream(frames: Box<dyn Frames>, rate: u32) -> Self {
+        PcmSource::Stream {
+            frames,
+            window: vec![0.0; STREAM_WINDOW],
+            filled: 0,
+            base: 0.0,
+            at: 0.0,
+            rate,
+            stop: -1.0,
+            ended: false,
+        }
+    }
+
     fn rate(&self) -> u32 {
         match self {
-            PcmSource::Buffer { rate, .. } | PcmSource::Smaf { rate, .. } => *rate,
+            PcmSource::Buffer { rate, .. }
+            | PcmSource::Smaf { rate, .. }
+            | PcmSource::Stream { rate, .. } => *rate,
         }
     }
 
@@ -1262,6 +1385,15 @@ impl PcmSource {
     /// cheaply.
     fn set_window(&mut self, start_ms: u32, stop_ms: u32, reverse: bool) {
         match self {
+            // A stream cannot seek: none of this host's decoders can, and pretending would either
+            // play from the wrong place or play silence for a clip that had not finished. Ending it
+            // is the honest answer — the frame thread is what replaces a source with a whole-file
+            // one for a window, and this arm is the callback being told the rule rather than trusting
+            // that it always will be.
+            PcmSource::Stream { ended, .. } => {
+                let _ = (start_ms, stop_ms, reverse);
+                *ended = true;
+            }
             PcmSource::Buffer {
                 at,
                 rate,
@@ -1318,10 +1450,129 @@ impl PcmSource {
         }
     }
 
+    /// Copy a whole block straight out of the buffer when a per-sample read could not change a
+    /// value, and say whether it did.
+    ///
+    /// This is the case almost every pack is in: a clip at the mixer's own rate, no window, no
+    /// transpose, no tempo change. `next(1.0)` there is `samples[i]` plus an interpolation that
+    /// multiplies by one and adds zero, and the measurement in `src/test/audio_bench.rs` puts that
+    /// at 8-14 ns a sample against 0.4-0.6 for a copy.
+    ///
+    /// False is not a failure, it is "the caller's loop is the one that knows": a fractional
+    /// position, a media window, a reversed read, or a run that reaches the end — where `next` holds
+    /// the last sample for one frame and then returns zero — all fall back to it rather than
+    /// growing a second copy of those rules here.
+    fn copy_run(&mut self, out: &mut [f32]) -> bool {
+        if let PcmSource::Stream {
+            frames,
+            window,
+            filled,
+            base,
+            at,
+            stop,
+            ended,
+            ..
+        } = self
+        {
+            if *ended || (*stop >= 0.0 && *at >= *stop) || at.fract() != 0.0 {
+                return false;
+            }
+            let mut index = (*at - *base) as usize;
+            if index + out.len() > *filled {
+                // Refill with what is left, then read as much as the window takes. A run shorter
+                // than the window is the common case; a run longer than it is the end of a block
+                // and the caller's loop will ask again.
+                let left = *filled - index;
+                window.copy_within(index..*filled, 0);
+                *base += index as f64;
+                index = 0;
+                *filled = left;
+                let got = frames.read(&mut window[*filled..]);
+                *filled += got;
+                if got == 0 && *filled == 0 {
+                    *ended = true;
+                    return false;
+                }
+                if index + out.len() > *filled {
+                    return false;
+                }
+            }
+            out.copy_from_slice(&window[index..index + out.len()]);
+            *at += out.len() as f64;
+            return true;
+        }
+        let PcmSource::Buffer {
+            samples,
+            at,
+            rate: _,
+            stop,
+            reverse,
+        } = self
+        else {
+            return false;
+        };
+        if *reverse || *stop >= 0.0 || at.fract() != 0.0 || *at < 0.0 {
+            return false;
+        }
+        let index = *at as usize;
+        // `+ 1` keeps the run clear of the tail rule above, so every frame below is a plain read.
+        if index + out.len() + 1 >= samples.len() {
+            return false;
+        }
+        out.copy_from_slice(&samples[index..index + out.len()]);
+        *at += out.len() as f64;
+        true
+    }
+
     /// One source sample, with the caller's resampling step. The mixer multiplies the device rate,
     /// tempo and per-voice rate into `step`; the source itself stays at its own rate.
     fn next(&mut self, step: f64) -> f32 {
         match self {
+            PcmSource::Stream {
+                frames,
+                window,
+                filled,
+                base,
+                at,
+                stop,
+                ended,
+                ..
+            } => {
+                if *ended {
+                    return 0.0;
+                }
+                if *stop >= 0.0 && *at >= *stop {
+                    return 0.0;
+                }
+                let mut index = (*at - *base) as usize;
+                if index + 1 >= *filled {
+                    // Keep what is still ahead of `at`, then read behind it. The shift is the whole
+                    // cost of streaming, and it is one `copy_within` per window rather than per
+                    // sample.
+                    let left = filled.saturating_sub(index);
+                    window.copy_within(index..*filled, 0);
+                    *base += index as f64;
+                    index = 0;
+                    *filled = left;
+                    let got = frames.read(&mut window[*filled..]);
+                    *filled += got;
+                    if got == 0 && *filled == 0 {
+                        *ended = true;
+                        return 0.0;
+                    }
+                    if *filled == 0 {
+                        return 0.0;
+                    }
+                }
+                let frac = (*at - *base - index as f64) as f32;
+                let value = if index + 1 < *filled {
+                    window[index] * (1.0 - frac) + window[index + 1] * frac
+                } else {
+                    window[index]
+                };
+                *at += step;
+                value
+            }
             PcmSource::Buffer {
                 samples,
                 at,
@@ -1442,6 +1693,9 @@ struct Voice {
     /// The `ISoundPlayer` this slot is speaking for, or 0 when the slot is free.
     id: u32,
     sequencer: Sequencer,
+    /// The bank the sequencer above was built on, so a play that names the same one does not rebuild
+    /// it. `None` is the mixer's own bank — the one the speaker was opened with.
+    bank: Option<Arc<SoundFont>>,
     /// This voice's `MM_PARM_RATE` factor; the shared tempo is multiplied by it.
     rate: f64,
     /// This voice's `ISoundPlayer::SetTune` pitch factor, 1.0 for an untouched pitch.
@@ -1478,19 +1732,26 @@ struct Voice {
 /// hands a person raw bytes and no way to listen, and `render_clip` — the one offline path — grew its
 /// own synthesizer rather than sharing this math, so a change here would not show up there), and
 /// every new backend had to re-implement the summing, the slot-stealing and the clamping. Both are
-/// now one implementation with two drivers: [`build`] feeds it from a device callback, and
-/// [`render_clip`] / [`render_wav`] feed it a fixed block with no device in sight.
+/// one implementation for every caller: [`Speaker::mix`] renders on the host's clock, and
+/// [`render_clip`] / [`render_wav`] ask for a fixed block with no clock at all.
 ///
 /// It allocates everything up front and nothing while rendering, which is the property that lets the
 /// live driver call it from inside a callback at all.
 pub struct Mixer {
+    /// Whether the voices' engines are bank samplers rather than the reference engine's.
+    ///
+    /// It matters in one place — a play that names a bank of its own — because a sampler is built
+    /// over a [`crate::audio::bank::Bank`] and the only bank such a play can name today is a
+    /// `SoundFont`. With the sampler in use that override is refused rather than silently applied
+    /// to something else, and the trace says so.
+    sampled: bool,
     voices: Vec<Voice>,
     /// What the run has asked for and this mixer has not yet acted on.
     ///
     /// The offline mixer is handed a receiver whose sender was dropped, so draining it finds nothing
     /// and returns - which is cheaper and clearer than an `Option` that every use of `self` would have
     /// to unwrap around while also mutably borrowing the slots.
-    rx: mpsc::Receiver<Command>,
+    rx: crate::audio::ring::Consumer<Command>,
     /// Current shared tempo factor (1.0 = 100 %), multiplied by each voice's `rate`.
     tempo: f64,
     /// One shared scratch pair for a single voice's contribution, reused by every slot in turn and
@@ -1522,18 +1783,18 @@ pub struct Mixer {
 impl Mixer {
     /// A mixer a device callback will drive: `VOICES` slots built eagerly, scratch at the block size.
     fn live(
-        rx: mpsc::Receiver<Command>,
+        rx: crate::audio::ring::Consumer<Command>,
         sample_rate: i32,
-        sound_font: &Arc<SoundFont>,
+        loaded: &Loaded,
     ) -> Result<Self, String> {
-        let settings = SynthesizerSettings::new(sample_rate);
+        let sampled = loaded.bank.is_some() && sampler_preferred();
         let mut voices = Vec::with_capacity(VOICES);
         for _ in 0..VOICES {
-            let synthesizer = Synthesizer::new(sound_font, &settings)
-                .map_err(|e| format!("cannot build a synthesizer: {e}"))?;
+            let engine = build_engine(loaded, sample_rate)?;
             voices.push(Voice {
                 id: 0,
-                sequencer: Sequencer::new(synthesizer),
+                sequencer: Sequencer::new(engine),
+                bank: None,
                 rate: 1.0,
                 volume: 1.0,
                 tune: 1.0,
@@ -1556,6 +1817,7 @@ impl Mixer {
             tone: None,
             one_left: vec![0.0f32; BLOCK],
             one_right: vec![0.0f32; BLOCK],
+            sampled,
             clock: 0,
             sample_rate: f64::from(sample_rate),
             speed: 1.0,
@@ -1564,16 +1826,50 @@ impl Mixer {
         })
     }
 
+    /// The reference engine, from a font: what every caller that has no bank names.
+    ///
+    /// Nothing in the runtime calls these — the default is the sampler — but every test that pins
+    /// the old engine's behaviour does, and they are the A/B's entry point.
+    #[allow(dead_code)]
+    ///
+    /// A test that pins the old engine's behaviour should not have to build a `Loaded` to say so,
+    /// and an offline render of one clip has no interest in which engine it is not using.
+    fn live_reference(
+        rx: crate::audio::ring::Consumer<Command>,
+        sample_rate: i32,
+        font: &Arc<SoundFont>,
+    ) -> Result<Self, String> {
+        let loaded = Loaded {
+            font: Arc::clone(font),
+            bank: None,
+            name: String::new(),
+            note: None,
+        };
+        Self::live(rx, sample_rate, &loaded)
+    }
+
     /// A mixer with no device behind it: one slot, nothing to drain, and scratch big enough for the
     /// whole render. This is what lets "what does clip 7 sound like" be answered on a machine that has
     /// no sound card, through the same summing the live path uses.
-    fn offline(sample_rate: i32, sound_font: &Arc<SoundFont>) -> Result<Self, String> {
-        let synthesizer = Synthesizer::new(sound_font, &SynthesizerSettings::new(sample_rate))
-            .map_err(|e| format!("cannot build a synthesizer: {e}"))?;
+    #[allow(dead_code)]
+    fn offline_reference(sample_rate: i32, font: &Arc<SoundFont>) -> Result<Self, String> {
+        let loaded = Loaded {
+            font: Arc::clone(font),
+            bank: None,
+            name: String::new(),
+            note: None,
+        };
+        Self::offline(sample_rate, &loaded)
+    }
+
+    fn offline(sample_rate: i32, loaded: &Loaded) -> Result<Self, String> {
+        let sampled = loaded.bank.is_some() && sampler_preferred();
+        let engine = build_engine(loaded, sample_rate)?;
         Ok(Mixer {
             voices: vec![Voice {
                 id: 0,
-                sequencer: Sequencer::new(synthesizer),
+                sequencer: Sequencer::new(engine),
+                bank: None,
                 rate: 1.0,
                 volume: 1.0,
                 tune: 1.0,
@@ -1587,8 +1883,11 @@ impl Mixer {
                 carry_r: 0.0,
                 has_carry: false,
             }],
-            // The sender is dropped on the spot: draining this finds a closed channel and stops.
-            rx: mpsc::channel::<Command>().1,
+            // The producer is dropped on the spot, so the queue can only ever be empty.
+            rx: {
+                let (_tx, rx) = crate::audio::ring::channel(crate::audio::ring::CAPACITY);
+                rx
+            },
             tempo: 1.0,
             trace: audio_trace_enabled(),
             tone: None,
@@ -1597,6 +1896,7 @@ impl Mixer {
             // it quietly doubled the memory a `--dump-wav` of a long clip holds.
             one_left: vec![0.0f32; BLOCK],
             one_right: vec![0.0f32; BLOCK],
+            sampled,
             clock: 0,
             sample_rate: f64::from(sample_rate),
             speed: 1.0,
@@ -1608,13 +1908,13 @@ impl Mixer {
     /// Take everything the run asked for since the last block. Called before rendering, so a play
     /// that arrived during the last buffer is heard from this one's first frame.
     fn drain(&mut self) {
-        while let Ok(command) = self.rx.try_recv() {
+        while let Some(command) = self.rx.pop() {
             match command {
-                Command::Play { voice, clip } => {
+                Command::Play { voice, clip, bank } => {
                     if self.trace {
                         audio_trace(format_args!("drain play voice={voice:#010x}"));
                     }
-                    self.assign(voice, &clip);
+                    self.assign(voice, &clip, bank.as_ref());
                 }
                 Command::Pcm {
                     voice,
@@ -1631,6 +1931,11 @@ impl Mixer {
                     },
                 ),
                 Command::PcmSource { voice, source } => self.assign_source(voice, source),
+                Command::PcmStream {
+                    voice,
+                    frames,
+                    rate,
+                } => self.assign_source(voice, PcmSource::stream(frames, rate)),
                 Command::Stop { voice } => self.stop(voice),
                 Command::Volume { voice, volume } => self.set_volume(voice, volume),
                 Command::Tempo(percent) => self.set_tempo(percent),
@@ -1800,7 +2105,7 @@ impl Mixer {
     /// or the other. A pack that wants its music to continue asks again — one `Play` per `TICK_UPDATE`,
     /// once a second — and `requests` is what keeps those repeats from restarting a
     /// clip that is already playing.
-    fn assign(&mut self, voice: u32, clip: &Arc<Clip>) {
+    fn assign(&mut self, voice: u32, clip: &Arc<Clip>, bank: Option<&Arc<SoundFont>>) {
         let slot = match self.voices.iter().position(|v| v.id == voice) {
             Some(i) => i,
             None => {
@@ -1829,6 +2134,29 @@ impl Mixer {
             self.voices[slot].volume = 1.0;
             self.voices[slot].tune = 1.0;
             self.voices[slot].sequencer.set_tune(0);
+        }
+        // A voice on a bank of its own gets a sequencer built on it; a voice asked for the bank it
+        // already has keeps the one it is playing, and `None` puts it back on the mixer's.
+        if let Some(bank) = bank {
+            let already = self.voices[slot]
+                .bank
+                .as_ref()
+                .is_some_and(|held| Arc::ptr_eq(held, bank));
+            if !already {
+                let settings = SynthesizerSettings::new(self.sample_rate as i32);
+                match Synthesizer::new(bank, &settings) {
+                    Ok(synthesizer) => {
+                        self.voices[slot].sequencer = Sequencer::new(Box::new(crate::audio::engine::Rustysynth::adopt(synthesizer)));
+                        self.voices[slot].bank = Some(Arc::clone(bank));
+                    }
+                    // The bank parsed once (that is how it got here), so this is a settings mismatch
+                    // rather than bad data: keep the bank already loaded and say so, because a
+                    // silent voice would be the harder failure to trace.
+                    Err(why) => {
+                        audio_trace(format_args!("bank not loaded voice={voice:#010x}: {why}"))
+                    }
+                }
+            }
         }
         self.voices[slot].id = voice;
         self.voices[slot].age = self.clock;
@@ -1930,12 +2258,24 @@ impl Mixer {
                             * self.tempo
                             * slot.rate
                             * slot.tune;
-                        for i in 0..n {
-                            let value = source.next(step);
-                            ol[i] = value;
-                            or[i] = value;
+                        // The block copy is only legal at exactly 1.0, and only where `copy_run`
+                        // can prove it is a copy; everything else keeps the per-sample read.
+                        if step == 1.0 && source.copy_run(ol) {
+                            or.copy_from_slice(ol);
+                        } else {
+                            for i in 0..n {
+                                let value = source.next(step);
+                                ol[i] = value;
+                                or[i] = value;
+                            }
                         }
                     } else {
+                        // The scratch pair is reused by every voice and every block, and an engine's
+                        // `render` *adds* (the trait says so, and a sampler does). Without this the
+                        // previous voice's tail — or the previous block's — is summed into this one,
+                        // which reads as a note that keeps its level after its envelope has finished.
+                        ol.fill(0.0);
+                        or.fill(0.0);
                         slot.sequencer.render(ol, or);
                     }
                 } else {
@@ -1974,6 +2314,9 @@ impl Mixer {
                                 sr[i] = value;
                             }
                         } else {
+                            // The same reason as the 1x path: one scratch buffer, several voices.
+                            sl.fill(0.0);
+                            sr.fill(0.0);
                             slot.sequencer.render(sl, sr);
                         }
                     }
@@ -2053,21 +2396,108 @@ impl Mixer {
 /// only make sound when handed a third-party `.sf2` is a host that has made the player's convenience
 /// a platform requirement. `--soundfont` still wins when given, because a person who has a real GM
 /// bank should hear the pack through it.
-fn load(soundfont: Option<&Path>) -> Result<(Arc<SoundFont>, String), String> {
-    match soundfont {
-        Some(path) => {
-            let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let font = SoundFont::new(&mut BufReader::new(file))
-                .map_err(|e| format!("{}: not a SoundFont: {e}", path.display()))?;
-            Ok((Arc::new(font), path.display().to_string()))
+/// How long a clip has to be before it is streamed rather than held whole.
+///
+/// 1_048_576 frames is 24 seconds at 44.1 kHz and two minutes at 8 kHz — past the point where a
+/// clip's samples are the largest thing in the process, and well past any sound effect a pack plays
+/// in the middle of a game. Short clips stay whole because a whole clip can be seeked, replayed
+/// without a decode, and read through the 0.85 ns copy path; the trade only pays on the long ones.
+const STREAM_ABOVE_FRAMES: usize = 1_048_576;
+
+/// Whether this clip is long enough to read as it plays.
+///
+/// `QUOIN_STREAM_ABOVE` overrides the threshold, in frames. It exists for `--bench-stream`: this
+/// corpus's music is SMAF and MIDI rather than long PCM, so without it there is nothing long enough
+/// to stream and no way to exercise the ring on a real pack's clip. It is a diagnostic, not a
+/// setting — a run that lowers it is asking to stream clips it would normally cache, and will pay
+/// the decode-ahead cost for them.
+fn wants_stream(frames: usize) -> bool {
+    let above = std::env::var("QUOIN_STREAM_ABOVE")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(STREAM_ABOVE_FRAMES);
+    frames > above
+}
+
+/// Whether a run plays through this host's sampler or the reference engine.
+///
+/// The sampler is the default: it is this host's own code, it does not need the two generator quirks
+/// the old engine had to be compensated for, and its bank is the same type the DLS reader produces.
+/// `QUOIN_SAMPLER=0` puts a run back on the reference engine, which is kept for exactly this — an A/B
+/// against the implementation the platform's sound was tuned on — until that comparison has been run
+/// on real packs.
+///
+/// The three things the swap surfaced are fixed: a sample's pitch correction was being dropped, the
+/// volume envelope's generators were not read, and the mixer handed its scratch pair to an engine that
+/// *adds* without clearing it first — which is what made a note keep its level after its envelope had
+/// finished, and what the one-call-versus-chunks test was written to find.
+fn sampler_preferred() -> bool {
+    std::env::var_os("QUOIN_SAMPLER").is_none_or(|value| value != "0")
+}
+
+/// One voice's engine, chosen by whether this host's reader took the file.
+///
+/// Two engines, one decision, and it is here rather than at each of the two mixers so that the
+/// offline path (a `--dump-wav`, a test) and the device path cannot disagree about which one a run
+/// is using.
+fn build_engine(loaded: &Loaded, sample_rate: i32) -> Result<Box<dyn VoiceEngine>, String> {
+    match &loaded.bank {
+        Some(bank) if sampler_preferred() => {
+            crate::audio::engine::sampled(Arc::clone(bank), sample_rate)
         }
-        None => {
-            let image = crate::audio::soundbank::image();
-            let font = SoundFont::new(&mut Cursor::new(image))
-                .map_err(|e| format!("the built-in tone bank does not parse: {e}"))?;
-            Ok((Arc::new(font), "built-in tone tables".to_string()))
-        }
+        // Everything else — no bank, or the sampler not asked for — is the reference engine.
+        _ => Ok(Box::new(crate::audio::engine::Rustysynth::new(
+            &loaded.font,
+            sample_rate,
+        )?)),
     }
+}
+
+/// What a speaker was opened with: the same bytes, as each engine wants them.
+///
+/// Two shapes for one file is a transitional cost, and it is written down as one: the reference
+/// engine parses SoundFonts itself, this host's sampler plays a [`crate::audio::bank::Bank`], and
+/// until the swap has run its A/B both have to exist. When the sampler is the default and the
+/// reference has been dropped, this struct loses a field rather than changing shape.
+struct Loaded {
+    /// For the reference engine.
+    font: Arc<SoundFont>,
+    /// For this host's sampler. `None` when this host's reader refused the file: the reference
+    /// engine keeps working, and `note` says which reader said no — a speaker that refuses to open
+    /// over a font the old path played is a regression dressed as progress.
+    bank: Option<Arc<crate::audio::bank::Bank>>,
+    name: String,
+    note: Option<String>,
+}
+
+fn load(soundfont: Option<&Path>) -> Result<Loaded, String> {
+    let (bytes, name) = match soundfont {
+        Some(path) => (
+            std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?,
+            path.display().to_string(),
+        ),
+        None => (
+            crate::audio::soundbank::image().to_vec(),
+            "built-in tone tables".to_string(),
+        ),
+    };
+    let font = SoundFont::new(&mut Cursor::new(&bytes))
+        .map_err(|e| format!("{name}: not a SoundFont: {e}"))?;
+    let (bank, note) = match crate::audio::sf2::parse(&bytes) {
+        Ok(bank) => (Some(Arc::new(bank)), None),
+        Err(why) => (
+            None,
+            Some(format!(
+                "{name}: this host's reader refused the bank, so MIDI stays on the reference engine: {why}"
+            )),
+        ),
+    };
+    Ok(Loaded {
+        font: Arc::new(font),
+        bank,
+        name,
+        note,
+    })
 }
 
 /// What the helper thread found in a clip, so that the frame thread only has to file it.
@@ -2144,7 +2574,7 @@ impl DecodeWorker {
 /// through a MIDI parser first, and `Clip::parse` is happy to accept a container's first bytes as
 /// a header often enough for that to matter.
 fn decode_job(job: &DecodeJob) -> DecodeOutcome {
-    let audio = decode_with(job.backend, &job.bytes);
+    let audio = decode_with(job.backend, &job.bytes, &job.name);
     match audio {
         Ok(decoded) if !decoded.samples.is_empty() => DecodeOutcome::Pcm(decoded),
         other => match Clip::parse(&job.bytes) {
@@ -2171,28 +2601,33 @@ fn decode_job(job: &DecodeJob) -> DecodeOutcome {
 fn decode_with(
     backend: AudioBackend,
     bytes: &[u8],
+    name: &str,
 ) -> Result<crate::audio::media_decode::Decoded, String> {
-    use crate::audio::media_decode::Decoded;
-    if crate::audio::smaf::looks_like(bytes) {
-        return crate::audio::smaf::decode(bytes)
-            .map(|(rate, samples)| Decoded::whole(rate, samples));
-    }
-    match backend {
-        AudioBackend::Rust => match crate::audio::qcelp::decode_qcp(bytes) {
-            Ok((rate, samples)) => Ok(Decoded::whole(rate, samples)),
-            Err(_) => crate::audio::media_decode::decode(bytes),
-        },
-        AudioBackend::Ffmpeg => {
-            #[cfg(feature = "ffmpeg")]
-            {
-                crate::audio::ffmpeg_decode::decode(bytes)
-                    .map(|(rate, samples)| Decoded::whole(rate, samples))
-            }
-            #[cfg(not(feature = "ffmpeg"))]
-            {
-                Err("ffmpeg backend is not built into this binary".to_string())
-            }
+    // The dispatch — this host's own containers first, then the backend — lives in `decode::open`
+    // now, so that a streaming implementation can grow there instead of as a second copy of the
+    // order of attempts.
+    crate::audio::decode::drain(crate::audio::decode::open(backend, bytes, name)?)
+}
+
+/// One clip's decode thread, and the flag that ends it.
+struct StreamThread {
+    voice: u32,
+    stop: Arc<AtomicBool>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+impl Drop for StreamThread {
+    fn drop(&mut self) {
+        // The source is gone by the time this runs (the mixer's copy was the other half of the
+        // ring), so the decoder is either blocked on a full ring or waiting between blocks: the flag
+        // is what wakes it, and the join is what keeps a stopped clip from decoding into nothing.
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if self.handle.is_finished() {
+            // Nothing to wait for; joining a finished thread is still the right call so the handle
+            // is not leaked, and `join` on a finished thread returns at once.
         }
+        let handle = std::mem::replace(&mut self.handle, std::thread::spawn(|| {}));
+        let _ = handle.join();
     }
 }
 
@@ -2209,7 +2644,11 @@ pub struct Speaker {
     /// A channel rather than a `Mutex<[Voice]>`, and that is not a style choice: a lock taken in a
     /// realtime callback is a priority inversion waiting for a busy UI thread to happen, and this is
     /// the one place in the tree where that is true.
-    tx: mpsc::Sender<Command>,
+    tx: crate::audio::ring::Producer<Command>,
+    /// The rate the mixer renders at — the device's, or the one a caller named. Clips are converted
+    /// to it as they are handed over, so the mixer's step is exactly 1.0 and the block copy applies.
+    /// See [`Speaker::at_mixer_rate`].
+    rate: i32,
     /// The clips parsed so far, keyed by their index in [`Runtime::audio`].
     ///
     /// Filled lazily, on the main thread, the first time one is played — see the module docs for why
@@ -2232,6 +2671,19 @@ pub struct Speaker {
     /// Whether a first play of a large source decodes off the caller's thread. See
     /// [`Speaker::set_async_decode`] for why this is a switch at all.
     async_decode: bool,
+    /// How many times a streamed clip's mixer asked for frames and the decode had not got there.
+    ///
+    /// Shared with every stream this speaker started, because the count belongs to the speaker's
+    /// report and the increment happens on the audio thread — an atomic add is the only thing that
+    /// can cross that boundary without a lock in the callback.
+    underruns: Arc<std::sync::atomic::AtomicU64>,
+    /// One entry per clip being streamed through a decoder thread.
+    ///
+    /// Kept here rather than inside the source because a thread is joined, and joining inside the
+    /// device callback would be a stall of however long the decoder takes to notice. The speaker's
+    /// own thread is where that belongs, and dropping the speaker is when it happens for a run that
+    /// ends without a stop.
+    streams: Vec<StreamThread>,
     /// Voices that asked for a clip the helper thread is still decoding, in the order they asked.
     waiting: Vec<(u32, usize)>,
     /// Clips already handed to the helper thread, so two voices asking at once submit one job and
@@ -2250,6 +2702,12 @@ pub struct Speaker {
     /// How many clips have been handed to the audio thread. Counted on this side rather than in the
     /// callback, so that a test can see it without waiting on a device that may not be there.
     requested: usize,
+    /// How many clips were handed to the mixer as a decoder instead of as samples.
+    ///
+    /// A number rather than a note per clip: a run that streams is not a problem to report, and a
+    /// line per clip would bury the ones that are. It reaches a report through `notes()` only when it
+    /// is non-zero, which is also how a test can see that the threshold took effect.
+    streamed: usize,
     /// Which tone bank is speaking, for the run's report: a file's path, or the built-in tables.
     /// Said out loud because "the game makes no sound" and "the game has no sound for the bank you
     /// meant to give it" look identical from outside a silent window.
@@ -2259,8 +2717,9 @@ pub struct Speaker {
     seen_sources: HashMap<usize, u64>,
     /// The decoder backend this speaker was built with; the GUI may change it for later clips.
     backend: Arc<AtomicU8>,
-    /// What drives the mixer: the device's callback, or the caller. See [`Driver`].
-    driver: Driver,
+    /// The mixer this speaker renders from. A host that owns a device pulls through
+    /// [`Speaker::mix`]; the browser does the same on its worker's clock.
+    mixer: Box<Mixer>,
     /// What the speaker could not use, for the run's report. Collected rather than printed here,
     /// because a library has no business writing to a terminal.
     notes: Vec<String>,
@@ -2277,114 +2736,6 @@ impl std::fmt::Debug for Speaker {
 }
 
 impl Speaker {
-    /// Open a device, load the SoundFont, build the mixer, and start the stream.
-    ///
-    /// No clips are named here and none could be: this is called before the guest has run, so the
-    /// run has not named a single source yet. See the module docs.
-    ///
-    /// The device is asked first on purpose: the synthesizers' sample rate has to be the device's
-    /// own, or every clip comes out at the wrong pitch and the wrong speed, and the device is the
-    /// only thing that knows what it runs at. Every failure after that is something the caller can
-    /// report, because a run without sound is still a run.
-    pub fn new(soundfont: Option<&Path>) -> Result<Speaker, String> {
-        Self::new_with_backend(soundfont, AudioBackend::Rust)
-    }
-
-    /// Open a device with an explicit decoder backend. `backend` must be available in this build;
-    /// the FFmpeg backend is reserved but not linked here.
-    pub fn new_with_backend(
-        soundfont: Option<&Path>,
-        backend: AudioBackend,
-    ) -> Result<Speaker, String> {
-        if !backend.available() {
-            return Err(format!(
-                "audio backend {} is not built into this binary (available: rust)",
-                backend.name()
-            ));
-        }
-        Self::new_with_backend_handle(soundfont, Arc::new(AtomicU8::new(backend as u8)))
-    }
-
-    #[cfg(feature = "device")]
-    pub(crate) fn new_with_backend_handle(
-        soundfont: Option<&Path>,
-        backend: Arc<AtomicU8>,
-    ) -> Result<Speaker, String> {
-        let host = cpal::default_host();
-        let device = host
-            .default_output_device()
-            .ok_or_else(|| "this host has no default output device".to_string())?;
-        let supported = device
-            .default_output_config()
-            .map_err(|e| format!("no default output config: {e}"))?;
-        let sample_rate = supported.sample_rate() as i32;
-        let channels = supported.channels() as usize;
-        let config = supported.config();
-
-        let (sound_font, source) = load(soundfont)?;
-        let (tx, rx) = mpsc::channel::<Command>();
-        let mixer = Mixer::live(rx, sample_rate, &sound_font)?;
-
-        // Three arms rather than a generic `match` inside the callback: the conversion is the only
-        // part that differs, and `FromSample` is what knows how to do it. `config` is cloned per arm
-        // because `build_output_stream` takes it by value.
-        let audible = match supported.sample_format() {
-            cpal::SampleFormat::F32 => build::<f32>(&device, config.clone(), channels, mixer),
-            cpal::SampleFormat::I16 => build::<i16>(&device, config.clone(), channels, mixer),
-            cpal::SampleFormat::U16 => build::<u16>(&device, config.clone(), channels, mixer),
-            other => {
-                return Err(format!(
-                    "this host's output format {other:?} is not one this speaker renders"
-                ))
-            }
-        }
-        .map_err(|e| format!("cannot open an output stream: {e}"))?;
-        audible
-            .play()
-            .map_err(|e| format!("cannot start the output stream: {e}"))?;
-
-        Ok(Speaker {
-            tx,
-            clips: HashMap::new(),
-            pcm: HashMap::new(),
-            pcm_order: VecDeque::new(),
-            pcm_samples: 0,
-            decoder: None,
-            // A real device means a real frame clock, and the thread that owns it is the guest's.
-            // See `set_async_decode`.
-            async_decode: true,
-            waiting: Vec::new(),
-            in_flight: HashSet::new(),
-            smaf_scores: HashMap::new(),
-            smaf_voices: HashMap::new(),
-            failed: HashSet::new(),
-            requested: 0,
-            source,
-            seen_sources: HashMap::new(),
-            backend,
-            driver: Driver::Device(audible),
-            notes: Vec::new(),
-        })
-    }
-
-    /// The same constructor in a build with no device backend.
-    ///
-    /// An `Err` rather than a panic or a silent no-device speaker: every caller already treats "no
-    /// sound" as a state it can print a reason for and run on (`session` drops the `Option` and says
-    /// so on stderr), and a speaker that rendered into a void would be a second kind of silence that
-    /// nobody asked for. Builds that need a device turn the feature back on.
-    #[cfg(not(feature = "device"))]
-    pub(crate) fn new_with_backend_handle(
-        _soundfont: Option<&Path>,
-        _backend: Arc<AtomicU8>,
-    ) -> Result<Speaker, String> {
-        Err(
-            "this build has no device backend (built without the `device` feature); \
-             use Speaker::without_device and render the frames yourself"
-                .to_string(),
-        )
-    }
-
     /// Start one of the run's clips on one voice, parsing it if this is the first time it has been
     /// asked for.
     ///
@@ -2433,7 +2784,7 @@ impl Speaker {
                     };
                     let player = SmafPlayer::new((*score).clone(), crate::audio::smaf::SAMPLE_RATE);
                     self.smaf_voices.insert(voice, score);
-                    let _ = self.tx.send(Command::PcmSource {
+                    let _ = self.tx.push(Command::PcmSource {
                         voice,
                         source: PcmSource::smaf(player),
                     });
@@ -2466,12 +2817,51 @@ impl Speaker {
             // and the wait is dropped rather than left to be retried every frame.
             self.waiting.retain(|held| *held != (voice, index));
         }
-        let audio = match decode_with(backend, &source.bytes) {
+        let audio = match decode_with(backend, &source.bytes, &source.name) {
             Ok(decoded) if !decoded.samples.is_empty() => {
                 self.note_decode(index, &source.name, &decoded);
+                if wants_stream(decoded.samples.len()) {
+                    // Long enough that holding it would cost megabytes: hand the mixer a decoder
+                    // and let it read. The samples already decoded are the start of the stream, so
+                    // they are not thrown away — `Whole` reads them out and the decoder is empty
+                    // after, which is the same thing as a decoder that had not run yet.
+                    let rate = decoded.rate;
+                    let decoder: Box<dyn crate::audio::decode::Decoder> =
+                        Box::new(crate::audio::decode::Whole::new(decoded));
+                    // A device callback cannot decode, so the device path decodes on a thread; a
+                    // pulled run (`--serve`, a test) must not depend on one, and decodes where it is
+                    // asked. Same switch as the whole-clip decode, because it is the same question:
+                    // may this run use a background thread?
+                    let frames: Box<dyn Frames> = if self.async_decode {
+                        let stop = Arc::new(AtomicBool::new(false));
+                        let (ringed, handle) = crate::audio::stream::spawn(
+                            decoder,
+                            Arc::clone(&stop),
+                            Arc::clone(&self.underruns),
+                        );
+                        self.streams.push(StreamThread {
+                            voice,
+                            stop,
+                            handle,
+                        });
+                        Box::new(ringed)
+                    } else {
+                        Box::new(Inline::new(decoder))
+                    };
+                    let _ = self.tx.push(Command::PcmStream {
+                        voice,
+                        frames,
+                        rate,
+                    });
+                    self.streamed += 1;
+                    self.requested += 1;
+                    return true;
+                }
                 let (samples, rate) = (Arc::new(decoded.samples), decoded.rate);
-                self.store_pcm(index, samples.clone(), rate);
-                let _ = self.tx.send(Command::Pcm {
+                // Cached converted, and the mixer is handed the same allocation the cache holds —
+                // one conversion per clip for the whole run, not one per play.
+                let (samples, rate) = self.store_pcm(index, samples, rate);
+                let _ = self.tx.push(Command::Pcm {
                     voice,
                     samples,
                     rate,
@@ -2486,7 +2876,11 @@ impl Speaker {
             Ok(clip) => {
                 let clip = Arc::new(clip);
                 self.clips.insert(index, clip.clone());
-                let _ = self.tx.send(Command::Play { voice, clip });
+                let _ = self.tx.push(Command::Play {
+                    voice,
+                    clip,
+                    bank: None,
+                });
                 self.requested += 1;
                 true
             }
@@ -2510,7 +2904,7 @@ impl Speaker {
     fn start_cached(&mut self, voice: u32, index: usize) -> bool {
         if let Some((samples, rate)) = self.pcm.get(&index).cloned() {
             self.touch_pcm(index);
-            let _ = self.tx.send(Command::Pcm {
+            let _ = self.tx.push(Command::Pcm {
                 voice,
                 samples,
                 rate,
@@ -2519,11 +2913,61 @@ impl Speaker {
             return true;
         }
         if let Some(clip) = self.clips.get(&index).cloned() {
-            let _ = self.tx.send(Command::Play { voice, clip });
+            let _ = self.tx.push(Command::Play {
+                voice,
+                clip,
+                bank: None,
+            });
             self.requested += 1;
             return true;
         }
         false
+    }
+
+    /// The clip converted to the mixer's own rate, once, before it is handed over.
+    ///
+    /// The mixer resamples every sample it reads. When the source is 8 kHz and the device is 44.1,
+    /// that read is seven to eight times the cost of the block copy a same-rate clip gets — QCP
+    /// voice, iMelody and the tone path are all 8 kHz, so it is the common case in a pack's sound
+    /// effects rather than an exotic one.
+    ///
+    /// The arithmetic is the mixer's own, deliberately: `at` starts at zero and is advanced by
+    /// `step` one sample at a time, and the interpolation is the same expression in the same order
+    /// as [`PcmSource::next`]. So a clip played at unity renders **bit-identically** through this
+    /// path and through the per-sample one, which is what the equivalence test in
+    /// `src/test/audio_out.rs` holds it to. Anything applied later — a tempo change, a per-voice
+    /// rate, a media window — happens above this and is unaffected.
+    ///
+    /// Two cases are left alone: a clip already at the mixer's rate, and one whose converted length
+    /// would exceed [`RESAMPLE_CAP_SAMPLES`], where a second copy in flight would cost more than the
+    /// read it saves.
+    fn at_mixer_rate(&self, samples: Arc<Vec<f32>>, rate: u32) -> (Arc<Vec<f32>>, u32) {
+        let target = u32::try_from(self.rate).ok().filter(|rate| *rate > 0);
+        let Some(target) = target else {
+            return (samples, rate);
+        };
+        if rate == 0 || rate == target || samples.is_empty() {
+            return (samples, rate);
+        }
+        let step = f64::from(rate) / f64::from(target);
+        let length = (samples.len() as f64 / step).ceil() as usize;
+        if length > RESAMPLE_CAP_SAMPLES {
+            return (samples, rate);
+        }
+        let mut out = Vec::with_capacity(length);
+        let mut at = 0.0f64;
+        for _ in 0..length {
+            let index = at as usize;
+            let value = if index + 1 < samples.len() {
+                let frac = (at - index as f64) as f32;
+                samples[index] * (1.0 - frac) + samples[index + 1] * frac
+            } else {
+                samples.get(index).copied().unwrap_or(0.0)
+            };
+            out.push(value);
+            at += step;
+        }
+        (Arc::new(out), target)
     }
 
     /// File decoded samples and hold the cache to [`PCM_BUDGET_SAMPLES`].
@@ -2531,8 +2975,22 @@ impl Speaker {
     /// Eviction here cannot interrupt anything: the mixer was handed the same `Arc`, so a clip that
     /// is playing stays in memory for as long as the slot wants it. What an eviction costs is a
     /// second decode the next time the clip is played, which is the price of the ceiling.
-    fn store_pcm(&mut self, index: usize, samples: Arc<Vec<f32>>, rate: u32) {
-        self.store_pcm_within(index, samples, rate, PCM_BUDGET_SAMPLES);
+    /// Cache the clip at the mixer's own rate, and hand back exactly what was cached.
+    ///
+    /// Converting at decode time rather than at every play is what makes [`Speaker::at_mixer_rate`]
+    /// worth doing at all: the conversion costs the same per sample as the mixer's own resample, so
+    /// a clip converted on the way out of the decoder is a *loss* for one play and a win for every
+    /// play after it. Cached converted, the source-rate copy is never held and the mixer's per-sample
+    /// step is 1.0 for the rest of the run.
+    fn store_pcm(
+        &mut self,
+        index: usize,
+        samples: Arc<Vec<f32>>,
+        rate: u32,
+    ) -> (Arc<Vec<f32>>, u32) {
+        let (samples, rate) = self.at_mixer_rate(samples, rate);
+        self.store_pcm_within(index, samples.clone(), rate, PCM_BUDGET_SAMPLES);
+        (samples, rate)
     }
 
     /// [`Self::store_pcm`] with the ceiling passed in, so a test can fill a cache with a thousand
@@ -2774,7 +3232,7 @@ impl Speaker {
     /// Silence one voice.
     pub fn stop(&mut self, voice: u32) {
         self.smaf_voices.remove(&voice);
-        let _ = self.tx.send(Command::Stop { voice });
+        let _ = self.tx.push(Command::Stop { voice });
     }
 
     /// Silence every voice and tone this speaker was told to play, and forget what it was told.
@@ -2814,6 +3272,29 @@ impl Speaker {
         &self.notes
     }
 
+    /// How many clips this run read as it played them, rather than holding them whole.
+    pub fn streamed(&self) -> usize {
+        self.streamed
+    }
+
+    /// How many times a streamed clip ran out of decoded frames mid-block.
+    ///
+    /// Not an error in itself — the clip keeps its timing and the block is filled with silence — but
+    /// a number above zero on a device that is not being emulated slowly means the decode thread is
+    /// losing to the callback, which is worth a line in a report rather than a mystery in a recording.
+    pub fn underruns(&self) -> u64 {
+        self.underruns.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Set the whole speaker's playback rate, in thousandths of real time (1000 = 1x).
+    ///
+    /// Best effort like the other commands: a closed channel means the mixer is gone, and a run
+    /// that is over has nothing left to change. The rate is applied inside the mixer, so every
+    /// voice is resampled and tempo and pitch move together.
+    pub fn set_speed(&mut self, permille: u32) {
+        let _ = self.tx.push(Command::Speed(permille));
+    }
+
     /// Answer whatever the run asked for since the last frame, returning what it asked for.
     ///
     /// The return value is what makes this seam visible from outside: a front end can say what the
@@ -2822,15 +3303,6 @@ impl Speaker {
     /// that reason — a `Stop` that arrives with no `Play` after it is invisible if only starts are
     /// reported, and that distinction is what the music bug that widened this return value turned
     /// on.
-    /// Set the whole speaker's playback rate, in thousandths of real time (1000 = 1x).
-    ///
-    /// Best effort like the other commands: a closed channel means the mixer is gone, and a run
-    /// that is over has nothing left to change. The rate is applied inside the mixer, so every
-    /// voice is resampled and tempo and pitch move together.
-    pub fn set_speed(&mut self, permille: u32) {
-        let _ = self.tx.send(Command::Speed(permille));
-    }
-
     pub fn follow(&mut self, rt: &Runtime, playing: &mut Playing) -> Vec<Request> {
         // Before this frame's requests, not after: a decode that finished while the guest was
         // running should be audible now, and a voice waiting on one should start on the earliest
@@ -2844,7 +3316,7 @@ impl Speaker {
                 }
                 Request::Stop { voice } => self.stop(*voice),
                 Request::Volume { voice, volume } => {
-                    let _ = self.tx.send(Command::Volume {
+                    let _ = self.tx.push(Command::Volume {
                         voice: *voice,
                         volume: *volume,
                     });
@@ -2852,17 +3324,17 @@ impl Speaker {
                 Request::Tempo(percent) => {
                     // Best effort, like `play` and `stop`: a closed channel means the mixer is gone,
                     // and a run that is over has nothing left to change.
-                    let _ = self.tx.send(Command::Tempo(*percent));
+                    let _ = self.tx.push(Command::Tempo(*percent));
                 }
                 Request::Rate { voice, num, den } => {
-                    let _ = self.tx.send(Command::Rate {
+                    let _ = self.tx.push(Command::Rate {
                         voice: *voice,
                         num: *num,
                         den: *den,
                     });
                 }
                 Request::Tune { voice, step } => {
-                    let _ = self.tx.send(Command::Tune {
+                    let _ = self.tx.push(Command::Tune {
                         voice: *voice,
                         step: *step,
                     });
@@ -2873,7 +3345,7 @@ impl Speaker {
                     lo,
                     volume,
                 } => {
-                    let _ = self.tx.send(Command::Tone {
+                    let _ = self.tx.push(Command::Tone {
                         object: *object,
                         hi: *hi,
                         lo: *lo,
@@ -2881,7 +3353,7 @@ impl Speaker {
                     });
                 }
                 Request::Midi { voice, bytes } => {
-                    let _ = self.tx.send(Command::Midi {
+                    let _ = self.tx.push(Command::Midi {
                         voice: *voice,
                         bytes: bytes.clone(),
                     });
@@ -2897,13 +3369,13 @@ impl Speaker {
                     match self.smaf_voices.get(voice).cloned() {
                         Some(score) => {
                             let source = smaf_window_source(&score, *start, *stop, *reverse);
-                            let _ = self.tx.send(Command::PcmSource {
+                            let _ = self.tx.push(Command::PcmSource {
                                 voice: *voice,
                                 source,
                             });
                         }
                         None => {
-                            let _ = self.tx.send(Command::Window {
+                            let _ = self.tx.push(Command::Window {
                                 voice: *voice,
                                 start: *start,
                                 stop: *stop,
@@ -2916,55 +3388,6 @@ impl Speaker {
         }
         asked
     }
-}
-
-/// Hand a mixer to the device, and give the stream a closure that drains it and copies what it
-/// renders into whatever the device asks for.
-///
-/// **This is the whole platform half of the speaker**: opening the stream, knowing the sample format,
-/// and interleaving mono pairs into the device's channel count. Everything that decides *what the
-/// sound is* lives in [`Mixer`], so a backend for another platform is a function of this shape and
-/// nothing else — and the offline path in [`render_clip`] needs no version of it at all.
-///
-/// The buffers are allocated here, once, and never on the audio thread.
-#[cfg(feature = "device")]
-fn build<T>(
-    device: &cpal::Device,
-    config: cpal::StreamConfig,
-    channels: usize,
-    mut mixer: Mixer,
-) -> Result<cpal::Stream, cpal::Error>
-where
-    T: SizedSample + FromSample<f32>,
-{
-    let mut left = vec![0.0f32; BLOCK];
-    let mut right = vec![0.0f32; BLOCK];
-    device.build_output_stream(
-        config,
-        move |out: &mut [T], _| {
-            // Commands first, so a play that arrived during the last buffer is heard from this
-            // one's first frame rather than a buffer later.
-            mixer.drain();
-            let frames = out.len() / channels;
-            let mut done = 0;
-            while done < frames {
-                let n = (frames - done).min(left.len());
-                let (l, r) = (&mut left[..n], &mut right[..n]);
-                // The sum, already clamped to full scale by the mixer.
-                mixer.render_into(l, r);
-                for i in 0..n {
-                    let (a, b) = (l[i], r[i]);
-                    for c in 0..channels {
-                        out[(done + i) * channels + c] =
-                            T::from_sample(if c % 2 == 0 { a } else { b });
-                    }
-                }
-                done += n;
-            }
-        },
-        |e| eprintln!("audio stream error: {e}"),
-        None,
-    )
 }
 
 /// Render one clip on its own, with no device in sight.
@@ -3030,7 +3453,7 @@ pub const MIME_MMF: &str = "audio/mmf";
 ///
 /// `IMediaMA3.dll` registers `audio/spf` against `AEECLSID_MEDIAPHR` beside the MIDI and MMF rows
 /// and implements all three with one 14-slot `IMedia` body, differing only in a format flag
-/// (`BREW_JP_ABI.md` §6.1). It is a separate string because `GetHandler` is asked by name; the
+/// (the KDDI ABI note). It is a separate string because `GetHandler` is asked by name; the
 /// player behind it is the same SMAF engine the `audio/mmf` row names.
 pub const MIME_SPF: &str = "audio/spf";
 
@@ -3045,6 +3468,18 @@ pub const MIME_WAV: &str = "audio/wav";
 
 /// Raw AAC/ADTS. MP4-carried AAC needs a container handler before it can be named here.
 pub const MIME_AAC: &str = "audio/aac";
+
+/// iMelody, the ringtone text format, under the MIME the header's format table gives
+/// `AEECLSID_MEDIAIMELODY`: `audio/imy`, extension `imy`, and no dedicated interface — the generic
+/// `IMedia` body is the whole class.
+pub const MIME_IMELODY: &str = "audio/imy";
+
+/// The spelling packs actually ask for. Measured, not guessed: a sweep of the sample set for the
+/// media MIMEs no class of this host served found `audio/imelody` nine times — in the BREW MP
+/// system apps (download manager, WebKit, messaging) and a retail title — against four for
+/// `audio/imy`. The header's table names the shorter one, so `sniff` answers that and a *lookup*
+/// takes both, the same split [`MIME_MIDI_LEGACY`] documents.
+pub const MIME_IMELODY_LEGACY: &str = "audio/imelody";
 
 /// The same format under the spelling BREW 1.x left behind: the header defines
 /// `SOUND_MIME_BASE "snd/"` and spells the MIDI type `MT_MIDI "snd/midi"`, beside
@@ -3115,6 +3550,9 @@ pub fn names_a_sound(mime: &str) -> bool {
 /// documented media probe offers exactly that much), so its header is checked instead; the full
 /// parse below remains as the fallback for a header this test refuses.
 pub fn sniff(bytes: &[u8]) -> Option<&'static str> {
+    if crate::audio::imelody::looks_like(bytes) {
+        return Some(MIME_IMELODY);
+    }
     if crate::audio::smaf::looks_like(bytes) {
         return Some(MIME_MMF);
     }
@@ -3274,6 +3712,9 @@ pub fn sniff_name(name: &str) -> Option<&'static str> {
     if ext.eq_ignore_ascii_case("mmf") {
         return Some(MIME_MMF);
     }
+    if ext.eq_ignore_ascii_case("imy") {
+        return Some(MIME_IMELODY);
+    }
     MIME_MIDI
         .rsplit_once('/')
         .map(|(_, subtype)| subtype)
@@ -3297,11 +3738,11 @@ pub fn render_clip(
     sample_rate: i32,
     frames: usize,
 ) -> Result<(Vec<f32>, Vec<f32>), String> {
-    let (sound_font, _) = load(soundfont)?;
+    let loaded = load(soundfont)?;
     let clip = Arc::new(Clip::parse(bytes)?);
-    let mut mixer = Mixer::offline(sample_rate, &sound_font)?;
+    let mut mixer = Mixer::offline(sample_rate, &loaded)?;
     // Any non-zero voice: this mixer has one slot, and `0` is the mark for a free one.
-    mixer.assign(1, &clip);
+    mixer.assign(1, &clip, None);
     let mut left = vec![0.0f32; frames];
     let mut right = vec![0.0f32; frames];
     mixer.render_into(&mut left, &mut right);
@@ -3334,7 +3775,7 @@ pub fn render_wav(
 /// of the decoder — `--dump-wav` and the tools that want samples and nothing else. What a decode
 /// lost is only meaningful to a run's report, and a run reports through [`Speaker`].
 pub fn decode_audio(bytes: &[u8]) -> Result<(u32, Vec<f32>), String> {
-    decode_with(AudioBackend::Rust, bytes).map(|decoded| (decoded.rate, decoded.samples))
+    decode_with(AudioBackend::Rust, bytes, "").map(|decoded| (decoded.rate, decoded.samples))
 }
 
 /// Wrap mono f32 PCM as a stereo 16-bit WAV file.
@@ -3404,21 +3845,6 @@ pub(crate) fn one_note_midi() -> Vec<u8> {
     file
 }
 
-/// What drives a [`Speaker`]'s mixer.
-///
-/// The mixer has one owner and no lock: either the sound card's callback pumps it — the device case,
-/// where the stream is kept alive here and never read — or the caller pumps it by hand, which is what
-/// a front end needs when *it* owns the frame clock and there may be no sound card at all. Naming the
-/// choice is what keeps a second speaker type from existing: everything that decides what the sound
-/// *is* lives in [`Mixer`], and this is only about who says "now".
-pub enum Driver {
-    /// The device's own thread renders, on the device's schedule. Dropping the stream ends it.
-    #[cfg(feature = "device")]
-    Device(cpal::Stream),
-    /// The caller renders, on its own schedule: it owns the mixer and calls [`Speaker::mix`].
-    Pull(Box<Mixer>),
-}
-
 impl Speaker {
     /// The same speaker with no device behind it.
     ///
@@ -3456,11 +3882,13 @@ impl Speaker {
         soundfont: Option<&Path>,
         backend: Arc<AtomicU8>,
     ) -> Result<Speaker, String> {
-        let (sound_font, source) = load(soundfont)?;
-        let (tx, rx) = mpsc::channel::<Command>();
-        let mixer = Mixer::live(rx, sample_rate, &sound_font)?;
+        let loaded = load(soundfont)?;
+        let source = loaded.name.clone();
+        let (tx, rx) = crate::audio::ring::channel(crate::audio::ring::CAPACITY);
+        let mixer = Mixer::live(rx, sample_rate, &loaded)?;
         Ok(Speaker {
             tx,
+            rate: sample_rate,
             clips: HashMap::new(),
             pcm: HashMap::new(),
             pcm_order: VecDeque::new(),
@@ -3470,25 +3898,25 @@ impl Speaker {
             // `--serve`, a libretro core and every test in this file mix on their own schedule, and
             // a helper thread would make *when* a clip starts depend on the operating system.
             async_decode: false,
+            streams: Vec::new(),
+            underruns: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             waiting: Vec::new(),
             in_flight: HashSet::new(),
             smaf_scores: HashMap::new(),
             smaf_voices: HashMap::new(),
             failed: HashSet::new(),
             requested: 0,
+            streamed: 0,
             source,
             seen_sources: HashMap::new(),
             backend,
-            driver: Driver::Pull(Box::new(mixer)),
-            notes: Vec::new(),
+            mixer: Box::new(mixer),
+            notes: loaded.note.iter().cloned().collect(),
         })
     }
 
     /// Follow the run and render the next `left.len` frames into the two sides.
     ///
-    /// Only meaningful on a speaker built by [`Speaker::without_device`]: with a device behind it the
-    /// mixer belongs to the callback's thread and is not here to be rendered, so this returns silence
-    /// rather than reaching for it — a lock on the audio path is the one thing this file refuses.
     /// Both buffers must be the same length, and what comes back is already clamped to full scale by
     /// the mixer, so it is safe to convert.
     pub fn mix(
@@ -3499,17 +3927,22 @@ impl Speaker {
         right: &mut [f32],
     ) {
         self.follow(rt, playing);
-        match &mut self.driver {
-            Driver::Pull(mixer) => {
-                mixer.drain();
-                mixer.render_into(left, right);
-            }
-            #[cfg(feature = "device")]
-            Driver::Device(_) => {
-                left.fill(0.0);
-                right.fill(0.0);
-            }
-        }
+        self.mixer.drain();
+        self.mixer.render_into(left, right);
+    }
+
+    /// As [`Speaker::mix`], but hands back what the run asked the mixer to do, for a trace.
+    pub fn mix_with_requests(
+        &mut self,
+        rt: &Runtime,
+        playing: &mut Playing,
+        left: &mut [f32],
+        right: &mut [f32],
+    ) -> Vec<Request> {
+        let asked = self.follow(rt, playing);
+        self.mixer.drain();
+        self.mixer.render_into(left, right);
+        asked
     }
 
     /// One rendered frame in the PCM form an API that takes samples wants: interleaved left/right.
@@ -3545,3 +3978,9 @@ impl Speaker {
 #[cfg(test)]
 #[path = "../test/audio_out.rs"]
 mod tests;
+
+// A measurement rather than an assertion, and an `#[ignore]`d one: see the file for what each
+// number is for and how to run it.
+#[cfg(test)]
+#[path = "../test/audio_bench.rs"]
+mod bench;

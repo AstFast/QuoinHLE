@@ -4,6 +4,32 @@
 
 use super::*;
 
+/// The bump arena must not hand out a block that overlaps a span the host reserved.
+///
+/// A handset links a pack at 0x10000000, which is inside the arena's own range
+/// (`OBJECT_BASE..HEAP_BASE`). A bitmap-heavy run walked the cursor up into the image after a couple
+/// of minutes, and the next surface's pixels were written over the two loader words below it — the
+/// module then read a null helper pointer and faulted nowhere near the write.
+#[test]
+fn a_bump_steps_over_a_reserved_span() {
+    let mut mem = crate::Mem::new();
+    mem.set_heap(layout::HEAP_BASE, layout::HEAP_LIMIT);
+    let mut hle = Hle::new();
+    hle.reserve_span(0x0fff_e000, 0x1000_0000);
+    let mut cursor = 0x0fff_e000u32;
+    let at = Hle::bump(&mut mem, &mut cursor, 16, &hle.reserved).unwrap();
+    assert!(
+        at >= 0x1000_0000,
+        "the block starts past the reserved module page, got {at:#010x}"
+    );
+    // A block below the span is not moved.
+    let mut low = 0x0400_0000u32;
+    assert_eq!(
+        Hle::bump(&mut mem, &mut low, 16, &hle.reserved).unwrap(),
+        0x0400_0000
+    );
+}
+
 #[test]
 fn a_call_into_the_module_is_still_counted_after_the_history_dropped_it() {
     // What this is for: `downcalls` keeps the most recent half, so a run long enough for the pack's

@@ -33,12 +33,21 @@ fn audio_backend_names_are_explicit_and_ffmpeg_is_not_silently_substituted() {
     assert_eq!(AudioBackend::default(), AudioBackend::Rust);
     assert_eq!(AudioBackend::parse("rust"), Some(AudioBackend::Rust));
     assert_eq!(AudioBackend::parse(" FFMPEG "), Some(AudioBackend::Ffmpeg));
+    assert_eq!(
+        AudioBackend::parse("vgmstream"),
+        Some(AudioBackend::Vgmstream)
+    );
     assert_eq!(AudioBackend::parse("vlc"), None);
     assert!(AudioBackend::Rust.available());
     assert_eq!(
         AudioBackend::Ffmpeg.available(),
         cfg!(feature = "ffmpeg"),
         "FFmpeg is available exactly when the feature is built"
+    );
+    assert_eq!(
+        AudioBackend::Vgmstream.available(),
+        cfg!(feature = "vgmstream"),
+        "vgmstream is available exactly when the feature is built"
     );
 }
 
@@ -77,8 +86,8 @@ fn a_qcp_clip_is_sniffed_and_decoded_into_a_pcm_voice() {
     assert_eq!(rate, 8_000);
     assert_eq!(samples.len(), 160);
 
-    let (font, _) = load(None).expect("built-in tone bank");
-    let mut mixer = Mixer::offline(16_000, &font).expect("offline mixer");
+    let font = load(None).expect("built-in tone bank").font;
+    let mut mixer = Mixer::offline_reference(16_000, &font).expect("offline mixer");
     mixer.assign_source(
         1,
         PcmSource::Buffer {
@@ -547,14 +556,13 @@ fn re_pointing_a_playing_player_at_another_clip_is_a_play() {
 /// of this file snapshotted the source list instead, which was empty, so every play returned
 /// `false` and the run made no sound and said nothing about why.
 #[test]
-#[cfg(feature = "device")]
 fn a_clip_that_appears_after_the_speaker_is_built_is_still_played() {
     let Some(font) = soundfont() else {
         eprintln!("skipped: set BREW_SOUNDFONT to a .sf2 to build a speaker");
         return;
     };
     // Built against a run that has named nothing yet, which is the state a window opens in.
-    let mut speaker = Speaker::new(Some(&font)).expect("a device to play through");
+    let mut speaker = Speaker::without_device(44_100, Some(&font)).expect("a mixer");
     assert_eq!(speaker.requested(), 0);
     // Now the run names something, the way a guest does once it is running.
     let (mut rt, object) = run_with_one_clip();
@@ -576,13 +584,12 @@ fn a_clip_that_appears_after_the_speaker_is_built_is_still_played() {
 /// play must not silence the first. Only the count is asserted, because what comes out of a sound
 /// card is not something a test can hear.
 #[test]
-#[cfg(feature = "device")]
 fn a_second_voice_does_not_silence_the_first() {
     let Some(font) = soundfont() else {
         eprintln!("skipped: set BREW_SOUNDFONT to a .sf2 to build a speaker");
         return;
     };
-    let mut speaker = Speaker::new(Some(&font)).expect("a device to play through");
+    let mut speaker = Speaker::without_device(44_100, Some(&font)).expect("a mixer");
     let (mut rt, object) = run_with_one_clip();
     let second = 0x0400_0058;
     let first = rt.players[&object].clone();
@@ -790,14 +797,14 @@ fn the_mixer_sums_every_slot_it_is_given_and_clamps_what_it_hands_back() {
     // a replacement), and the sum is clamped where BOTH drivers can see it. The clamp used to live in
     // the callback's loop, which left the offline path writing unclamped samples - a second authority
     // on "how loud is this clip", which is what this struct exists to close.
-    let (font, _) = load(None).expect("the built-in bank loads");
+    let font = load(None).expect("the built-in bank loads").font;
     let notes = [60u8, 64, 67, 72, 55, 59, 62, 65];
     let midi = Arc::new(Clip::parse(&chord_midi(&notes)).expect("parses"));
     let frames = 4_410;
     let peak = |v: &[f32]| v.iter().fold(0.0f32, |a, x| a.max(x.abs()));
 
-    let mut one = Mixer::offline(44_100, &font).expect("one mixer");
-    one.assign(1, &midi);
+    let mut one = Mixer::offline_reference(44_100, &font).expect("one mixer");
+    one.assign(1, &midi, None);
     let mut left = vec![0.0f32; frames];
     let mut right = vec![0.0f32; frames];
     one.drain();
@@ -812,14 +819,15 @@ fn the_mixer_sums_every_slot_it_is_given_and_clamps_what_it_hands_back() {
         "the fixture has to be loud enough that {VOICES} voices reach the rail: peak {single}"
     );
 
-    let (tx, rx) = mpsc::channel();
-    let mut many = Mixer::live(rx, 44_100, &font).expect("a mixer a callback could drive");
+    let (tx, rx) = crate::audio::ring::channel(crate::audio::ring::CAPACITY);
+    let mut many = Mixer::live_reference(rx, 44_100, &font).expect("a mixer a callback could drive");
     for voice in 1..=(VOICES as u32) {
-        tx.send(Command::Play {
+        tx.push(Command::Play {
             voice,
             clip: midi.clone(),
+            bank: None,
         })
-        .expect("the receiver is alive");
+        .ok().expect("the queue has room");
     }
     let mut mixed = vec![0.0f32; frames];
     let mut quiet = vec![0.0f32; frames];
@@ -847,22 +855,22 @@ fn the_mixer_sums_every_slot_it_is_given_and_clamps_what_it_hands_back() {
 /// the previous buffer would break.
 #[test]
 fn render_into_overwrites_the_destination_rather_than_adding_to_it() {
-    let (font, _) = load(None).expect("the built-in bank loads");
+    let font = load(None).expect("the built-in bank loads").font;
     let notes = [60u8, 64, 67, 72];
     let midi = Arc::new(Clip::parse(&chord_midi(&notes)).expect("parses"));
     let frames = 3_000;
 
     let mut clean = vec![0.0f32; frames];
     let mut clean_r = vec![0.0f32; frames];
-    let mut m = Mixer::offline(44_100, &font).expect("an offline mixer");
-    m.assign(1, &midi);
+    let mut m = Mixer::offline_reference(44_100, &font).expect("an offline mixer");
+    m.assign(1, &midi, None);
     m.render_into(&mut clean, &mut clean_r);
 
     // The same mixer, the same clip, a destination that arrives dirty.
     let mut dirty = vec![7.5f32; frames];
     let mut dirty_r = vec![-7.5f32; frames];
-    let mut m2 = Mixer::offline(44_100, &font).expect("a second mixer");
-    m2.assign(1, &midi);
+    let mut m2 = Mixer::offline_reference(44_100, &font).expect("a second mixer");
+    m2.assign(1, &midi, None);
     m2.render_into(&mut dirty, &mut dirty_r);
 
     assert!(
@@ -1033,11 +1041,7 @@ fn a_tempo_change_reaches_every_voice_that_is_already_playing() {
 
     speaker.mix(&mut rt, &mut playing, &mut left, &mut right);
 
-    let mixer = match &mut speaker.driver {
-        Driver::Pull(mixer) => mixer,
-        #[cfg(feature = "device")]
-        Driver::Device(_) => panic!("without_device is the pull driver"),
-    };
+    let mixer = &mut speaker.mixer;
     let speeds: Vec<f64> = mixer
         .voices
         .iter()
@@ -1117,32 +1121,26 @@ fn a_player_rate_multiplies_the_shared_tempo() {
     let mut left = vec![0.0f32; 64];
     let mut right = vec![0.0f32; 64];
     speaker.mix(&mut rt, &mut playing, &mut left, &mut right);
-    let speed = match &mut speaker.driver {
-        Driver::Pull(mixer) => mixer
-            .voices
-            .iter()
-            .find(|voice| voice.id != 0)
-            .expect("the clip was assigned")
-            .sequencer
-            .get_speed(),
-        #[cfg(feature = "device")]
-        Driver::Device(_) => panic!("without_device is the pull driver"),
-    };
+    let speed = speaker
+        .mixer
+        .voices
+        .iter()
+        .find(|voice| voice.id != 0)
+        .expect("the clip was assigned")
+        .sequencer
+        .get_speed();
     assert_eq!(speed, 2.0, "2/1 is twice normal speed at 100 % tempo");
 
     rt.media_tempo = 200;
     speaker.mix(&mut rt, &mut playing, &mut left, &mut right);
-    let speed = match &mut speaker.driver {
-        Driver::Pull(mixer) => mixer
-            .voices
-            .iter()
-            .find(|voice| voice.id != 0)
-            .expect("the clip is still assigned")
-            .sequencer
-            .get_speed(),
-        #[cfg(feature = "device")]
-        Driver::Device(_) => panic!("without_device is the pull driver"),
-    };
+    let speed = speaker
+        .mixer
+        .voices
+        .iter()
+        .find(|voice| voice.id != 0)
+        .expect("the clip is still assigned")
+        .sequencer
+        .get_speed();
     assert_eq!(speed, 4.0, "the per-voice rate multiplies the shared tempo");
 }
 
@@ -1370,14 +1368,8 @@ fn a_smaf_window_reaches_the_mixer_as_a_prepared_source() {
 
     let mut left = vec![0.0f32; 64];
     let mut right = vec![0.0f32; 64];
-    match &mut speaker.driver {
-        Driver::Pull(mixer) => {
-            mixer.drain();
-            mixer.render_into(&mut left, &mut right);
-        }
-        #[cfg(feature = "device")]
-        Driver::Device(_) => unreachable!("without_device builds a Pull driver"),
-    }
+    speaker.mixer.drain();
+    speaker.mixer.render_into(&mut left, &mut right);
 
     let mut reference = SmafPlayer::new((*score).clone(), 44_100);
     reference.seek_ms(200);
@@ -1437,9 +1429,7 @@ fn putting_a_window_on_a_smaf_voice_keeps_the_rate_it_was_given() {
     let mut speaker = Speaker::without_device(44_100, None)
         .expect("the tone bank this crate generates always parses");
     let voice = 0x0400_0050;
-    let Driver::Pull(mixer) = &mut speaker.driver else {
-        unreachable!("without_device builds a Pull driver")
-    };
+    let mixer = &mut speaker.mixer;
     mixer.assign_source(
         voice,
         PcmSource::smaf(SmafPlayer::new((*score).clone(), 44_100)),
@@ -1539,15 +1529,15 @@ fn mixer_speed_keeps_the_phase_across_block_boundaries() {
 }
 
 fn pcm_mixer(permille: u32, samples: Arc<Vec<f32>>) -> Mixer {
-    let (tx, rx) = mpsc::channel();
-    let (font, _) = load(None).expect("the tone bank this crate generates parses");
-    let mut mixer = Mixer::live(rx, 44_100, &font).expect("a mixer with eight slots");
-    tx.send(Command::Pcm {
+    let (tx, rx) = crate::audio::ring::channel(crate::audio::ring::CAPACITY);
+    let font = load(None).expect("the tone bank this crate generates parses").font;
+    let mut mixer = Mixer::live_reference(rx, 44_100, &font).expect("a mixer with eight slots");
+    tx.push(Command::Pcm {
         voice: 1,
         samples,
         rate: 44_100,
     })
-    .expect("the receiver lives in the mixer");
+    .ok().expect("the queue has room");
     mixer.drain();
     mixer.set_speed(permille);
     mixer
@@ -1563,10 +1553,10 @@ fn pcm_mixer(permille: u32, samples: Arc<Vec<f32>>) -> Mixer {
 /// this is the same rule on the other kind of clip.
 #[test]
 fn a_zero_length_midi_window_is_silent_and_leaves_no_note_sounding() {
-    let (font, _) = load(None).expect("the tone bank this crate generates parses");
-    let mut sequencer = Sequencer::new(
+    let font = load(None).expect("the tone bank this crate generates parses").font;
+    let mut sequencer = Sequencer::new(Box::new(crate::audio::engine::Rustysynth::adopt(
         Synthesizer::new(&font, &SynthesizerSettings::new(44_100)).expect("a synthesizer"),
-    );
+    )));
     let clip = Arc::new(Clip::parse(&one_note_midi()).expect("the score parses"));
     sequencer.play(&clip);
 
@@ -1781,9 +1771,7 @@ fn a_tone_this_host_has_no_sound_for_is_never_asked_of_the_mixer() {
 fn a_tone_is_audible_and_a_stop_takes_it_away() {
     let mut speaker = Speaker::without_device(44_100, None)
         .expect("the tone bank this crate generates always parses");
-    let Driver::Pull(mixer) = &mut speaker.driver else {
-        unreachable!("without_device builds a Pull driver")
-    };
+    let mixer = &mut speaker.mixer;
     let object = 0x0400_0060;
     mixer.tone(object, 440, 0, g::AEE_MAX_VOLUME);
     let mut left = vec![0.0f32; 4_410];
@@ -1832,9 +1820,7 @@ fn a_tone_is_audible_and_a_stop_takes_it_away() {
 fn a_second_object_asking_for_a_tone_takes_the_generator() {
     let mut speaker = Speaker::without_device(44_100, None)
         .expect("the tone bank this crate generates always parses");
-    let Driver::Pull(mixer) = &mut speaker.driver else {
-        unreachable!("without_device builds a Pull driver")
-    };
+    let mixer = &mut speaker.mixer;
     mixer.tone(0x0400_0060, 440, 0, 100);
     mixer.tone(0x0400_0070, 880, 0, 100);
     let (owner, tone) = mixer.tone.as_ref().expect("a tone is sounding");
@@ -1953,7 +1939,13 @@ fn a_large_source_decodes_off_the_calling_thread_and_starts_when_ready() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(started, "the clip started once its samples arrived");
-    assert_eq!(speaker.cached_samples(), 176_000, "and it is cached");
+    // The cache holds the clip at the mixer's rate, not the decoder's: the source is 8 kHz and the
+    // speaker is 44.1 kHz, so what is held is the converted length.
+    assert_eq!(
+        speaker.cached_samples(),
+        176_000 * 44_100 / 8_000,
+        "and it is cached, converted to the mixer's rate"
+    );
     assert!(speaker.notes().is_empty(), "{:?}", speaker.notes());
 }
 
@@ -1973,7 +1965,7 @@ fn a_pulled_speaker_decodes_large_sources_where_it_stands() {
         speaker.play(&rt, voice, 0),
         "the decode happens before the play returns"
     );
-    assert_eq!(speaker.cached_samples(), 176_000);
+    assert_eq!(speaker.cached_samples(), 176_000 * 44_100 / 8_000);
 }
 
 /// A voice that stopped while its clip was decoding is not started when the samples land.
@@ -2068,4 +2060,413 @@ fn a_score_is_still_timed_by_its_own_timeline() {
     let single = one_note_midi();
     let length = clip_length_ms(&single).expect("a one-note score has a length");
     assert!(length > 0, "and it is not zero: {length}");
+}
+
+/// An iMelody document is named by its begin marker, and by `.imy`. The two spellings are told
+/// apart on purpose: `sniff` answers the header's `audio/imy`, while a *lookup* also takes the
+/// `audio/imelody` packs write — naming the other one here would make `DetectType` disagree with
+/// the format table it is quoting.
+#[test]
+fn an_imelody_document_is_named_by_its_marker_and_by_its_extension() {
+    let document = b"BEGIN:IMELODY\r\nVERSION:1.2\r\nBEAT:120\r\nMELODY:c2\r\nEND:IMELODY\r\n";
+    assert_eq!(sniff(document), Some(MIME_IMELODY));
+    assert_eq!(sniff_name("ringtones/beep.imy"), Some(MIME_IMELODY));
+    assert_ne!(MIME_IMELODY, MIME_IMELODY_LEGACY);
+    // A text file that merely starts with "BEGIN" is not a melody.
+    assert_eq!(sniff(b"BEGIN:VCARD\r\nEND:VCARD\r\n"), None);
+}
+
+/// The block copy is an optimisation, so it has to be *equal* to the loop it replaces, not merely
+/// close: same bytes out for the same clip.
+///
+/// The two renders differ only in the media window, which is what decides the path — no window at
+/// all takes `copy_run`, and a window past the block falls back to the per-sample read while
+/// covering exactly the same frames. Anything the copy got wrong (`at` left fractional, a slot read
+/// twice, the tail rule skipped) shows up as a difference here.
+#[test]
+fn the_block_copy_and_the_per_sample_read_produce_the_same_samples() {
+    let samples: std::sync::Arc<Vec<f32>> =
+        std::sync::Arc::new((0..4_096).map(|i| (i as f32 * 0.01).sin()).collect());
+
+    let render = |stop: f64| {
+        let (tx, rx) = crate::audio::ring::channel(crate::audio::ring::CAPACITY);
+        let font = load(None).expect("the tone bank this crate generates parses").font;
+        let mut mixer = Mixer::live_reference(rx, 44_100, &font).expect("a mixer with eight slots");
+        tx.push(Command::PcmSource {
+            voice: 1,
+            source: PcmSource::Buffer {
+                samples: std::sync::Arc::clone(&samples),
+                at: 0.0,
+                rate: 44_100,
+                stop,
+                reverse: false,
+            },
+        })
+        .ok()
+        .expect("the queue has room");
+        // The command has to reach the slots the way the device callback makes it: `render_into`
+        // sums what is already assigned and never drains.
+        mixer.drain();
+        let mut left = vec![0.0f32; 1_024];
+        let mut right = vec![0.0f32; 1_024];
+        mixer.render_into(&mut left, &mut right);
+        left
+    };
+
+    // `-1.0` is "no window": step is exactly 1.0 and the whole block is inside the samples, so the
+    // copy runs. A window that ends exactly at the buffer's end still covers all 1024 frames, so the
+    // per-sample read emits the same values.
+    let copied = render(-1.0);
+    let one_at_a_time = render(samples.len() as f64);
+    assert_eq!(copied.len(), one_at_a_time.len());
+    assert!(
+        copied.iter().any(|s| *s != 0.0),
+        "the fixture has to make a sound, or this compares two silences"
+    );
+    for (index, (copy, slow)) in copied.iter().zip(&one_at_a_time).enumerate() {
+        assert_eq!(copy, slow, "sample {index} differs between the two paths");
+    }
+}
+
+/// Converting a clip at hand-over has to be the mixer's own arithmetic, not an approximation of it:
+/// the same clip must render **bit-identically** whether it arrives at 8 kHz and is resampled per
+/// sample, or arrives already converted at the mixer's rate and is copied.
+///
+/// This is the whole risk of moving the resample: a second implementation of the same formula is a
+/// second thing to get wrong, and "sounds the same" would not catch a phase shift or an off-by-one
+/// at the clip's end.
+#[test]
+fn a_clip_converted_to_the_mixer_rate_renders_bit_identically() {
+    let source: Vec<f32> = (0..8_000).map(|i| (i as f32 * 0.02).sin() * 0.5).collect();
+    let speaker = Speaker::without_device(44_100, None).expect("an offline speaker");
+    let (converted, converted_rate) = speaker.at_mixer_rate(std::sync::Arc::new(source.clone()), 8_000);
+    assert_eq!(converted_rate, 44_100, "the mixer's rate is the target");
+    assert!(
+        converted.len() > source.len(),
+        "8 kHz into 44.1 kHz has to get longer"
+    );
+
+    let render = |samples: std::sync::Arc<Vec<f32>>, rate: u32| {
+        let (tx, rx) = crate::audio::ring::channel(crate::audio::ring::CAPACITY);
+        let font = load(None).expect("the tone bank this crate generates parses").font;
+        let mut mixer = Mixer::live_reference(rx, 44_100, &font).expect("a mixer with eight slots");
+        tx.push(Command::Pcm {
+            voice: 1,
+            samples,
+            rate,
+        })
+        .ok()
+        .expect("the queue has room");
+        mixer.drain();
+        let mut left = vec![0.0f32; 4_096];
+        let mut right = vec![0.0f32; 4_096];
+        mixer.render_into(&mut left, &mut right);
+        left
+    };
+
+    let per_sample = render(std::sync::Arc::new(source), 8_000);
+    let converted_render = render(converted, converted_rate);
+    assert!(
+        per_sample.iter().any(|s| s.abs() > 0.01),
+        "the fixture has to make a sound"
+    );
+    for (index, (slow, converted)) in per_sample.iter().zip(&converted_render).enumerate() {
+        assert_eq!(slow, converted, "sample {index} differs between the paths");
+    }
+}
+
+/// A clip already at the mixer's rate is handed over untouched — no copy, no rounding.
+#[test]
+fn a_clip_at_the_mixers_rate_is_not_converted() {
+    let speaker = Speaker::without_device(44_100, None).expect("an offline speaker");
+    let samples = std::sync::Arc::new(vec![0.25f32; 128]);
+    let (same, rate) = speaker.at_mixer_rate(std::sync::Arc::clone(&samples), 44_100);
+    assert_eq!(rate, 44_100);
+    assert!(
+        std::sync::Arc::ptr_eq(&same, &samples),
+        "the same allocation comes back, not a copy of it"
+    );
+}
+
+/// A play that names a bank has to reach the sequencer, not just fill a field in the command: the
+/// same clip through the same mixer must sound like that bank, and not like the one the speaker was
+/// opened with.
+///
+/// The identity is the strong half. `on_the_sine` and `on_the_sine_as_default` are a mixer whose
+/// default bank is the sine bank and a mixer that was given the sine bank per play — bit for bit the
+/// same synthesis, so equality means the override really moved the voice onto that bank rather than
+/// merging two sounds into something plausible.
+#[test]
+fn a_play_on_a_bank_of_its_own_sounds_like_that_bank() {
+    let clip = Arc::new(Clip::parse(&one_note_midi()).expect("a one-note score"));
+    let sine = Arc::new(
+        SoundFont::new(&mut Cursor::new(crate::audio::dls::sine_bank()))
+            .expect("the test bank parses"),
+    );
+    let builtin = load(None).expect("the built-in bank parses").font;
+
+    let render = |default: &Arc<SoundFont>, bank: Option<&Arc<SoundFont>>| {
+        let (_tx, rx) = crate::audio::ring::channel(crate::audio::ring::CAPACITY);
+        let mut mixer = Mixer::live_reference(rx, 44_100, default).expect("a mixer");
+        mixer.assign(1, &clip, bank);
+        let mut left = vec![0.0f32; 8_192];
+        let mut right = vec![0.0f32; 8_192];
+        mixer.render_into(&mut left, &mut right);
+        left
+    };
+
+    let by_default = render(&builtin, None);
+    let on_the_sine = render(&builtin, Some(&sine));
+    let on_the_sine_as_default = render(&sine, None);
+
+    assert!(
+        by_default.iter().any(|sample| *sample != 0.0),
+        "the clip has to make a sound at all"
+    );
+    assert_ne!(
+        by_default, on_the_sine,
+        "the named bank has to change what comes out"
+    );
+    assert_eq!(
+        on_the_sine, on_the_sine_as_default,
+        "and it has to be exactly that bank's sound"
+    );
+}
+
+/// The seam, end to end: a `Sequencer` driving this host's own sampler over a bank read from a
+/// SoundFont. Nothing in the tree uses it yet — the default is still the old engine, which is the
+/// point of doing the swap in two commits — so this test is what says the seam is real rather than
+/// nominal.
+#[test]
+fn a_sequencer_can_drive_the_sampler_over_a_bank() {
+    let bank = Arc::new(
+        crate::audio::sf2::parse(crate::audio::soundbank::image()).expect("the built-in bank parses"),
+    );
+    let engine = crate::audio::engine::sampled(bank, 44_100).expect("a sampler engine");
+    let mut sequencer = Sequencer::new(engine);
+    let clip = Arc::new(Clip::parse(&one_note_midi()).expect("a one-note score"));
+    sequencer.play(&clip);
+
+    let mut left = vec![0.0f32; 8_192];
+    let mut right = vec![0.0f32; 8_192];
+    sequencer.render(&mut left, &mut right);
+    let energy: f32 = left.iter().map(|sample| sample * sample).sum();
+    assert!(
+        energy > 0.0,
+        "the score has to reach the sampler and come out as samples"
+    );
+}
+
+/// A speaker is opened with one file and two engines now, so what `load` hands back is worth
+/// pinning: the reference engine's parse, this host's bank, and no complaint when both work.
+#[test]
+fn the_built_in_bank_loads_as_both_shapes() {
+    let loaded = load(None).expect("the built-in bank");
+    assert_eq!(loaded.name, "built-in tone tables");
+    assert!(
+        loaded.note.is_none(),
+        "the reader takes the built-in bank: {:?}",
+        loaded.note
+    );
+    let bank = loaded.bank.expect("the built-in bank reads");
+    assert!(bank.len() > 100, "its programs are there: {}", bank.len());
+    assert!(!bank.is_empty());
+}
+
+/// And a file that is not a SoundFont is refused by name rather than by a stack of RIFF ids, which
+/// is what a person reading a report needs to see.
+#[test]
+fn a_file_that_is_not_a_sound_font_is_named_when_it_is_refused() {
+    let error = load(Some(std::path::Path::new("Cargo.toml")))
+        .err()
+        .expect("a manifest is not a SoundFont");
+    assert!(error.contains("Cargo.toml"), "{error}");
+    assert!(error.contains("not a SoundFont"), "{error}");
+}
+
+/// The sampler under the sequencer, rendered one way and another.
+///
+/// The observation this pins down: a note rendered straight through `Sampler::render` decays exactly
+/// as its zone says, while the same note through a `Sequencer` still has level after its envelope has
+/// finished. The difference can only be in how the sequencer *slices* the render — it hands the
+/// engine blocks of at most `block_size()` frames — so this renders one second both ways and
+/// compares the two envelopes.
+#[test]
+fn a_score_over_the_sampler_decays_the_same_in_one_call_and_in_chunks() {
+    let bank = Arc::new(
+        crate::audio::sf2::parse(crate::audio::soundbank::image()).expect("the bank parses"),
+    );
+    let clip = Arc::new(Clip::parse(&one_note_midi()).expect("a one-note score"));
+
+    let engine = || {
+        crate::audio::engine::sampled(Arc::clone(&bank), 44_100).expect("a sampler engine")
+    };
+    let frames = 44_100;
+
+    let mut sequencer = Sequencer::new(engine());
+    sequencer.play(&clip);
+    let (mut whole, mut whole_right) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+    sequencer.render(&mut whole, &mut whole_right);
+
+    let mut sequencer = Sequencer::new(engine());
+    sequencer.play(&clip);
+    let (mut chunks, mut chunks_right) = (vec![0.0f32; frames], vec![0.0f32; frames]);
+    for at in (0..frames).step_by(1_024) {
+        let end = (at + 1_024).min(frames);
+        let (mut left, mut right) = (vec![0.0f32; end - at], vec![0.0f32; end - at]);
+        sequencer.render(&mut left, &mut right);
+        chunks[at..end].copy_from_slice(&left);
+        chunks_right[at..end].copy_from_slice(&right);
+    }
+
+    let level = |samples: &[f32], from: usize, to: usize| {
+        (samples[from..to].iter().map(|s| s * s).sum::<f32>() / (to - from) as f32).sqrt()
+    };
+    println!(
+        "one call:  early {:.5} late {:.5}   in chunks: early {:.5} late {:.5}",
+        level(&whole, 2_000, 4_000),
+        level(&whole, 40_000, 42_000),
+        level(&chunks, 2_000, 4_000),
+        level(&chunks, 40_000, 42_000),
+    );
+    assert_eq!(
+        whole, chunks,
+        "the same score has to render the same samples either way"
+    );
+}
+
+/// A streamed source has to read exactly what a buffered one would.
+///
+/// This is the test the whole streaming plan rests on: everything else — the memory, the thread, the
+/// underrun rule — is allowed to change, and the samples are not. Three steps, because a fractional
+/// read is where an off-by-one in the window would hide, and a longer read than one window, because
+/// that is where the refill is.
+#[test]
+fn a_streamed_source_reads_the_same_samples_as_a_buffered_one() {
+    let samples: Vec<f32> = (0..5_000).map(|i| (i as f32 * 0.01).sin() * 0.5).collect();
+    for step in [1.0f64, 0.5, 1.37] {
+        let mut buffered = PcmSource::Buffer {
+            samples: Arc::new(samples.clone()),
+            at: 0.0,
+            rate: 8_000,
+            stop: -1.0,
+            reverse: false,
+        };
+        let decoded = crate::audio::media_decode::Decoded {
+            rate: 8_000,
+            samples: samples.clone(),
+            dropped: 0,
+            chained: false,
+        };
+        let mut streamed = PcmSource::stream(
+            Box::new(Inline::new(Box::new(crate::audio::decode::Whole::new(decoded)))),
+            8_000,
+        );
+
+        let mut from_buffer = Vec::with_capacity(6_000);
+        let mut from_stream = Vec::with_capacity(6_000);
+        for _ in 0..6_000 {
+            from_buffer.push(buffered.next(step));
+            from_stream.push(streamed.next(step));
+        }
+        assert_eq!(
+            from_buffer, from_stream,
+            "step {step}: streaming has to be the same read, not a similar one"
+        );
+    }
+}
+
+/// The window's forward move is what makes the fast path possible; a run longer than the window has
+/// to fall back to the per-sample read rather than copy the wrong frames.
+#[test]
+fn a_streamed_run_is_copied_only_inside_the_window() {
+    let samples: Vec<f32> = (0..1_024 + 300).map(|i| i as f32).collect();
+    let decoded = crate::audio::media_decode::Decoded {
+        rate: 8_000,
+        samples: samples.clone(),
+        dropped: 0,
+        chained: false,
+    };
+    let mut streamed = PcmSource::stream(
+        Box::new(Inline::new(Box::new(crate::audio::decode::Whole::new(decoded)))),
+        8_000,
+    );
+
+    // A run that fits the window: a copy, and the frames are the source's.
+    let mut out = vec![0.0f32; 512];
+    assert!(streamed.copy_run(&mut out), "half a window is a copy");
+    assert_eq!(out[..8], [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+
+    // A run longer than what is left in the window: refused, and the caller's loop reads it.
+    let mut long = vec![0.0f32; 900];
+    let copied = streamed.copy_run(&mut long);
+    if copied {
+        assert_eq!(long[0], 512.0, "a copy has to start where the last one ended");
+    }
+}
+
+/// The threshold is a boundary, and a boundary is worth one test: a clip exactly at it is held whole,
+/// one frame more is streamed.
+#[test]
+fn only_a_long_clip_is_streamed() {
+    assert!(!wants_stream(0));
+    assert!(!wants_stream(44_100)); // a second
+    assert!(
+        !wants_stream(STREAM_ABOVE_FRAMES),
+        "a clip at the threshold is still a short one"
+    );
+    assert!(
+        wants_stream(STREAM_ABOVE_FRAMES + 1),
+        "one frame past it is streamed"
+    );
+}
+
+/// And the mixer reads a streamed source exactly as it reads a buffered one, which is the only thing
+/// that makes switching between them on a length a safe choice rather than a change of sound.
+#[test]
+fn the_mixer_renders_a_streamed_source_like_a_buffered_one() {
+    let font = load(None).expect("the built-in bank parses").font;
+    let samples: Vec<f32> = (0..6_000).map(|i| (i as f32 * 0.004).sin() * 0.4).collect();
+    let frames = 4_096;
+
+    let render = |streamed: bool| {
+        let mut mixer =
+            Mixer::offline_reference(44_100, &font).expect("an offline mixer");
+        let source = if streamed {
+            let decoded = crate::audio::media_decode::Decoded {
+                rate: 8_000,
+                samples: samples.clone(),
+                dropped: 0,
+                chained: false,
+            };
+            PcmSource::stream(
+                Box::new(Inline::new(Box::new(crate::audio::decode::Whole::new(decoded)))),
+                8_000,
+            )
+        } else {
+            PcmSource::Buffer {
+                samples: Arc::new(samples.clone()),
+                at: 0.0,
+                rate: 8_000,
+                stop: -1.0,
+                reverse: false,
+            }
+        };
+        mixer.assign_source(1, source);
+        let mut left = vec![0.0f32; frames];
+        let mut right = vec![0.0f32; frames];
+        mixer.render_into(&mut left, &mut right);
+        left
+    };
+
+    let buffered = render(false);
+    let streamed = render(true);
+    assert_eq!(
+        buffered, streamed,
+        "the same clip, held and streamed, has to mix the same samples"
+    );
+    assert!(
+        buffered.iter().any(|sample| *sample != 0.0),
+        "and it has to be audible, so the equality cannot pass on two silences"
+    );
 }

@@ -13,3 +13,7 @@
 # Not text: nothing here should be converted, and a diff of these is meaningless anyway.
 *.png binary
 *.bin binary
+
+# PE images: autocrlf would rewrite CRLF inside the binary.
+*.dll binary
+*.ico binary

@@ -392,6 +392,121 @@ impl Runtime {
         }
     }
 
+    /// `IFlip` — the read-only hinge query, `AEECLSID_FLIP` / `AEEIID_IFLIP`.
+    ///
+    /// The header makes this a query service: `GetFlipIDList` and `GetFlipPosition` describe the
+    /// hinge, and `SetParm` has no supported parameter in the delivered body. This host models one
+    /// primary hinge at the closed position, and only for a profile whose `bFlip` is set — the
+    /// class is refused otherwise in `CreateInstance`, as the header asks for a device without a
+    /// flip. There is no device data here for a second axis or an open angle, so the one honest
+    /// position is zero; callers that name another flip id get `EUNSUPPORTED` rather than an
+    /// invented position.
+    pub(crate) fn iflip(&mut self, id: u32, this: u32, label: &str, name: &str) -> HResult<u32> {
+        let unimplemented = || HleError::Unimplemented {
+            id,
+            label: label.to_string(),
+            this,
+        };
+        // `AEEFlipInfo` is one word: x, y, z and id in the four bytes, low byte first.
+        const FLIP_ID_MASK: u32 = 0xff;
+        const FLIP_PARM_IS_SUPPORT: u32 = 1;
+        const FLIP_PARM_DISPLAYLIST: u32 = 2;
+        const FLIP_PARM_KEYLIST: u32 = 3;
+        const FLIP_POSITION_CURRENT: u32 = 1;
+        const FLIP_POSITION_MIN: u32 = 2;
+        const FLIP_POSITION_MAX: u32 = 3;
+        const FLIP_INFO_EX_SIZE: u32 = 16;
+        const AEEFLIP_POSTYPE_ANGLE: u32 = 0;
+        match name {
+            "QueryInterface" => {
+                let [iid, ppv] = self.args()?;
+                self.answer_qi(this, iid, ppv, &[g::AEEIID_IFLIP, g::AEECLSID_FLIP])
+            }
+            // `int GetFlipInfoEx(AEEFlipInfoEx *pFlipInfoEx)`: the caller names the flip in the
+            // `flipInfo` word and the size in `wStructSize`; only this host's one size is known.
+            "GetFlipInfoEx" => {
+                let [info] = self.args()?;
+                if info == 0 {
+                    return Ok(g::AEE_EBADPARM);
+                }
+                if self.cpu.mem.read_u16(info)? != FLIP_INFO_EX_SIZE {
+                    return Ok(g::AEE_EVERSIONNOTSUPPORT);
+                }
+                if self.cpu.mem.read_u32(info + 4)? & FLIP_ID_MASK != 0 {
+                    return Ok(g::AEE_EUNSUPPORTED);
+                }
+                self.cpu.mem.write_u32(info + 4, 0)?;
+                self.cpu.mem
+                    .write_u32(info + 8, g::NMASK_DEVICENOTIFIER_FLIP)?;
+                self.cpu.mem.write_u32(info + 12, AEEFLIP_POSTYPE_ANGLE)?;
+                Ok(g::AEE_SUCCESS)
+            }
+            // `int GetFlipIDList(AEEFlipInfo *pFlipInfoList, int16 *pnCount)`: a null list asks
+            // only for the count. This device has one flip, whose id is zero.
+            "GetFlipIDList" => {
+                let [list, count] = self.args()?;
+                if count == 0 {
+                    return Ok(g::AEE_EBADPARM);
+                }
+                let capacity = self.cpu.mem.read_u16(count)?;
+                self.cpu.mem.write_u16(count, 1)?;
+                if list == 0 {
+                    return Ok(g::AEE_SUCCESS);
+                }
+                if capacity < 1 {
+                    return Ok(g::AEE_EBUFFERTOOSMALL);
+                }
+                self.cpu.mem.write_u32(list, 0)?;
+                Ok(g::AEE_SUCCESS)
+            }
+            // `int GetFlipPosition(AEEFlipInfo *pFlipInfo, int nPositionDesired)`: current, min
+            // and max all describe the same closed hinge, so each answer is the zero position.
+            "GetFlipPosition" => {
+                let [info, desired] = self.args()?;
+                if info == 0 {
+                    return Ok(g::AEE_EBADPARM);
+                }
+                if !matches!(
+                    desired,
+                    FLIP_POSITION_CURRENT | FLIP_POSITION_MIN | FLIP_POSITION_MAX
+                ) {
+                    return Ok(g::AEE_EBADPARM);
+                }
+                if self.cpu.mem.read_u32(info)? & FLIP_ID_MASK != 0 {
+                    return Ok(g::AEE_EUNSUPPORTED);
+                }
+                self.cpu.mem.write_u32(info, 0)?;
+                Ok(g::AEE_SUCCESS)
+            }
+            // The delivered body has no supported `SetParm`, and this host has no device data to
+            // write back into even if it had.
+            "SetParm" => Ok(g::AEE_EUNSUPPORTED),
+            // `int GetParm(AEEFlipInfo *pFlipInfo, int16 nParmID, int32 *pP1, int32 *pP2)`.
+            // The three defined parms are device-wide, so a non-null flip pointer is `EBADPARM`.
+            // `IS_SUPPORT` answers for the one parm this host implements; the two lists need a
+            // display and key table that no profile carries, so they stay unsupported by name.
+            "GetParm" => {
+                let [info, parm, p1, p2] = self.args()?;
+                if info != 0 {
+                    return Ok(g::AEE_EBADPARM);
+                }
+                match parm {
+                    FLIP_PARM_IS_SUPPORT => {
+                        if p2 == 0 {
+                            return Ok(g::AEE_EBADPARM);
+                        }
+                        let supported = p1 == FLIP_PARM_IS_SUPPORT;
+                        self.cpu.mem.write_u32(p2, supported as u32)?;
+                        Ok(g::AEE_SUCCESS)
+                    }
+                    FLIP_PARM_DISPLAYLIST | FLIP_PARM_KEYLIST => Ok(g::AEE_EUNSUPPORTED),
+                    _ => Ok(g::AEE_EUNSUPPORTED),
+                }
+            }
+            _ => Err(unimplemented()),
+        }
+    }
+
     /// `IWindowMgr0` — a display region seen as a window manager, `AEECLSID_WindowMgr0` /
     /// `AEEIID_IWindowMgr0`.
     ///

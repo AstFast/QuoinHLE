@@ -19,6 +19,14 @@ use crate::json::{self, Value};
 /// preinstalled library; when a run has no image for it, the authorization provider answers instead.
 pub const AEECLSID_KDDIPREMIUM: u32 = 0x01088b1d;
 
+/// The older iPremium class the reference middleware publishes for the same provider.
+///
+/// A title built against the 4.01 middleware asks `IShell::CreateInstance(0x01057b58)` and then
+/// calls the authorization slot on the object it gets back. When no `ipremium.mod` is loaded, this
+/// is the class the host can answer with the same virtual premium object as
+/// [`AEECLSID_KDDIPREMIUM`].
+pub const AEECLSID_IPREMIUM: u32 = 0x01057b58;
+
 /// au's paid-content (`collect`) class, the one a Konami/Sony title asks for before it will start.
 ///
 /// Present in the carrier build (a class-id table beside the
@@ -215,11 +223,67 @@ fn decision_field(value: &Value, source: &Path, field: &str) -> Result<Decision,
 }
 
 /// The vtable slots the virtual premium object answers, in the order the reference object lays them.
+///
+/// Slots 4..8 are the reference middleware's five follow-on requests: the six stages of one Auth
+/// transaction are `SANSReq` (slot 3), `SAKNReq`, `SVNSReq`, `SVKNReq`, `SVKYReq` and `SKTReq`, one
+/// per vtable word from `+0x0C` to `+0x20`. Slot 9 (`+0x24`) is the event sink: the shipped pack
+/// forwards every applet event to it, which is why an object that answers only `Auth` takes the
+/// applet down on the first private event.
 pub mod premium_slots {
     pub const ADD_REF: u32 = 0;
     pub const RELEASE: u32 = 1;
     pub const QUERY_INTERFACE: u32 = 2;
     pub const AUTH: u32 = 3;
+    pub const SAKN_REQ: u32 = 4;
+    pub const SVNS_REQ: u32 = 5;
+    pub const SVKN_REQ: u32 = 6;
+    pub const SVKY_REQ: u32 = 7;
+    pub const SKT_REQ: u32 = 8;
+    pub const HANDLE_EVENT: u32 = 9;
+}
+
+/// The status the reference `Auth` returns when one of its arguments is null. `0x1A` is its
+/// "a transaction is already running" answer, which this host never needs: a second `Auth` simply
+/// restarts the simulated transaction.
+pub const AUTH_NO_ARGUMENT: u32 = 0x1D;
+
+/// The shell event the reference middleware posts when one stage of an Auth transaction finishes.
+///
+/// `ipremium.mod`'s notifier builds `SendEvent(flags=3, clsApp, 0xC000, wp=stage, dwp=packed)`; the
+/// pack's wrapper reads the result record below, not the event, but the event is what tells it a
+/// stage is over.
+pub const PREMIUM_COMPLETE_EVENT: u32 = 0xC000;
+
+/// The result record the reference middleware fills at the caller's third `Auth` argument.
+///
+/// Laid out by `sub_11043D0`, which copies four pieces into it in this order: three bytes of
+/// `rslt_cd`, four of `rsn_cd`, four more, and thirteen of text. The pack reads only the first two,
+/// with `atoi`, and prints `0x100000 + rslt * 1000 + rsn` when `rslt` is not one of the codes it
+/// accepts. Writing the two decimal fields is therefore enough for the pack to see an answer.
+pub const RESULT_RECORD: usize = 24;
+
+/// The `rslt_cd` values one shipped pack treats as "not an error": it branches on `0`, `70` and `90`
+/// and builds the code it shows the user from everything else.
+pub mod result_code {
+    /// Nothing to do; the stage is simply finished.
+    pub const OK: u16 = 0;
+    /// The pack asks for one more step of the same transaction.
+    pub const MORE: u16 = 70;
+    /// The transaction is complete.
+    pub const DONE: u16 = 90;
+}
+
+/// How many stages one Auth transaction has: `SANS`, `SAKN`, `SVNS`, `SVKN`, `SVKY`, `SKT`.
+pub const STAGES: u32 = 6;
+
+/// One in-flight `Auth` transaction on a virtual premium object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Transaction {
+    /// Where the caller asked for the result record — its third `Auth` argument. `0` means the
+    /// caller passed none, and then only the completion event carries the answer.
+    pub record: u32,
+    /// The stage the last answer was for: `1..=STAGES`.
+    pub stage: u32,
 }
 
 /// The slots of [`AEECLSID_AU_COLLECT`] this host answers. See [`crate::abi::COLLECT_METHODS`] for

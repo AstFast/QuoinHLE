@@ -269,6 +269,36 @@ impl Runtime {
         if self.widgets.class(ctl)? == "IHtmlViewer" {
             return self.html_handle_event(ctl, evt, code, dwp);
         }
+        // The text control is the one host widget that edits its own buffer. `EVT_CHAR` and
+        // `EVT_UPDATECHAR` append a character; the reference selects the updated one, so the next
+        // update or the commit replaces it. `AVK_CLR` is the backspace path the reference takes when
+        // a char event carries 0x08.
+        if self.widgets.class(ctl)? == "ITextCtl" {
+            let text_event = matches!(evt, g::EVT_CHAR | g::EVT_UPDATECHAR);
+            let handled = if text_event {
+                if code == 0x08 {
+                    self.widgets.backspace_text(&mut self.cpu.mem, ctl)?
+                } else {
+                    self.widgets.receive_text(
+                        &mut self.cpu.mem,
+                        ctl,
+                        code as u16,
+                        evt == g::EVT_UPDATECHAR,
+                    )?
+                }
+            } else if evt == g::EVT_KEY && code == g::AVK_CLR {
+                self.widgets.backspace_text(&mut self.cpu.mem, ctl)?
+            } else {
+                false
+            };
+            if handled {
+                let disp = self.display.default_display();
+                self.widgets
+                    .redraw(&mut self.cpu.mem, &mut self.display, disp, ctl)?;
+                self.display.update(&self.cpu.mem, disp, 1)?;
+                return Ok(true);
+            }
+        }
         Ok(match self.widgets.handle_key(ctl, evt, code)? {
             widget::Key::NotHandled => false,
             widget::Key::Handled => true,
@@ -1259,8 +1289,8 @@ impl Runtime {
             // this arm is a pass-through.
             //
             // ⚠ No `if class == "IStatic"` guard on this arm, and that is deliberate rather than lazy:
-            // only `IStatic` declares `GoToLine` (`src/abi/generated/ifaces.rs:11751`), so the guard
-            // would test nothing — and `tools/abi_coverage.py`'s arm pattern reads the `if` condition
+            // only `IStatic` declares `GoToLine`, so the guard
+            // would test nothing — and the coverage tool's arm pattern reads the `if` condition
             // as `if[^\n=]{0,120}`, so a `==` in it makes the arm invisible to the coverage tool. An
             // arm that is correct and uncounted is worse than one that is simply correct.
             "GoToLine" => {
@@ -1278,7 +1308,7 @@ impl Runtime {
                 // The date and static controls fit from their title and body; the time control fits
                 // the string it would draw, whose flags depend on which of its three classes this is.
                 //The branch is inside the arm on purpose: `if class == …` in
-                // the arm pattern makes the arm invisible to `tools/abi_coverage.py`.
+                // the arm pattern makes the arm invisible to the coverage tool.
                 if class == "ITimeCtl" {
                     let clsid = self.ctl_clsid(this);
                     self.widgets.time_size_to_fit(

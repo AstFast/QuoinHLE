@@ -373,6 +373,8 @@ pub fn show(
     // `End::Finished` rather than a cancel: nobody asked the run to stop, so a report that said the
     // close box ended it would be describing something that never happened.
     let no_window = |rt: Runtime, why_not: &str| crate::session::Finished {
+        streamed: 0,
+        underruns: 0,
         rt,
         pumped: Dispatched::default(),
         error: Some(why_not.to_string()),

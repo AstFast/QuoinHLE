@@ -147,6 +147,10 @@ pub struct Control {
     enabled: bool,
     max_chars: u16,
     caret: u32,
+    /// Whether the character at `caret - 1` is an IME provisional character. The reference text
+    /// control appends `EVT_UPDATECHAR` and leaves it selected, so the next update or the commit
+    /// replaces it instead of stacking provisional characters on top of each other.
+    composing: bool,
     sel_bits: u32,
     /// The line `IStatic::GoToLine` has scrolled to, 0-based. Its own field because the header's
     /// return value is the *previous* index, so this is state a caller reads back through a write.
@@ -276,6 +280,7 @@ impl Control {
             // raises it. Left at zero, `CTextCtl_SetText` would store nothing.
             max_chars: if class == "ITextCtl" { 32 } else { 0 },
             caret: 0,
+            composing: false,
             sel_bits: 0,
             scroll_line: 0,
             owner_draw: 0,
@@ -1091,13 +1096,17 @@ impl Widgets {
         units.extend_from_slice(&more);
         let at = mem.alloc((units.len() as u32 + 1) * 2, 2)?;
         mem.write_u16str(at, &units)?;
-        self.control(addr)?.text = at;
+        let c = self.control(addr)?;
+        c.text = at;
+        c.composing = false;
         Ok(1)
     }
 
     pub fn set_text(&mut self, mem: &mut Mem, addr: u32, text: u32) -> HResult<u32> {
         let taken = Self::own_str(mem, text)?;
-        self.control(addr)?.text = taken;
+        let c = self.control(addr)?;
+        c.text = taken;
+        c.composing = false;
         Ok(u32::from(taken != 0))
     }
 
@@ -1130,6 +1139,7 @@ impl Widgets {
         let c = self.control(addr)?;
         c.text = at;
         c.caret = len;
+        c.composing = false;
         Ok(1)
     }
 
@@ -1167,6 +1177,84 @@ impl Widgets {
     pub fn set_caret(&mut self, addr: u32, at: u32) -> HResult<()> {
         self.control(addr)?.caret = at;
         Ok(())
+    }
+
+    fn text_units(mem: &Mem, text: u32) -> HResult<Vec<u16>> {
+        if text == 0 {
+            return Ok(Vec::new());
+        }
+        let mut units = mem.read_u16str(text, 4096)?;
+        units.truncate(units.iter().position(|unit| *unit == 0).unwrap_or(units.len()));
+        Ok(units)
+    }
+
+    fn store_text(mem: &mut Mem, control: &mut Control, units: &[u16], caret: usize) -> HResult<()> {
+        let at = mem.alloc((units.len() as u32 + 1) * 2, 2)?;
+        mem.write_u16str(at, units)?;
+        control.text = at;
+        control.caret = caret as u32;
+        Ok(())
+    }
+
+    /// `EVT_CHAR` / `EVT_UPDATECHAR` for an active `ITextCtl`, following the reference body: both
+    /// append the character, and an update leaves it as the selected provisional character so the
+    /// next update or the commit replaces it. A commit after an update therefore replaces that one
+    /// character; later characters of a multi-character commit append normally.
+    pub fn receive_text(
+        &mut self,
+        mem: &mut Mem,
+        addr: u32,
+        character: u16,
+        update: bool,
+    ) -> HResult<bool> {
+        let c = self.peek(addr)?;
+        if c.class != "ITextCtl" || !c.active || character == 0 {
+            return Ok(false);
+        }
+        let max = usize::from(c.max_chars);
+        if max == 0 {
+            return Ok(false);
+        }
+        let mut units = Self::text_units(mem, c.text)?;
+        let mut caret = usize::try_from(c.caret).unwrap_or(units.len()).min(units.len());
+        if c.composing {
+            if caret == 0 {
+                units.insert(0, character);
+                caret = 1;
+            } else {
+                units[caret - 1] = character;
+            }
+        } else {
+            units.insert(caret, character);
+            caret += 1;
+        }
+        if units.len() > max {
+            units.truncate(max);
+            caret = caret.min(max);
+        }
+        let c = self.control(addr)?;
+        Self::store_text(mem, c, &units, caret)?;
+        c.composing = update;
+        Ok(true)
+    }
+
+    /// `AVK_CLR` on an active text control: remove the provisional character when one is selected,
+    /// otherwise the character before the caret.
+    pub fn backspace_text(&mut self, mem: &mut Mem, addr: u32) -> HResult<bool> {
+        let c = self.peek(addr)?;
+        if c.class != "ITextCtl" || !c.active {
+            return Ok(false);
+        }
+        let mut units = Self::text_units(mem, c.text)?;
+        let mut caret = usize::try_from(c.caret).unwrap_or(units.len()).min(units.len());
+        if caret > 0 {
+            units.remove(caret - 1);
+            caret -= 1;
+        }
+        let c = self.control(addr)?;
+        Self::store_text(mem, c, &units, caret)?;
+        c.composing = false;
+        Ok(true)
     }
 
     pub fn set_selection(&mut self, addr: u32, bits: u32) -> HResult<()> {
@@ -2235,6 +2323,7 @@ impl Widgets {
             put_bool(out, control.enabled);
             out.extend_from_slice(&control.max_chars.to_le_bytes());
             put_u32(out, control.caret);
+            put_bool(out, control.composing);
             put_u32(out, control.sel_bits);
             put_u32(out, control.scroll_line as u32);
             put_u32(out, control.owner_draw);
@@ -2323,6 +2412,7 @@ impl Widgets {
                     enabled,
                     max_chars: u16::from_le_bytes([b[0], b[1]]),
                     caret: st.u32()?,
+                    composing: st.u8()? != 0,
                     sel_bits: st.u32()?,
                     scroll_line: st.u32()? as i32,
                     owner_draw: st.u32()?,

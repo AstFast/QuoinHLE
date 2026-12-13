@@ -1624,6 +1624,14 @@ impl Display {
         self.present();
     }
 
+    /// An `eglSwapBuffers` that actually carried its surface to the display is a presentation like
+    /// any other. The window takes a new frame by watching this counter, so a title that draws and
+    /// presents through GL alone — BioHazard 4's title is one — would otherwise keep the last 2D
+    /// screen on the window while its swapped frames piled up in the framebuffer.
+    pub(crate) fn present_swap(&mut self) {
+        self.present();
+    }
+
     /// One presentation: the counter, and the mark of the step the screen was taken at.
     fn present(&mut self) {
         self.presentations += 1;

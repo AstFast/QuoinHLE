@@ -1035,6 +1035,44 @@ pub static IFACES: &[IfaceInfo] = &[
         ],
     },
     IfaceInfo {
+        name: "IBTAG",
+        base: "IBase",
+        declared_in: "AEEBTAG.h",
+        iid: NONE_IID,
+        methods: &[
+            MethodInfo {
+                name: "AddRef", slot: 0, base: "IBase", ret: "uint32",
+                params: &["IBase*"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "Release", slot: 1, base: "IBase", ret: "uint32",
+                params: &["IBase*"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "Open", slot: 2, base: "IBTAG", ret: "int32",
+                params: &["IBTAG*", "AEEBTAGInfo*", "AEECallback*"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "SendCommand", slot: 3, base: "IBTAG", ret: "int32",
+                params: &["IBTAG*", "AEEBTAGCmd", "uint32"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "GetEvent", slot: 4, base: "IBTAG", ret: "int32",
+                params: &["IBTAG*", "AEEBTAGEvent*"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "GetLastError", slot: 5, base: "IBTAG", ret: "int32",
+                params: &["IBTAG*"],
+                words: 1,
+            },
+        ],
+    },
+    IfaceInfo {
         name: "IBTConnection",
         base: "IQI",
         declared_in: "AEEIBTConnection.h",
@@ -1259,6 +1297,102 @@ pub static IFACES: &[IfaceInfo] = &[
             MethodInfo {
                 name: "RestoreVisibility", slot: 21, base: "IBTMgr", ret: "int",
                 params: &["IBTMgr*"],
+                words: 1,
+            },
+        ],
+    },
+    IfaceInfo {
+        name: "IBTSDP",
+        base: "IQI",
+        declared_in: "AEEBTSDP.h",
+        iid: NONE_IID,
+        methods: &[
+            MethodInfo {
+                name: "AddRef", slot: 0, base: "IBase", ret: "uint32",
+                params: &["IBase*"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "Release", slot: 1, base: "IBase", ret: "uint32",
+                params: &["IBase*"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "QueryInterface", slot: 2, base: "IQI", ret: "int",
+                params: &["IQueryInterface*", "AEECLSID", "void**"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "DiscoverDevices", slot: 3, base: "IBTSDP", ret: "int32",
+                params: &["IBTSDP*", "AEECallback*", "AEEBTDeviceListResult*"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "GetRemoteServerChannel", slot: 4, base: "IBTSDP", ret: "int32",
+                params: &["IBTSDP*", "AEEBTAddr*", "uint16", "AEECallback*", "AEEBTServerChannelResult*"],
+                words: 5,
+            },
+            MethodInfo {
+                name: "GetDeviceName", slot: 5, base: "IBTSDP", ret: "int32",
+                params: &["IBTSDP*", "AEEBTAddr*", "AEECallback*", "AEEBTDeviceNameResult*"],
+                words: 4,
+            },
+        ],
+    },
+    IfaceInfo {
+        name: "IBTSIOPort",
+        base: "ISource",
+        declared_in: "AEEBTSio.h",
+        iid: NONE_IID,
+        methods: &[
+            MethodInfo {
+                name: "AddRef", slot: 0, base: "IBase", ret: "uint32",
+                params: &["IBase*"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "Release", slot: 1, base: "IBase", ret: "uint32",
+                params: &["IBase*"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "QueryInterface", slot: 2, base: "IQI", ret: "int",
+                params: &["IQueryInterface*", "AEECLSID", "void**"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "Read", slot: 3, base: "ISource", ret: "int32",
+                params: &["ISource*po", "char*pcBuf", "int32 cbBuf"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "Readable", slot: 4, base: "ISource", ret: "void",
+                params: &["ISource*po", "AEECallback*pcb"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "Write", slot: 5, base: "IBTSIOPort", ret: "int32",
+                params: &["IBTSIOPort*po", "char*pcBuf", "int32 cbBuf"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "Writeable", slot: 6, base: "IBTSIOPort", ret: "void",
+                params: &["IBTSIOPort*po", "AEECallback*pcb"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "GetLastError", slot: 7, base: "IBTSIOPort", ret: "int32",
+                params: &["IBTSIOPort*po"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "Open", slot: 8, base: "IBTSIOPort", ret: "int32",
+                params: &["IBTSIOPort*po", "AEEBTConnectionInfo*pConnectInfo"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "GetState", slot: 9, base: "IBTSIOPort", ret: "int32",
+                params: &["IBTSIOPort*po"],
                 words: 1,
             },
         ],
@@ -14001,10 +14135,262 @@ pub static IFACES: &[IfaceInfo] = &[
             },
         ],
     },
+    IfaceInfo {
+        name: "IBTClassFactory",
+        base: "IQI",
+        declared_in: "connectivity/inc/AEEIBTClassFactory.h",
+        iid: 0x0108b589,
+        methods: &[
+            MethodInfo {
+                name: "AddRef", slot: 0, base: "IQI", ret: "uint32",
+                params: &["IQI*"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "Release", slot: 1, base: "IQI", ret: "uint32",
+                params: &["IQI*"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "QueryInterface", slot: 2, base: "IQI", ret: "int",
+                params: &["IQI*", "AEEIID", "void**"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "GetInterface", slot: 3, base: "GetInterface", ret: "AEEResult",
+                params: &["IBTClassFactory*_me", "AEEIID iid", "IQI**ppo"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "GetProfile", slot: 4, base: "GetProfile", ret: "AEEResult",
+                params: &["IBTClassFactory*_me", "AEEIID iid", "char*szProfileParams", "IQI**ppo"],
+                words: 4,
+            },
+        ],
+    },
+    IfaceInfo {
+        name: "IBTMgr1",
+        base: "IQI",
+        declared_in: "connectivity/inc/AEEIBTMgr1.h",
+        iid: 0x01078dfc,
+        methods: &[
+            MethodInfo {
+                name: "AddRef", slot: 0, base: "IQI", ret: "uint32",
+                params: &["IQI*"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "Release", slot: 1, base: "IQI", ret: "uint32",
+                params: &["IQI*"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "QueryInterface", slot: 2, base: "IQI", ret: "int",
+                params: &["IQI*", "AEEIID", "void**"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "OnStateChangeNotify", slot: 3, base: "OnStateChangeNotify", ret: "AEEResult",
+                params: &["IBTMgr1*_me", "ISignal*piSignal"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "RetrieveState", slot: 4, base: "RetrieveState", ret: "AEEResult",
+                params: &["IBTMgr1*_me", "BTState*pdBTState", "BTResult*pdResult"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "EnableBT", slot: 5, base: "EnableBT", ret: "AEEResult",
+                params: &["IBTMgr1*_me"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "DisableBT", slot: 6, base: "DisableBT", ret: "AEEResult",
+                params: &["IBTMgr1*_me"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "SetName", slot: 7, base: "SetName", ret: "AEEResult",
+                params: &["IBTMgr1*_me", "char*pszName"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "SetShortName", slot: 8, base: "SetShortName", ret: "AEEResult",
+                params: &["IBTMgr1*_me", "char*pszName"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "SetCoD", slot: 9, base: "SetCoD", ret: "AEEResult",
+                params: &["IBTMgr1*_me", "BTClassOfDevice*pCoD"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "SetPrefConnRole", slot: 10, base: "SetPrefConnRole", ret: "AEEResult",
+                params: &["IBTMgr1*_me", "boolean bMaster"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "SetRoleSwitchPolicy", slot: 11, base: "SetRoleSwitchPolicy", ret: "AEEResult",
+                params: &["IBTMgr1*_me", "boolean bAllow"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "SetDiscoverableMode", slot: 12, base: "SetDiscoverableMode", ret: "AEEResult",
+                params: &["IBTMgr1*_me", "BTDiscoverableMode mode"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "SetEIRData", slot: 13, base: "SetEIRData", ret: "AEEResult",
+                params: &["IBTMgr1*_me", "IBTEIR*piEir"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "SetConnectable", slot: 14, base: "SetConnectable", ret: "AEEResult",
+                params: &["IBTMgr1*_me", "boolean bConnectable"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "SetBlackList", slot: 15, base: "SetBlackList", ret: "AEEResult",
+                params: &["IBTMgr1*_me", "BDAddress*addr", "BTMgr1OpType opType"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "SetWhiteList", slot: 16, base: "SetWhiteList", ret: "AEEResult",
+                params: &["IBTMgr1*_me", "BDAddress*addr", "BTMgr1OpType opType"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "EnableServices", slot: 17, base: "EnableServices", ret: "AEEResult",
+                params: &["IBTMgr1*_me", "BTUUID16*auuidList", "int auuidListLen"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "TunePerformance", slot: 18, base: "TunePerformance", ret: "AEEResult",
+                params: &["IBTMgr1*_me", "BTActVsPwr pageScanParam", "BTActVsPwr inquiryScanParam", "BTDataLatency dataLatency"],
+                words: 4,
+            },
+            MethodInfo {
+                name: "TuneAudioPerformance", slot: 19, base: "TuneAudioPerformance", ret: "AEEResult",
+                params: &["IBTMgr1*_me", "BTAudioLatency audioLatency", "BTAudioQualityVsPwr audioQuality"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "Configure", slot: 20, base: "Configure", ret: "AEEResult",
+                params: &["IBTMgr1*_me", "char*pszConfigStr"],
+                words: 2,
+            },
+        ],
+    },
+    IfaceInfo {
+        name: "IBTRadio",
+        base: "IQI",
+        declared_in: "connectivity/inc/AEEIBTRadio.h",
+        iid: 0x01078dfe,
+        methods: &[
+            MethodInfo {
+                name: "AddRef", slot: 0, base: "IQI", ret: "uint32",
+                params: &["IQI*"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "Release", slot: 1, base: "IQI", ret: "uint32",
+                params: &["IQI*"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "QueryInterface", slot: 2, base: "IQI", ret: "int",
+                params: &["IQI*", "AEEIID", "void**"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "OnStateChangeNotify", slot: 3, base: "OnStateChangeNotify", ret: "AEEResult",
+                params: &["IBTRadio*_me", "ISignal*piSignal"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "RetrieveState", slot: 4, base: "RetrieveState", ret: "AEEResult",
+                params: &["IBTRadio*_me", "BTRadioState*radioState"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "Enable", slot: 5, base: "Enable", ret: "AEEResult",
+                params: &["IBTRadio*_me"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "Disable", slot: 6, base: "Disable", ret: "AEEResult",
+                params: &["IBTRadio*_me"],
+                words: 1,
+            },
+        ],
+    },
+    IfaceInfo {
+        name: "IBTDiscoverer",
+        base: "IQI",
+        declared_in: "connectivity/inc/AEEIBTDiscoverer.h",
+        iid: 0x01078e00,
+        methods: &[
+            MethodInfo {
+                name: "AddRef", slot: 0, base: "IQI", ret: "uint32",
+                params: &["IQI*"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "Release", slot: 1, base: "IQI", ret: "uint32",
+                params: &["IQI*"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "QueryInterface", slot: 2, base: "IQI", ret: "int",
+                params: &["IQI*", "AEEIID", "void**"],
+                words: 3,
+            },
+            MethodInfo {
+                name: "OnEventNotify", slot: 3, base: "OnEventNotify", ret: "AEEResult",
+                params: &["IBTDiscoverer*_me", "ISignal*piSignal"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "GetEvent", slot: 4, base: "GetEvent", ret: "AEEResult",
+                params: &["IBTDiscoverer*_me", "AEEBTDiscovererEvent*pEvent"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "SetDiscoveryFilter", slot: 5, base: "SetDiscoveryFilter", ret: "AEEResult",
+                params: &["IBTDiscoverer*_me", "BDAddress*bdAddrValue", "BDAddress*bdAddrMask", "BTClassOfDevice*CoD2Srch4Value", "BTClassOfDevice*CoD2Srch4Mask"],
+                words: 5,
+            },
+            MethodInfo {
+                name: "StartDeviceSearch", slot: 6, base: "StartDeviceSearch", ret: "AEEResult",
+                params: &["IBTDiscoverer*_me", "int nMaxDevices", "int nDuration", "AEEBTDiscoveryType discoveryType", "boolean bKeepEIR", "boolean bDevRank"],
+                words: 6,
+            },
+            MethodInfo {
+                name: "CancelDeviceSearch", slot: 7, base: "CancelDeviceSearch", ret: "AEEResult",
+                params: &["IBTDiscoverer*_me"],
+                words: 1,
+            },
+            MethodInfo {
+                name: "StartRemoteNameReq", slot: 8, base: "StartRemoteNameReq", ret: "AEEResult",
+                params: &["IBTDiscoverer*_me", "BDAddress*bdAddr"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "CancelRemoteNameReq", slot: 9, base: "CancelRemoteNameReq", ret: "AEEResult",
+                params: &["IBTDiscoverer*_me", "BDAddress*bdAddr"],
+                words: 2,
+            },
+            MethodInfo {
+                name: "RetrieveRemoteName", slot: 10, base: "RetrieveRemoteName", ret: "AEEResult",
+                params: &["IBTDiscoverer*_me", "BDAddress*bdAddr", "char*name", "int nameLen", "int*nameLenReq"],
+                words: 5,
+            },
+        ],
+    },
 ];
 
-pub const IFACE_COUNT: usize = 197;
-pub const VTABLE_SLOT_TOTAL: usize = 2484;
+pub const IFACE_COUNT: usize = 201;
+pub const VTABLE_SLOT_TOTAL: usize = 2528;
 pub static IFACE_ALIAS: &[(&str, &str)] = &[
     ("ICallOrigOpts", "IWebOpts"),
     ("ICoreNotifier", "INotifier"),

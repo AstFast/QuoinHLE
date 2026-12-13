@@ -2380,6 +2380,10 @@ pub static STRUCTS: &[StructInfo] = &[
         name: "xOpt", size: 8, align: 4, packed: false, declared_in: "AEEIxOpts.h",
         fields: &[FieldInfo { name: "nId", off: 0, size: 4, ty: "int32", bits: 0, bit_off: 0 }, FieldInfo { name: "pVal", off: 4, size: 4, ty: "void*", bits: 0, bit_off: 0 }],
     },
+    StructInfo {
+        name: "AEEBTConnectionInfo", size: 42, align: 2, packed: false, declared_in: "AEEBTSio.h",
+        fields: &[FieldInfo { name: "bMaster", off: 0, size: 1, ty: "boolean", bits: 0, bit_off: 0 }, FieldInfo { name: "bdAddr", off: 1, size: 6, ty: "AEEBTAddr", bits: 0, bit_off: 0 }, FieldInfo { name: "btServerChannel", off: 7, size: 1, ty: "AEEBTRCServerChannel", bits: 0, bit_off: 0 }, FieldInfo { name: "uServiceClass", off: 8, size: 2, ty: "uint16", bits: 0, bit_off: 0 }, FieldInfo { name: "szServiceName", off: 10, size: 32, ty: "char", bits: 0, bit_off: 0 }],
+    },
 ];
 
 pub const SIZE_AEEADDRENUMRECINFO: usize = 40;
@@ -2965,5 +2969,5 @@ pub const SIZE_UINT64STRUCT: usize = 8;
 pub const SIZE_UUS: usize = 8;
 pub const SIZE_XOPT: usize = 8;
 
-pub const STRUCT_COUNT: usize = 594;  // 594 of 596 records have a computable size
+pub const STRUCT_COUNT: usize = 595;  // plus the 2.x `AEEBTConnectionInfo`, added by hand
 

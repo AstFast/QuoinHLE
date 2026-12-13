@@ -177,3 +177,40 @@ fn containers_are_rejected_with_an_explanation() {
         Err(LoadError::EntryNotArm { .. })
     ));
 }
+
+/// A `BREW`-headered image: the two trampoline words at the front, the header's entry at `0x10`, and
+/// the size fields at zero so nothing here depends on them.
+fn headered(entry: u32, first: u32, second: u32) -> Vec<u8> {
+    let mut b = vec![0u8; 0x60];
+    b[8..12].copy_from_slice(b"BREW");
+    b[0..4].copy_from_slice(&first.to_le_bytes());
+    b[4..8].copy_from_slice(&second.to_le_bytes());
+    b[0x10..0x14].copy_from_slice(&entry.to_le_bytes());
+    b[0x18..0x1c].copy_from_slice(&0x200u32.to_le_bytes());
+    b
+}
+
+#[test]
+fn a_headered_module_opens_with_a_branch_to_its_own_entry() {
+    // The words every one of the 212 headered modules in the sample set starts with: `b entry` and
+    // `b entry + 8`. ARM reads the PC as the instruction's address plus eight, so the second branch's
+    // immediate is one larger than the first's even though the gap is eight bytes.
+    let b_entry = 0x40u32;
+    let to_entry = 0xea00_000eu32; // b 0x40 from address 0
+    let to_second = 0xea00_000fu32; // b 0x48 from address 4
+    let image = headered(b_entry, to_entry, to_second);
+    let t = entry_trampoline(&image).expect("a header");
+    assert_eq!(t.entry, b_entry);
+    assert_eq!(t.first, Some(0x40));
+    assert_eq!(t.second, Some(0x48));
+    assert!(t.lands_on_entry(), "the trampoline lands where the header says");
+
+    // A header that claims one entry while the image opens with branches to another is the shape a
+    // partly-overwritten module has: the pair is what makes the claim checkable at all.
+    let moved = headered(0x80, to_entry, to_second);
+    let t = entry_trampoline(&moved).expect("a header");
+    assert!(!t.lands_on_entry());
+
+    // A flat image has no header and therefore no trampoline to read.
+    assert!(entry_trampoline(&[0u8; 0x40]).is_none());
+}

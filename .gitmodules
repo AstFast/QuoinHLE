@@ -1,3 +1,9 @@
 [submodule "third_party/rynarmic"]
 	path = third_party/rynarmic
 	url = https://github.com/AstFast/rynarmic.git
+[submodule "third_party/vgmstream"]
+	path = third_party/vgmstream
+	url = https://github.com/vgmstream/vgmstream
+[submodule "third_party/smaf"]
+	path = third_party/smaf
+	url = https://github.com/AstFast/smaf.git

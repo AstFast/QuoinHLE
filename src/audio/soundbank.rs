@@ -3,7 +3,7 @@
 //! ## Why this exists
 //!
 //! Until now the host could only make sound if the player pointed it at a `.sf2` file, because
-//! `Speaker::new` opened one before it could build a single voice. A real handset never asked for
+//! the old device path asked for one before it could build a single voice. A real handset never asked for
 //! that: the LG MX7000 firmware image ships plain `.mid` files under `/usr/content/midi`, advertises
 //! `General MIDI` in its own UI, and takes no sound file from its owner — so on the device the timbre
 //! came from something inside the machine. The evidence, and the three ways I mis-measured it,
@@ -36,16 +36,17 @@
 //!   info, sample data, parameters in that order).
 //! - Inside `pdta`, the seven sub-chunks `phdr`, `pbag`, `pgen`, `inst`, `ibag`, `igen`, `shdr` must all
 //!   be present, and an id it does not know is a hard error. `pmod`/`imod` *are* known and would be
-//!   skipped if sent empty (`soundfont_parameters.rs:58/62` + `binary_reader.rs:118`), so leaving them
-//!   out is this bank's choice, not a requirement — there is nothing to route them to.
+//!   skipped if sent empty (both its parameter reader and its binary reader allow an empty list), so
+//!   leaving them out is this bank's choice, not a requirement — there is nothing to route them to.
 //! - Record widths come from its readers: `phdr` 38 (name 20, program, bank, **zone index as the third
 //!   u16**, then three i32), `inst` 22, `shdr` 46, bag entry 4, generator 4.
 //! - The last record of each list is a terminator and is dropped; zone and generator counts are derived
 //!   from the *next* record's index, so each bag list has exactly one more entry than it has zones and
 //!   its last entry points at the generator terminator. An extra entry whose index runs past the end of
 //!   the generator list is not ignored — it becomes a zone whose span is read out of bounds, and that
-//!   is a panic in the dependency rather than an `Err` (measured: `zone.rs:21`, "len is 129 but the
-//!   index is 129"). An extra entry with the *same* index as the terminator is merely a dead zone.
+//!   is a panic in the dependency rather than an `Err` (measured: its zone reader stops with
+//!   "len is 129 but the index is 129"). An extra entry with the *same* index as the terminator is
+//!   merely a dead zone.
 //! - **An instrument zone must end with `sampleID`.** Both zone builders ask "is the first zone a
 //!   global one?" by checking whether its *last* generator is the id that closes a real zone (`INSTRUMENT`
 //!   for a preset, `SAMPLE_ID` for an instrument); if it is not, the only zone is consumed as a global
@@ -61,13 +62,13 @@
 //!   of silence, not "none". The value this engine *defaults* an omitted stage to is -12000, which is
 //!   one millisecond. That is why no delay stage is written below: writing the spec's "default" 0 there
 //!   would put a full second between every note-on and its sound. The engine also refuses to make a
-//!   release shorter than 10 ms, on its own initiative (`region_ex.rs:62`).
+//!   release shorter than 10 ms, on its own initiative.
 //! - `sustainVolEnv` is a **level the decay falls to and holds at, in 0.1 dB of attenuation** — the
 //!   engine computes it as `decibels_to_linear(-0.1 × raw)`. So the spec's default of 0 is a voice that
 //!   never falls at all (that is the organ below), and a struck voice has to ask for the floor to be
 //!   pushed out of the way instead of relying on 0. What sets how long a struck note rings is
 //!   `decayVolEnv`, which this engine reads as the time to fall 80 dB and then cuts off at -60 dB.
-//! - `shdr`'s `pitchCorrection` is *added* to fine tune (`region_pair.rs:217`) and fine tune is in
+//! - `shdr`'s `pitchCorrection` is *added* to fine tune (the reader carries out that sum) and fine tune is in
 //!   cents, so an integer-length table can sit between two semitones without being sharp — by the
 //!   correction the `root_key` function works out, which is positive when the table's own pitch is
 //!   *flat* of the key it is declared at.
@@ -552,7 +553,7 @@ fn build() -> Vec<u8> {
 /// parser reads exactly the declared number of bytes and then looks for the next id — so an odd text
 /// chunk makes the following id start one byte early, and the whole `INFO` list comes back as an
 /// unknown-id error. Padding the string is what real banks do, and it keeps the size honest.
-fn text(out: &mut Vec<u8>, id: &[u8; 4], body: &str) {
+pub(crate) fn text(out: &mut Vec<u8>, id: &[u8; 4], body: &str) {
     let mut bytes = body.as_bytes().to_vec();
     bytes.push(0);
     if bytes.len() % 2 != 0 {
@@ -562,7 +563,7 @@ fn text(out: &mut Vec<u8>, id: &[u8; 4], body: &str) {
 }
 
 /// `LIST` + length + kind + body, ready to be concatenated into the RIFF payload.
-fn list(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+pub(crate) fn list(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + body.len());
     out.extend_from_slice(b"LIST");
     out.extend_from_slice(&((body.len() + 4) as u32).to_le_bytes());
@@ -571,7 +572,7 @@ fn list(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     out
 }
 
-fn chunk(out: &mut Vec<u8>, id: &[u8; 4], body: &[u8]) {
+pub(crate) fn chunk(out: &mut Vec<u8>, id: &[u8; 4], body: &[u8]) {
     out.extend_from_slice(id);
     out.extend_from_slice(&(body.len() as u32).to_le_bytes());
     out.extend_from_slice(body);
@@ -580,28 +581,28 @@ fn chunk(out: &mut Vec<u8>, id: &[u8; 4], body: &[u8]) {
     }
 }
 
-fn push_name(out: &mut Vec<u8>, name: &str) {
+pub(crate) fn push_name(out: &mut Vec<u8>, name: &str) {
     let mut bytes = [0u8; 20];
     let src = name.as_bytes();
     bytes[..src.len().min(20)].copy_from_slice(&src[..src.len().min(20)]);
     out.extend_from_slice(&bytes);
 }
 
-fn push_u16(out: &mut Vec<u8>, v: u16) {
+pub(crate) fn push_u16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn push_i32(out: &mut Vec<u8>, v: i32) {
+pub(crate) fn push_i32(out: &mut Vec<u8>, v: i32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-fn push_gen(out: &mut Vec<u8>, kind: u16, amount: i16) {
+pub(crate) fn push_gen(out: &mut Vec<u8>, kind: u16, amount: i16) {
     push_u16(out, kind);
     push_u16(out, amount as u16);
 }
 
 /// One bag entry: a generator index, and a modulator index this bank never uses.
-fn bag(out: &mut Vec<u8>, generator_index: u16) {
+pub(crate) fn bag(out: &mut Vec<u8>, generator_index: u16) {
     push_u16(out, generator_index);
     push_u16(out, 0);
 }

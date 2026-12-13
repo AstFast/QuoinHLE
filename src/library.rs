@@ -16,6 +16,14 @@ use crate::runtime::Runtime;
 pub struct Entry {
     /// The pack's own name: the directory the `.mod` sits in, which is what a person recognises.
     pub title: String,
+    /// The name the manifest itself declares (`RESTYPE_STRING` id 20), when it carries one.
+    ///
+    /// `title` stays the module file name: it is the pack's identity in this library, and deriving it
+    /// from the manifest instead would rename every entry in a saved list. This is the name to *show*.
+    pub app_name: Option<String>,
+    /// The manifest's own attribution and version strings, verbatim (ids 6 and 7).
+    pub vendor: Option<String>,
+    pub version: Option<String>,
     /// The build above it — `motQA30-320x240`, `283491`. The same game for two handsets differs only
     /// here, so it belongs in the name rather than being thrown away.
     pub build: String,
@@ -26,6 +34,13 @@ pub struct Entry {
     /// host can read. A pack with no icon still belongs in the list — it is the picture that is optional,
     /// not the game.
     pub icon: Option<Icon>,
+    /// The applet class the pack's own manifest declares, or `None` when it declares none.
+    ///
+    /// This is the shape of a module built to be a library: no `AEEAppInfo`, so nothing to start. It is
+    /// a *declaration*, not a verdict — a run still asks the module itself
+    /// ([`crate::Runtime::discover_applet_class`]), and a launcher shim that declares nothing can still
+    /// start what it names. The list therefore marks such a pack rather than hiding it.
+    pub applet: Option<u32>,
 }
 
 /// A pack's own icon, as 24-bit RGB.
@@ -106,14 +121,14 @@ pub struct Decision {
     pub words: String,
 }
 
-/// A hand-typed size, on the same terms the sweep harness already uses: `tools/games.ps1:156` takes a
+/// A hand-typed size, on the same terms the sweep harness already uses: that sweep takes a
 /// candidate only within `40..=1024` on each axis, and the picker uses that bound rather than inventing
 /// a third one. The upper end is not tidiness — a canvas is allocated in the host, so `65535x65535` is
 /// an eight-gigabyte frame, and this machine's failure mode is that it stops rather than that it errors.
 ///
-/// The directory-name scan ([`screen_of`]) and the CLI's `--device` (`src/main.rs`, which takes any
+/// The directory-name scan ([`screen_of`]) and the CLI's `--device` (which takes any
 /// non-zero `u16` pair) still have no upper bound, so the hazard is not closed by this function — it is
-/// closed nowhere until one rule sits where the frame is allocated. That gap is recorded in
+/// closed nowhere until one rule sits where the frame is allocated.
 /// The measurement that makes it cheap: every size the sample set claims in a directory name is inside
 /// these bounds (128x128, 176x220, 220x176, 240x320, 320x240, 480x240 — 0 of 6 outside), so tightening
 /// it would not change any pack this library has ever booted.
@@ -173,8 +188,8 @@ pub fn decide(row: &Row, pick: Option<Pick>) -> Decision {
 
 /// One row of the list: the pack, the words under its name, and the report its detail pane shows.
 ///
-/// The model lives here rather than in [`crate::egui_window`] for the reason `handset.rs` gives for the
-/// same split — wording and arithmetic that never touch egui are the parts a test can hold. The detail
+/// The model lives here rather than in a front end for the reason `handset.rs` gives for the same
+/// split — wording and arithmetic that never touch a toolkit are the parts a test can hold. The detail
 /// lines are `crate::probe::Probe::lines` verbatim: one authority for those facts, so the CLI report and
 /// the window cannot grow two wordings that drift apart.
 #[derive(Debug)]
@@ -201,7 +216,8 @@ impl Row {
     /// in a debug build and carry 1 280 detail lines between them; the same work through the release
     /// binary (`quoin Game --info`, which prints what these rows carry) is **0.59 s**.
     /// Affordable at window open, not free: a row is built once and kept, not rebuilt per frame — the
-    /// `icons.len() != entries.len()` guard in [`crate::egui_window`] is the pattern to copy.
+    /// `icons.len() != entries.len()` guard in the window's icon list (`QuoinUI/egui`) is the
+    /// pattern to copy.
     pub fn new(entry: Entry) -> Row {
         let probe = crate::probe::Probe::read(&entry.mod_path);
         let subtitle = subtitle(&entry);
@@ -266,18 +282,87 @@ pub fn rows(root: &Path) -> Vec<Row> {
 /// A directory that cannot be read is skipped rather than fatal: a library pointed at a tree with one
 /// unreadable subdirectory should show the packs it could find, not refuse to show any.
 pub fn scan(root: &Path) -> Vec<Entry> {
-    let mut out = Vec::new();
-    collect(root, &mut out);
-    out.sort_by(|a, b| {
-        a.title
-            .to_ascii_lowercase()
-            .cmp(&b.title.to_ascii_lowercase())
-            .then_with(|| a.build.cmp(&b.build))
-    });
-    out
+    let mut scanner = Scanner::new(root);
+    std::iter::from_fn(|| scanner.next()).collect()
 }
 
-fn collect(dir: &Path, out: &mut Vec<Entry>) {
+/// The same walk as [`scan`], handed out one pack at a time.
+///
+/// Two costs live in a scan and only one of them is unavoidable up front. Finding the `.mod` files is
+/// a directory walk; opening a manifest, decoding its icon and naming the build is per pack. A front
+/// end that lists a library can therefore show the count and a progress bar before the first manifest
+/// is read, and paint each pack as soon as this returns it, instead of freezing until the last one.
+///
+/// The order is the order `scan` lists in — the walk's own sort is applied in [`Scanner::new`], from
+/// the file names alone, so it is final before the first manifest is opened.
+pub struct Scanner {
+    /// `(title, build, path)` for every `.mod` the walk found, already in listing order.
+    mods: Vec<(String, String, PathBuf)>,
+    at: usize,
+}
+
+impl Scanner {
+    /// The walk, and nothing else: no manifest is opened here.
+    pub fn new(root: &Path) -> Self {
+        let mut paths = Vec::new();
+        collect_paths(root, &mut paths);
+        let mut mods: Vec<(String, String, PathBuf)> = paths
+            .into_iter()
+            .map(|path| {
+                let title = path
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("")
+                    .to_string();
+                let (build, _) = build_of(&path);
+                (title, build, path)
+            })
+            .collect();
+        mods.sort_by(|a, b| {
+            a.0.to_ascii_lowercase()
+                .cmp(&b.0.to_ascii_lowercase())
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
+        Scanner { mods, at: 0 }
+    }
+
+    /// How many packs the walk found: the denominator of a progress bar.
+    pub fn total(&self) -> usize {
+        self.mods.len()
+    }
+
+    /// The next pack with its manifest read, or `None` once the list is exhausted.
+    pub fn next(&mut self) -> Option<Entry> {
+        let (_, _, path) = self.mods.get(self.at)?.clone();
+        self.at += 1;
+        Some(describe(&path))
+    }
+}
+
+/// One pack with its static read attached: the manifest, the build and the screen.
+fn describe(path: &Path) -> Entry {
+    let title = path
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_string();
+    let (build, screen) = build_of(path);
+    let manifest = manifest_of(path);
+    Entry {
+        title,
+        build,
+        screen,
+        icon: manifest.icon,
+        app_name: manifest.app_name,
+        vendor: manifest.vendor,
+        version: manifest.version,
+        applet: manifest.applet,
+        mod_path: path.to_path_buf(),
+    }
+}
+
+fn collect_paths(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -287,25 +372,12 @@ fn collect(dir: &Path, out: &mut Vec<Entry>) {
     children.sort();
     for path in children {
         if path.is_dir() {
-            collect(&path, out);
+            collect_paths(&path, out);
             continue;
         }
-        if path.extension().and_then(|x| x.to_str()) != Some("mod") {
-            continue;
+        if path.extension().and_then(|x| x.to_str()) == Some("mod") {
+            out.push(path);
         }
-        let title = path
-            .file_stem()
-            .and_then(|n| n.to_str())
-            .unwrap_or("")
-            .to_string();
-        let (build, screen) = build_of(&path);
-        out.push(Entry {
-            title,
-            build,
-            screen,
-            icon: icon_of(&path),
-            mod_path: path,
-        });
     }
 }
 
@@ -424,40 +496,143 @@ pub fn screen_of(name: &str) -> Option<(u16, u16)> {
 /// The icon is chosen from the container's own type, not from a name prefix: ten packs carry PNG
 /// only, and the host has had a PNG decoder (`resource::png`) all along, so a prefix test would
 /// leave those rows blank for a decoder that exists.
-fn icon_of(mod_path: &Path) -> Option<Icon> {
-    let bytes = std::fs::read(mif_beside(mod_path)?).ok()?;
-    let container = resource::Container::parse(&bytes).ok()?;
-    let mut best: Option<Icon> = None;
-    for res in container.all().ok()? {
-        if res.kind != resource::RESTYPE_IMAGE {
-            continue;
+/// What a pack's manifest says about itself, read from one pass over the file.
+struct Manifest {
+    icon: Option<Icon>,
+    app_name: Option<String>,
+    vendor: Option<String>,
+    version: Option<String>,
+    /// `AEEAppInfo.cls`: the class a handset would start this with, when the manifest carries one.
+    applet: Option<u32>,
+}
+
+impl Manifest {
+    fn empty() -> Self {
+        Manifest {
+            icon: None,
+            app_name: None,
+            vendor: None,
+            version: None,
+            applet: None,
         }
-        let Ok(img) = resource::image(res.props, res.body) else {
+    }
+}
+
+/// The class an `AEEAppInfo` record declares, read at the width the ABI table gives it.
+///
+/// One reader for both callers: the listing hands it the record out of the container it already parsed,
+/// and the sibling loader hands it the store's mounted copy. A second copy of this offset would be a
+/// second answer waiting to drift.
+fn cls_of(raw: &[u8]) -> Option<u32> {
+    let at = usize::try_from(crate::abi::offset_of("AEEAppInfo", "cls")?).ok()?;
+    let bytes = raw.get(at..at + 4)?;
+    let cls = u32::from_le_bytes(bytes.try_into().ok()?);
+    (cls != 0).then_some(cls)
+}
+
+/// The same field, out of a manifest already parsed: `RESTYPE_BINARY` id 2 is the app-info record.
+fn app_info_cls(container: &resource::Container<'_>) -> Option<u32> {
+    let found = container.find(resource::RESTYPE_BINARY, 2).ok().flatten()?;
+    cls_of(&found.body)
+}
+
+/// One string out of the manifest, decoded the way the container stores it.
+fn manifest_text(container: &resource::Container<'_>, id: u16) -> Option<String> {
+    let found = container
+        .find(resource::RESTYPE_STRING, id)
+        .ok()
+        .flatten()?;
+    let units = resource::strings(&found.body).ok()?.into_iter().next()?;
+    let text = crate::encoding::TextEncoding::Unicode.units_to_string(&units);
+    let trimmed = text.trim_matches('\0').trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+/// The pack's manifest, read once for the icon and the three strings the library can show.
+///
+/// The name, attribution and version are `RESTYPE_STRING` ids 20, 6 and 7 — the ids a manifest
+/// uses for the text a handset puts on its app list. They are read here rather than through
+/// [`crate::store::Store`] because the library has the manifest path already (`mif_beside`), and
+/// mounting a store would mount every container beside the module to answer three strings.
+fn manifest_of(mod_path: &Path) -> Manifest {
+    let Some(bytes) = mif_beside(mod_path).and_then(|p| std::fs::read(p).ok()) else {
+        return Manifest::empty();
+    };
+    let Ok(container) = resource::Container::parse(&bytes) else {
+        return Manifest::empty();
+    };
+    // The applet's resources sit above `AEEAppInfo.wIDBase`: name at +0, icon at +1. The base is not a
+    // constant — 501 manifests use 1000, 310 use 20 — so an id written here would be the wrong id for
+    // most of the corpus.
+    let base = app_id_base(&container);
+    let mut out = Manifest {
+        icon: None,
+        app_name: base.and_then(|base| manifest_text(&container, base)),
+        vendor: manifest_text(&container, 6),
+        version: manifest_text(&container, 8),
+        applet: app_info_cls(&container),
+    };
+    // The documented icon first; the smallest picture only as the fallback it always was. On the
+    // sample set the documented slot is filled in 648 of 822 manifests.
+    if let Some(icon) = base
+        .and_then(|base| container.find(resource::RESTYPE_IMAGE, base.wrapping_add(1)).ok().flatten())
+        .and_then(|res| icon_of(&res))
+    {
+        out.icon = Some(icon);
+        return out;
+    }
+    let Ok(records) = container.all() else {
+        return out;
+    };
+    let mut best: Option<Icon> = None;
+    for res in records {
+        let Some(icon) = icon_of(&res) else {
             continue;
         };
-        if img.width == 0 || img.height == 0 {
-            continue;
-        }
         if best
             .as_ref()
-            .is_some_and(|b| b.width * b.height <= img.width * img.height)
+            .is_some_and(|b| b.width * b.height <= icon.width * icon.height)
         {
             continue;
         }
-        let mut rgb = Vec::with_capacity(img.width * img.height * 3);
-        for y in 0..img.height {
-            for x in 0..img.width {
-                let (r, g, b) = img.rgb(x, y);
-                rgb.extend_from_slice(&[r, g, b]);
-            }
-        }
-        best = Some(Icon {
-            width: img.width,
-            height: img.height,
-            rgb,
-        });
+        best = Some(icon);
     }
-    best
+    out.icon = best;
+    out
+}
+
+/// `AEEAppInfo.wIDBase`, read at the offset the ABI table publishes.
+fn app_id_base(container: &resource::Container<'_>) -> Option<u16> {
+    let record = container
+        .find(resource::RESTYPE_BINARY, 2)
+        .ok()
+        .flatten()?;
+    let at = usize::try_from(crate::abi::offset_of("AEEAppInfo", "wIDBase")?).ok()?;
+    let bytes = record.body.get(at..at + 2)?;
+    Some(u16::from_le_bytes([bytes[0], bytes[1]]))
+}
+
+/// One picture record as the list's icon, or `None` when it is not an image this host can decode.
+fn icon_of(res: &resource::Resource<'_>) -> Option<Icon> {
+    if res.kind != resource::RESTYPE_IMAGE {
+        return None;
+    }
+    let img = resource::image(res.props, res.body).ok()?;
+    if img.width == 0 || img.height == 0 {
+        return None;
+    }
+    let mut rgb = Vec::with_capacity(img.width * img.height * 3);
+    for y in 0..img.height {
+        for x in 0..img.width {
+            let (r, g, b) = img.rgb(x, y);
+            rgb.extend_from_slice(&[r, g, b]);
+        }
+    }
+    Some(Icon {
+        width: img.width,
+        height: img.height,
+        rgb,
+    })
 }
 
 /// The `.mif` that belongs to a pack.
@@ -489,15 +664,12 @@ pub fn app_info_of(mod_path: &Path) -> Option<PathBuf> {
 ///
 /// `None` means the manifest is absent or carries no `AEEAppInfo` — the normal shape of a module
 /// built to be a library rather than an applet. That answer is not an error: it is the discrimination
-/// [`load_sibling_modules`] needs.
-fn applet_cls_of(mod_path: &Path) -> Option<u32> {
+/// [`load_sibling_modules`] needs, and what the list marks a pack by. Public because a front end that
+/// boots one file at a time (the window's) also fills in an [`Entry`] it never listed.
+pub fn applet_class_of(mod_path: &Path) -> Option<u32> {
     let mut store = crate::store::Store::default();
     store.mount_beside(mod_path);
-    let raw = store.applet_info()?;
-    let at = usize::try_from(crate::abi::offset_of("AEEAppInfo", "cls")?).ok()?;
-    let bytes = raw.get(at..at + 4)?;
-    let cls = u32::from_le_bytes(bytes.try_into().ok()?);
-    (cls != 0).then_some(cls)
+    cls_of(&store.applet_info()?)
 }
 
 /// Whether an image contains `cls` as a little-endian word anywhere in its bytes.
@@ -600,7 +772,7 @@ pub fn load_sibling_modules(rt: &mut Runtime, mod_path: &Path) -> Vec<String> {
         // whose objects were never built. If the launched image cannot be read, keep the old
         // behaviour rather than guessing: a run that could not read its own module will say so.
         if let Some(image) = launched.as_deref() {
-            if !sibling_is_wanted(image, applet_cls_of(&path)) {
+            if !sibling_is_wanted(image, applet_class_of(&path)) {
                 continue;
             }
         }
@@ -636,17 +808,67 @@ pub fn load_sibling_modules(rt: &mut Runtime, mod_path: &Path) -> Vec<String> {
 /// `None` is the host's default profile rather than "no screen". The pack's own art and saved files are
 /// mounted beside the image whichever size is used, because that part does not depend on the canvas.
 pub fn boot_at(entry: &Entry, screen: Option<(u16, u16)>) -> Result<Runtime, String> {
+    boot_at_with(entry, screen, None)
+}
+
+/// The same boot, on a handset the caller names.
+///
+/// The window offers a device file, and a run started from it has to be the machine the file
+/// describes — `standard()` with a screen override would quietly ignore every other field the file
+/// carries (chip, keypad, storage, graphics caps) and answer differently from `quoin --device`.
+/// The screen override still wins over the file's own size, because the pack's resolution is a
+/// property of the pack, not of the phone.
+pub fn boot_at_with(
+    entry: &Entry,
+    screen: Option<(u16, u16)>,
+    device: Option<&DeviceProfile>,
+) -> Result<Runtime, String> {
+    boot_at_with_spec(entry, screen, device, None, None)
+}
+
+/// The same boot with the generation and the operator named by the window.
+///
+/// The desktop front end has no command line, so `--platform`/`--carrier` were unreachable from it:
+/// an au pack opened there ran as the generic 4.0.2 default. The two names travel this far and no
+/// further — `spec::resolve` owns the precedence (window > pack `.compat.json` > directory > default).
+pub fn boot_at_with_spec(
+    entry: &Entry,
+    screen: Option<(u16, u16)>,
+    device: Option<&DeviceProfile>,
+    platform: Option<&str>,
+    carrier: Option<&str>,
+) -> Result<Runtime, String> {
     let image =
         std::fs::read(&entry.mod_path).map_err(|e| format!("{}: {e}", entry.mod_path.display()))?;
+    let base = device.cloned().unwrap_or_else(DeviceProfile::standard);
     let profile = match screen {
-        Some((w, h)) => DeviceProfile::standard().with_screen(w, h),
-        None => DeviceProfile::standard(),
+        Some((w, h)) => base.with_screen(w, h),
+        None => base,
     };
     let compat = crate::compat::load(&entry.mod_path)?;
     // The same resolution the command line does, from the declaration and the sample set directory
     // alone: a pack opened from the picker has to be the machine `quoin <file>` would have given it,
     // or the same pack boots differently depending on which way it was started.
-    let profile = crate::spec::resolve(None, None, &compat, &entry.mod_path)?.apply_to(profile);
+    let named_platform = match platform.map(str::trim).filter(|n| !n.is_empty() && *n != "auto") {
+        Some(name) => Some(crate::spec::spec_by_name(name)?),
+        None => None,
+    };
+    let named_carrier = match carrier.map(str::trim).filter(|n| !n.is_empty() && *n != "auto") {
+        Some(name) => Some(crate::spec::carrier_by_name(name)?),
+        None => None,
+    };
+    let resolved = crate::spec::resolve(named_platform, named_carrier, &compat, &entry.mod_path)?;
+    // The window has no command line, so the resolved machine is printed here: a support log that
+    // never says which generation a pack ran as cannot answer "why does this Japanese title draw
+    // with the wrong font".
+    eprintln!("{}", resolved.line());
+    let mut profile = resolved.apply_to(profile);
+    // A pack that names a colour depth takes the drawing path built for it. The frame stays whatever
+    // the profile backs — this is the number `AEEDeviceInfo::nColorDepth` answers, which is the one a
+    // pack branches on before it decides how to composite a tile.
+    if let Some(depth) = compat.color_depth {
+        profile.color_depth = depth;
+    }
     let mut rt = Runtime::with_device(profile);
     rt.oem_native_images = compat.convertbmp == crate::compat::ConvertBmp::Pixels;
     rt.oem_until_applet = compat.scope == crate::compat::Scope::Constructor;
@@ -681,7 +903,12 @@ pub fn boot_at(entry: &Entry, screen: Option<(u16, u16)>) -> Result<Runtime, Str
     // forgets it when the window closes. An installed pack keeps its saves beside itself, which is
     // what a handset does; a pack run straight from a sample set keeps them in the per-pack data
     // directory, so a GUI launch does not edit the sample set.
-    if is_installed_pack(&entry.mod_path) {
+    // A clone space is a write layer over the pack's own tree: the base is read, the space is where
+    // everything the game writes lands, so two windows can play the same game without touching each
+    // other's saves. It wins over both defaults, including the installed pack's write-back.
+    if let Some(space) = space_dir() {
+        rt.volume.persist_to(&space);
+    } else if is_installed_pack(&entry.mod_path) {
         rt.volume
             .write_back_to(&crate::store::dir_of(&entry.mod_path));
     } else if let Some(dir) = default_save_dir(&entry.mod_path) {
@@ -735,6 +962,112 @@ pub fn boot_at(entry: &Entry, screen: Option<(u16, u16)>) -> Result<Runtime, Str
     Ok(rt)
 }
 
+/// A pack the caller already holds in memory, for a host with no filesystem to read it from.
+///
+/// The browser imports a folder; the names are relative to the module's own directory, which is
+/// the volume a handset gives the app. `containers` is what the resource store may answer from
+/// (the `.mif`/`.bar`/`.par` siblings); `files` is everything the app may open, module included.
+#[derive(Debug)]
+pub struct MemoryPack<'a> {
+    pub dir_name: &'a str,
+    pub module_name: &'a str,
+    pub image: &'a [u8],
+    pub containers: &'a [(String, Vec<u8>)],
+    pub files: &'a [(String, Vec<u8>)],
+    /// What an earlier run wrote, mounted as writable entries. A browser passes what it kept in its
+    /// storage; `files` stays the read-only pack.
+    pub saves: &'a [(String, Vec<u8>)],
+    pub screen: Option<(u16, u16)>,
+    pub platform: Option<&'a str>,
+    pub carrier: Option<&'a str>,
+}
+
+/// Bring a pack up from memory: the same steps [`boot_at_with_spec`] takes, with the two pieces that
+/// read a directory replaced by the caller's bytes.
+///
+/// The save volume stays in memory: a browser that wants saves to survive a reload writes them out
+/// from the front end (OPFS/IndexedDB) rather than handing this function a directory.
+pub fn boot_from_memory(pack: &MemoryPack<'_>) -> Result<Runtime, String> {
+    boot_from_memory_with(pack, |_| {})
+}
+
+/// [`boot_from_memory`] with a hook that runs on the freshly built machine after the JIT decision
+/// and before a single guest instruction runs.
+///
+/// The browser's WebAssembly backend is installed here: its runtime must be in place before the
+/// module's constructor executes, so the hook receives the `Runtime` (and therefore the `Cpu`) at
+/// exactly the point where a host would otherwise be editing state from outside.
+pub fn boot_from_memory_with(
+    pack: &MemoryPack<'_>,
+    before_run: impl FnOnce(&mut Runtime),
+) -> Result<Runtime, String> {
+    let base = DeviceProfile::standard();
+    let profile = match pack.screen {
+        Some((width, height)) => base.with_screen(width, height),
+        None => base,
+    };
+    let named_platform = match pack
+        .platform
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != "auto")
+    {
+        Some(name) => Some(crate::spec::spec_by_name(name)?),
+        None => None,
+    };
+    let named_carrier = match pack
+        .carrier
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != "auto")
+    {
+        Some(name) => Some(crate::spec::carrier_by_name(name)?),
+        None => None,
+    };
+    let compat = crate::compat::Compat::default();
+    let resolved = crate::spec::resolve(
+        named_platform,
+        named_carrier,
+        &compat,
+        Path::new(pack.module_name),
+    )?;
+    let profile = resolved.apply_to(profile);
+    let mut rt = Runtime::with_device(profile);
+    #[cfg(feature = "jit")]
+    rt.cpu.enable_jit();
+    before_run(&mut rt);
+    rt.step_limit = crate::runtime::GAME_STEP_LIMIT;
+    rt.step_ceiling = crate::runtime::GAME_STEP_CEILING;
+    crate::systemfont::install(&mut rt, &[]);
+    rt.resources
+        .mount_memory(pack.dir_name, pack.module_name, pack.containers);
+    rt.volume.mount_memory(pack.files);
+    rt.volume.mount_written(pack.saves);
+    rt.load(pack.image, false).map_err(|e| e.to_string())?;
+    rt.run().map_err(|e| e.to_string())?;
+    let started = rt.start_auto().map_err(|e| e.to_string())?;
+    if started.cls == 0 {
+        return Err(match started.note {
+            Some(note) => format!(
+                "the module built no applet for any of the {} class ids in its own image; {note}",
+                started.tried
+            ),
+            None => format!(
+                "the module claims none of the {} class ids in its own image",
+                started.tried
+            ),
+        });
+    }
+    if let Some(why) = started.note {
+        return Err(why);
+    }
+    if started.applet == 0 || rt.applet != started.applet {
+        return Err(format!(
+            "StartApplet({:#010x}) left no applet running",
+            started.cls
+        ));
+    }
+    Ok(rt)
+}
+
 pub use crate::platform::data::{migrate_legacy_data, program_data_dir};
 
 /// The host-side `fs:/` tree a game is installed into.
@@ -746,6 +1079,17 @@ pub use crate::platform::data::{migrate_legacy_data, program_data_dir};
 ///
 /// A development build lives under `target/{debug,release}`; its device tree stays in the checkout's
 /// `data/`, not under `target/`, which a clean build may remove. `QUOIN_DEVICE_DIR` overrides both.
+/// `QUOIN_SPACE_DIR`: the clone space a window was started in. A space holds only the files the
+/// game writes; the pack's own tree is the read-only base, so the same game can run twice from one
+/// install with two independent saves.
+pub fn space_dir() -> Option<PathBuf> {
+    let dir = std::env::var_os("QUOIN_SPACE_DIR")?;
+    if dir.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(dir))
+}
+
 pub fn device_root() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("QUOIN_DEVICE_DIR") {
         if !dir.is_empty() {

@@ -14,6 +14,10 @@ fn enabled_state(gl: &Gles, cap: u32) -> Option<bool> {
         GL_DEPTH_TEST => gl.depth_test,
         GL_BLEND => gl.blend,
         GL_COLOR_LOGIC_OP => gl.logic_op_enabled,
+        GL_DITHER => gl.dither,
+        GL_MULTISAMPLE => gl.multisample,
+        GL_SAMPLE_ALPHA_TO_COVERAGE => gl.sample_alpha_to_coverage,
+        GL_SAMPLE_ALPHA_TO_ONE => gl.sample_alpha_to_one,
         GL_CULL_FACE => gl.cull,
         GL_SCISSOR_TEST => gl.scissor_test,
         GL_TEXTURE_2D => gl.texture_2d[gl.active_texture],
@@ -53,6 +57,10 @@ fn is_switchable_cap(cap: u32) -> bool {
         GL_DEPTH_TEST
             | GL_BLEND
             | GL_COLOR_LOGIC_OP
+            | GL_DITHER
+            | GL_MULTISAMPLE
+            | GL_SAMPLE_ALPHA_TO_COVERAGE
+            | GL_SAMPLE_ALPHA_TO_ONE
             | GL_SAMPLE_COVERAGE
             | GL_CULL_FACE
             | GL_SCISSOR_TEST
@@ -108,12 +116,14 @@ impl Gles {
         };
         match name {
             // ---- state ----
+            // The fixed-point pipeline stores colours clamped to [0, 1]; a clear colour is the
+            // same state by another entry point.
             "ClearColor" => {
-                self.clear_color = [f(0), f(1), f(2), f(3)];
+                self.clear_color = [f(0), f(1), f(2), f(3)].map(|c| c.clamp(0.0, 1.0));
                 Ok(0)
             }
             "ClearColorx" => {
-                self.clear_color = [fx(0), fx(1), fx(2), fx(3)];
+                self.clear_color = [fx(0), fx(1), fx(2), fx(3)].map(|c| c.clamp(0.0, 1.0));
                 Ok(0)
             }
             "ClearDepthf" | "ClearDepthx" => {
@@ -130,11 +140,11 @@ impl Gles {
                 Ok(0)
             }
             "Color4f" => {
-                self.current.color = [f(0), f(1), f(2), f(3)];
+                self.current.color = [f(0), f(1), f(2), f(3)].map(|c| c.clamp(0.0, 1.0));
                 Ok(0)
             }
             "Color4x" => {
-                self.current.color = [fx(0), fx(1), fx(2), fx(3)];
+                self.current.color = [fx(0), fx(1), fx(2), fx(3)].map(|c| c.clamp(0.0, 1.0));
                 Ok(0)
             }
             "Normal3f" | "Normal3x" => {
@@ -221,7 +231,8 @@ impl Gles {
             }
             "BlendFunc" => {
                 let (src, dst) = (a(0), a(1));
-                if !is_blend_factor(src) || !is_blend_factor(dst) {
+                if !is_blend_factor(src) || !is_blend_factor(dst) || dst == GL_SRC_ALPHA_SATURATE
+                {
                     self.set_error(GL_INVALID_ENUM);
                     return Ok(0);
                 }
@@ -247,6 +258,9 @@ impl Gles {
                     || !is_blend_factor(dst)
                     || !is_blend_factor(src_alpha)
                     || !is_blend_factor(dst_alpha)
+                    || dst == GL_SRC_ALPHA_SATURATE
+                    || src_alpha == GL_SRC_ALPHA_SATURATE
+                    || dst_alpha == GL_SRC_ALPHA_SATURATE
                 {
                     self.set_error(GL_INVALID_ENUM);
                     return Ok(0);
@@ -395,6 +409,10 @@ impl Gles {
                     GL_DEPTH_TEST => self.depth_test = on,
                     GL_BLEND => self.blend = on,
                     GL_COLOR_LOGIC_OP => self.logic_op_enabled = on,
+                    GL_DITHER => self.dither = on,
+                    GL_MULTISAMPLE => self.multisample = on,
+                    GL_SAMPLE_ALPHA_TO_COVERAGE => self.sample_alpha_to_coverage = on,
+                    GL_SAMPLE_ALPHA_TO_ONE => self.sample_alpha_to_one = on,
                     GL_SAMPLE_COVERAGE => self.sample_coverage = on,
                     GL_CULL_FACE => self.cull = on,
                     GL_SCISSOR_TEST => self.scissor_test = on,
@@ -493,9 +511,20 @@ impl Gles {
                 Ok(0)
             }
             "GetError" => {
-                let e = self.error;
-                self.error = GL_NO_ERROR;
-                Ok(e)
+                let e = std::mem::replace(&mut self.error, GL_NO_ERROR);
+                // `IGLES10`/`IGLES11` spell this `int GetError(pMe, AEEGLenum *ret)`: the GL
+                // error goes to the caller's word and the return is the AEE status. The
+                // Common-Lite face is the OpenGL one, `GLenum glGetError(void)`, whose answer
+                // is the return value. Returning the code on both left the BREW face's `*ret`
+                // untouched, so a pack that checked it read whatever its stack held.
+                if iface == "IGL" {
+                    return Ok(e);
+                }
+                let out = a(0);
+                if out != 0 {
+                    mem.write_u32(out, e)?;
+                }
+                Ok(0)
             }
             "GetString" => {
                 let (slot, text) = match a(0) {
@@ -1301,32 +1330,23 @@ impl Gles {
             }
             "Fogf" | "Fogx" => {
                 let pname = a(0);
-                let v = if is_fixed(name) { fx(1) } else { f(1) };
-                match pname {
-                    GL_FOG_MODE => {
-                        if !matches!(a(1), GL_LINEAR | GL_EXP | GL_EXP2) {
-                            self.set_error(GL_INVALID_ENUM);
-                            return Ok(0);
-                        }
-                        self.fog_mode = a(1);
-                    }
-                    GL_FOG_DENSITY => self.fog_density = v,
-                    GL_FOG_START => self.fog_start = v,
-                    GL_FOG_END => self.fog_end = v,
-                    _ => {
-                        self.set_error(GL_INVALID_ENUM);
-                        return Ok(0);
-                    }
+                let (mode, value) = if is_fixed(name) {
+                    (a(1), fx(1))
+                } else {
+                    // The float entry carries an enum constant as its numeric value.
+                    (f(1) as u32, f(1))
+                };
+                if !self.set_fog(pname, mode, value) {
+                    self.set_error(GL_INVALID_ENUM);
                 }
                 Ok(0)
             }
             "Fogfv" | "Fogxv" => {
                 let (pname, ptr) = (a(0), a(1));
-                if pname != GL_FOG_COLOR {
-                    self.set_error(GL_INVALID_ENUM);
+                if ptr == 0 {
                     return Ok(0);
                 }
-                if ptr != 0 {
+                if pname == GL_FOG_COLOR {
                     let ty = if is_fixed(name) {
                         GL_FIXED
                     } else {
@@ -1335,6 +1355,17 @@ impl Gles {
                     for i in 0..4 {
                         self.fog_color[i] = read_component(mem, ptr + i as u32 * 4, ty)?;
                     }
+                    return Ok(0);
+                }
+                let raw = mem.read_u32(ptr)?;
+                let (mode, value) = if is_fixed(name) {
+                    (raw, (raw as i32) as f32 / 65536.0)
+                } else {
+                    let value = f32::from_bits(raw);
+                    (value as u32, value)
+                };
+                if !self.set_fog(pname, mode, value) {
+                    self.set_error(GL_INVALID_ENUM);
                 }
                 Ok(0)
             }
@@ -1517,12 +1548,22 @@ impl Gles {
                 Ok(0)
             }
             "TexEnvfv" | "TexEnvxv" => {
-                let (pname, ptr) = (a(1), a(2));
-                if pname != GL_TEXTURE_ENV_COLOR {
-                    self.set_error(GL_INVALID_ENUM);
+                let (target, pname, ptr) = (a(0), a(1), a(2));
+                if ptr == 0 {
                     return Ok(0);
                 }
-                if ptr != 0 {
+                if target == GL_POINT_SPRITE_OES {
+                    if pname == GL_COORD_REPLACE_OES {
+                        let raw = mem.read_u32(ptr)?;
+                        self.point_sprite_coord_replace = if is_fixed(name) {
+                            raw != 0
+                        } else {
+                            f32::from_bits(raw) != 0.0
+                        };
+                    }
+                    return Ok(0);
+                }
+                if pname == GL_TEXTURE_ENV_COLOR {
                     let ty = if is_fixed(name) {
                         GL_FIXED
                     } else {
@@ -1532,6 +1573,19 @@ impl Gles {
                         self.tex_env_color[self.active_texture][i] =
                             read_component(mem, ptr + i as u32 * 4, ty)?;
                     }
+                    return Ok(0);
+                }
+                // The other legal pnames take one value, and the vector form is the scalar form
+                // with that value in memory instead of a register.
+                let raw = mem.read_u32(ptr)?;
+                let (value, scalar) = if is_fixed(name) {
+                    (raw, (raw as i32) as f32 / 65536.0)
+                } else {
+                    let value = f32::from_bits(raw);
+                    (value as u32, value)
+                };
+                if !self.set_tex_env(pname, value, scalar) {
+                    self.set_error(GL_INVALID_ENUM);
                 }
                 Ok(0)
             }
@@ -1540,17 +1594,27 @@ impl Gles {
                 if ptr == 0 {
                     return Ok(0);
                 }
-                // The fixed entry point carries the enum itself, not a 16.16 value: several
-                // wrap/filter enums are larger than a signed 16.16 number can hold.
+                // The fixed entry point carries a wrap/filter enum itself, not a 16.16 value:
+                // several of them are larger than a signed 16.16 number can hold. The anisotropy
+                // ratio is a number, so it is the one fixed pname that needs converting.
+                let raw = mem.read_u32(ptr)?;
                 let value = if name == "TexParameterxv" {
-                    mem.read_u32(ptr)?
+                    if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT {
+                        ((raw as i32) as f32 / 65536.0).clamp(1.0, 16.0) as u32
+                    } else {
+                        raw
+                    }
                 } else {
-                    let value = f32::from_bits(mem.read_u32(ptr)?);
+                    let value = f32::from_bits(raw);
                     if !value.is_finite() || value < 0.0 {
                         self.set_error(GL_INVALID_ENUM);
                         return Ok(0);
                     }
-                    value as u32
+                    if pname == GL_TEXTURE_MAX_ANISOTROPY_EXT {
+                        value.clamp(1.0, 16.0) as u32
+                    } else {
+                        value as u32
+                    }
                 };
                 self.set_tex_parameter(pname, value);
                 Ok(0)
@@ -1570,6 +1634,8 @@ impl Gles {
                 if width == 0 || height == 0 || data == 0 {
                     return Ok(0);
                 }
+                let paletted =
+                    (GL_PALETTE4_RGB8_OES..=GL_PALETTE8_RGB5_A1_OES).contains(&internal);
                 if !self.caps.compressed_texture_formats.contains(&internal) {
                     // The profile's list is the answer to "which formats exist here"; a format it
                     // does not name is a name error, not a silent unsupported call.
@@ -1577,7 +1643,7 @@ impl Gles {
                     return Ok(0);
                 }
                 let bytes = mem.read_bytes(data, size as usize)?;
-                let rgba = if (GL_PALETTE4_RGB8_OES..=GL_PALETTE8_RGB5_A1_OES).contains(&internal) {
+                let rgba = if paletted {
                     let Some(decoded) = decode_paletted(&bytes, width, height, internal) else {
                         self.set_error(GL_INVALID_VALUE);
                         return Ok(0);
@@ -1592,7 +1658,10 @@ impl Gles {
                             height as usize,
                             &mut pixels,
                         ),
-                        GL_ATC_RGBA_EXPLICIT_ALPHA_AMD | GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD => {
+                        GL_ATC_RGBA_EXPLICIT_ALPHA_AMD => {
+                            decode_atc_rgba_explicit(&bytes, width, height, &mut pixels)
+                        }
+                        GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD => {
                             texture2ddecoder::decode_atc_rgba8(
                                 &bytes,
                                 width as usize,
@@ -1702,7 +1771,10 @@ impl Gles {
                             height as usize,
                             &mut pixels,
                         ),
-                        GL_ATC_RGBA_EXPLICIT_ALPHA_AMD | GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD => {
+                        GL_ATC_RGBA_EXPLICIT_ALPHA_AMD => {
+                            decode_atc_rgba_explicit(&bytes, width, height, &mut pixels)
+                        }
+                        GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD => {
                             texture2ddecoder::decode_atc_rgba8(
                                 &bytes,
                                 width as usize,
@@ -1947,6 +2019,7 @@ impl Gles {
                     );
                 }
                 self.clear(a(0), egl, mem)?;
+                egl.mark_dirty();
                 Ok(0)
             }
 
@@ -2198,8 +2271,10 @@ impl Gles {
                     } else {
                         param
                     }
-                } else if name == "TexParameterx" {
-                    a(2)
+                } else if name == "TexParameterf" {
+                    // A filter or wrap constant is passed through the float entry as its numeric
+                    // value, not as the float's bit pattern.
+                    f(2) as u32
                 } else {
                     param
                 };
@@ -2217,39 +2292,23 @@ impl Gles {
                     }
                     return Ok(0);
                 }
-                let (pname, value) = (a(1), a(2));
-                let unit = self.active_texture;
-                let scalar = if is_fixed(name) { fx(2) } else { f(2) };
-                if pname == GL_TEXTURE_ENV_MODE && !is_tex_env_mode(value) {
+                // `TexEnvf` takes its enum as a float carrying the constant's numeric value;
+                // `TexEnvx`/`TexEnvi` carry the word itself.
+                let (pname, raw) = (a(1), a(2));
+                let value = if name == "TexEnvf" {
+                    f(2) as u32
+                } else {
+                    raw
+                };
+                let scalar = if name == "TexEnvf" {
+                    f(2)
+                } else if is_fixed(name) {
+                    fx(2)
+                } else {
+                    raw as f32
+                };
+                if !self.set_tex_env(pname, value, scalar) {
                     self.set_error(GL_INVALID_ENUM);
-                    return Ok(0);
-                }
-                if is_tex_env_source(pname) && !tex_env_source_accepted(&self.caps, value) {
-                    self.set_error(GL_INVALID_ENUM);
-                    return Ok(0);
-                }
-                match pname {
-                    GL_TEXTURE_ENV_MODE => self.tex_env_mode[unit] = value,
-                    GL_COMBINE_RGB => self.combine_rgb[unit] = value,
-                    GL_COMBINE_ALPHA => self.combine_alpha[unit] = value,
-                    GL_RGB_SCALE => self.rgb_scale[unit] = scalar,
-                    GL_ALPHA_SCALE => self.alpha_scale[unit] = scalar,
-                    GL_SRC0_RGB => self.src_rgb[unit][0] = value,
-                    GL_SRC1_RGB => self.src_rgb[unit][1] = value,
-                    GL_SRC2_RGB => self.src_rgb[unit][2] = value,
-                    GL_SRC0_ALPHA => self.src_alpha[unit][0] = value,
-                    GL_SRC1_ALPHA => self.src_alpha[unit][1] = value,
-                    GL_SRC2_ALPHA => self.src_alpha[unit][2] = value,
-                    GL_OPERAND0_RGB => self.operand_rgb[unit][0] = value,
-                    GL_OPERAND1_RGB => self.operand_rgb[unit][1] = value,
-                    GL_OPERAND2_RGB => self.operand_rgb[unit][2] = value,
-                    GL_OPERAND0_ALPHA => self.operand_alpha[unit][0] = value,
-                    GL_OPERAND1_ALPHA => self.operand_alpha[unit][1] = value,
-                    GL_OPERAND2_ALPHA => self.operand_alpha[unit][2] = value,
-                    _ => {
-                        self.set_error(GL_INVALID_ENUM);
-                        return Ok(0);
-                    }
                 }
                 Ok(0)
             }
@@ -3386,6 +3445,7 @@ impl Gles {
                             texture_format: EGL_TEXTURE_RGBA,
                             texture_target: EGL_TEXTURE_2D,
                             color_buffer: None,
+                            dirty: None,
                         };
                     }
                     GL_DEPTH_ATTACHMENT_OES => {
@@ -3616,6 +3676,61 @@ fn tex_gen_coord(coord: u32) -> Option<usize> {
 /// Keeping it in one place is what stops the two entry points from disagreeing about whether a
 /// number is a mode at all — which is exactly how a pack ends up with a texture function the
 /// pipeline never applies.
+impl Gles {
+    /// The one `TexEnv*` writer the scalar and vector forms share. `value` is the enum an
+    /// enum-valued pname names, `scalar` the number a scale pname takes. `false` is a name this
+    /// target does not have (or a source this profile does not), which the caller turns into
+    /// `GL_INVALID_ENUM`.
+    fn set_tex_env(&mut self, pname: u32, value: u32, scalar: f32) -> bool {
+        let unit = self.active_texture;
+        if pname == GL_TEXTURE_ENV_MODE && !is_tex_env_mode(value) {
+            return false;
+        }
+        if is_tex_env_source(pname) && !tex_env_source_accepted(&self.caps, value) {
+            return false;
+        }
+        match pname {
+            GL_TEXTURE_ENV_MODE => self.tex_env_mode[unit] = value,
+            GL_COMBINE_RGB => self.combine_rgb[unit] = value,
+            GL_COMBINE_ALPHA => self.combine_alpha[unit] = value,
+            GL_RGB_SCALE => self.rgb_scale[unit] = scalar,
+            GL_ALPHA_SCALE => self.alpha_scale[unit] = scalar,
+            GL_SRC0_RGB => self.src_rgb[unit][0] = value,
+            GL_SRC1_RGB => self.src_rgb[unit][1] = value,
+            GL_SRC2_RGB => self.src_rgb[unit][2] = value,
+            GL_SRC0_ALPHA => self.src_alpha[unit][0] = value,
+            GL_SRC1_ALPHA => self.src_alpha[unit][1] = value,
+            GL_SRC2_ALPHA => self.src_alpha[unit][2] = value,
+            GL_OPERAND0_RGB => self.operand_rgb[unit][0] = value,
+            GL_OPERAND1_RGB => self.operand_rgb[unit][1] = value,
+            GL_OPERAND2_RGB => self.operand_rgb[unit][2] = value,
+            GL_OPERAND0_ALPHA => self.operand_alpha[unit][0] = value,
+            GL_OPERAND1_ALPHA => self.operand_alpha[unit][1] = value,
+            GL_OPERAND2_ALPHA => self.operand_alpha[unit][2] = value,
+            _ => return false,
+        }
+        true
+    }
+
+    /// The scalar and vector `Fog*` writers' common half. `mode` is the enum a `FOG_MODE` write
+    /// names; `value` the number the other pnames take.
+    fn set_fog(&mut self, pname: u32, mode: u32, value: f32) -> bool {
+        match pname {
+            GL_FOG_MODE => {
+                if !matches!(mode, GL_LINEAR | GL_EXP | GL_EXP2) {
+                    return false;
+                }
+                self.fog_mode = mode;
+            }
+            GL_FOG_DENSITY => self.fog_density = value,
+            GL_FOG_START => self.fog_start = value,
+            GL_FOG_END => self.fog_end = value,
+            _ => return false,
+        }
+        true
+    }
+}
+
 fn is_tex_env_mode(mode: u32) -> bool {
     matches!(
         mode,

@@ -1740,9 +1740,15 @@ pub(crate) fn synthetic_container(records: &[(u16, u16, &[u8])], sentinel_slack:
     let map = HEADER_BYTES;
     let offsets = map + entries * MAP_ENTRY_BYTES;
     let data = offsets + (entries + 1) * 4;
+    // Only the two kinds the reader splits have a property block; a binary record is its payload from
+    // the first byte, and a fixture that prefixed one anyway would hand back a class list with
+    // `image/bmp` written across its first three ids.
     let bodies: Vec<Vec<u8>> = records
         .iter()
-        .map(|(_, _, payload)| [block, payload].concat())
+        .map(|(kind, _, payload)| match *kind {
+            RESTYPE_STRING | RESTYPE_IMAGE => [block, *payload].concat(),
+            _ => payload.to_vec(),
+        })
         .collect();
     let mut starts = vec![data];
     for body in &bodies {

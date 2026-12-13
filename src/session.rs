@@ -1,7 +1,7 @@
 //! The session: one thread runs the guest, another draws.
 //!
 //! Before this file existed, the window's repaint callback called [`Runtime::pump`] itself
-//! (`egui_window.rs`, `window.rs`, `manager.rs`). That is one thread doing both jobs, and it made a
+//! (`QuoinUI/egui`, `window.rs`). That is one thread doing both jobs, and it made a
 //! pack that spins inside one guest function unkillable: the ceilings that end such a call are
 //! measured in instructions (`GAME_STEP_LIMIT`, `GAME_STEP_CEILING`), which at the interpreter's
 //! measured 60-86 M instr/s is twelve to seventeen seconds of a window that answers to nothing — and a
@@ -11,7 +11,7 @@
 //!
 //! So the machine has one owner — this module's worker thread — and the window never drives it. The one
 //! thing the UI thread does with the runtime is read `device.width`/`device.height` to size its own
-//! window, before handing the machine over (`window.rs`, `manager.rs`). What crosses the boundary is
+//! window, before handing the machine over (`window.rs`, `QuoinUI/egui`). What crosses the boundary is
 //! four short-lock things: a frame the worker published, an inbox of keys and contacts, a status the
 //! HUD reads, and one atomic bit that says "end this". The locks are held for a
 //! memcpy or a `Vec::append` and never across a call into the guest, which is the whole reason the
@@ -25,11 +25,12 @@ use crate::audio::{AudioBackend, Playing, Speaker};
 use crate::control::Control;
 use crate::profile::{Flame, Options, Weight, Who};
 use crate::runtime::{Dispatched, Runtime};
+use std::cell::UnsafeCell;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -74,7 +75,7 @@ const STEP: Duration = FRAME;
 /// than `FRAME`: `GAME_STEP_LIMIT` / `GAME_STEP_CEILING` count instructions, not wall time, and the
 /// CPU's checkpoints do not compare a clock. So a window must not infer a run's health from the gap
 /// between two presentations — it reads the turn activity in [`Status`] and the CPU's progress
-/// channel instead. See [`crate::egui_window::fps_badge`].
+/// channel instead. See `fps_badge` in the window (`QuoinUI/egui`).
 /// How much simulated time this turn should ask for, or `None` when it is too early to ask at all.
 ///
 /// `speed` is thousandths of real time (`SPEED_ONE` = 1x). Above 1x the **gate** shrinks and the
@@ -192,7 +193,7 @@ fn measured_speed(clock_ms: u32, base_clock: u32, base_wall: Instant) -> f32 {
 /// pins that the worker's first turn hands the window the screen as it came up — the raw Win32 window
 /// used to paint that itself, and could only do it by holding the machine. So the boot framebuffer
 /// travels, and what says "the pack has not drawn yet" is the window, which has the count in the frame
-/// (`Frame::presentations`) and writes the line over it. See [`crate::egui_window`].
+/// (`Frame::presentations`) and writes the line over it (`QuoinUI/egui`).
 fn worth_publishing(presentations: u32, painted: Option<u32>) -> bool {
     Some(presentations) != painted
 }
@@ -319,11 +320,11 @@ pub(crate) fn sample_jit_blocks(
 /// `QUOIN_STATS` switch — the same one that draws the HUD line and enables `/status`'s `jit_blocks`.
 /// Read once, like the window's own switch.
 ///
-/// Lives here rather than in `egui_window`, where it began: it is one question about one
-/// environment variable, and it is asked from the session, from `control`, and from the HUD. Having
-/// the session boundary call *into* the UI crate for it was the one edge that made `eframe`
-/// impossible to leave out of a build — see the `ui` feature in `Cargo.toml`.
-pub(crate) fn stats_wanted() -> bool {
+/// Lives here rather than in the window, where it began: it is one question about one environment
+/// variable, and it is asked from the session, from `control`, and from the HUD. Public because the
+/// HUD is a separate crate now (`QuoinUI/egui`) — the answer belongs to the run, not to the window
+/// drawing it.
+pub fn stats_wanted() -> bool {
     static WANT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WANT.get_or_init(|| std::env::var_os("QUOIN_STATS").is_some())
 }
@@ -370,8 +371,8 @@ pub struct Status {
     /// These are published at the **start** of a turn, unlike everything above, which is written when
     /// the turn ends. A guest that spends a second inside one function stops all of those numbers from
     /// moving; without these two the window cannot tell "the guest is computing this frame" from "the
-    /// run has stopped", and reports a healthy machine as a frame-rate collapse. See
-    /// [`crate::egui_window`]'s badge.
+    /// run has stopped", and reports a healthy machine as a frame-rate collapse. See the window's
+    /// badge (`QuoinUI/egui`).
     pub turn_active: bool,
     pub turn_started_at: Option<Instant>,
     pub why: End,
@@ -399,8 +400,13 @@ pub struct Status {
 /// One input event the window collected and the guest has not been told about yet.
 #[derive(Debug, Clone, Copy)]
 pub enum Queued {
-    /// A key going down (`down = true`) or up.
-    Key { code: u32, down: bool },
+    /// A key going down (`down = true`) or up, with the `KB_*` mask the device reported.
+    Key { code: u32, down: bool, modifiers: u32 },
+    /// One auto-repeat the window's own keyboard produced while the key is held. Forwarded rather
+    /// than dropped: the ordering and the rate then match the keyboard the person is typing on.
+    Repeat { code: u32, modifiers: u32 },
+    /// A ready-made event, used for `EVT_CHAR` and anything else the window can name.
+    Event { evt: u32, wp: u32, dwp: u32 },
     /// A pointer contact, as [`Runtime::post_pointer`] takes it: `(event, x, y)`.
     Contact { event: u32, x: i32, y: i32 },
 }
@@ -425,6 +431,10 @@ pub struct Finished {
     pub rt: Runtime,
     pub pumped: Dispatched,
     pub error: Option<String>,
+    /// Clips this run read as it played them rather than holding whole, and how many times a stream
+    /// ran dry. Zero for a silent run, and zero for one whose clips were all short enough to cache.
+    pub streamed: usize,
+    pub underruns: u64,
     /// What ended the run, which is **not** the same question as whether it reported an error.
     ///
     /// A windowed run is ended by the person closing it far more often than by a fault, and the two
@@ -444,6 +454,115 @@ pub struct Finished {
 pub struct NetView {
     pub sockets: crate::socket::Report,
     pub requests: u64,
+}
+
+/// The rate every host opens its output stream at. One number for the mixer and the device: two of
+/// them drift apart, and a clip would play at the wrong speed.
+pub const AUDIO_RATE: u32 = 44_100;
+
+/// Interleaved-stereo PCM the guest worker produces and a host's device consumes.
+///
+/// Single-producer/single-consumer and lock-free, like the mixer's command ring: the consumer is a
+/// sound callback, and a lock taken there is a dropout rather than a slow path. A full ring drops
+/// the samples that did not fit (the guest never blocks on a sound card), and an empty one answers
+/// silence and counts the underrun.
+pub struct Pcm {
+    ring: Arc<PcmRing>,
+    rate: u32,
+}
+
+struct PcmRing {
+    slots: Box<[UnsafeCell<f32>]>,
+    head: AtomicUsize,
+    tail: AtomicUsize,
+    underruns: AtomicU64,
+    overruns: AtomicU64,
+}
+
+// SAFETY: the two indices partition the slots, exactly as in `audio::ring`: the producer only
+// touches `tail..tail+take`, which is at or after `head`, and publishes with a release store; the
+// consumer only reads up to that store and releases the slots back with another. `f32` has no drop.
+unsafe impl Send for PcmRing {}
+unsafe impl Sync for PcmRing {}
+
+impl Clone for Pcm {
+    fn clone(&self) -> Self {
+        Self {
+            ring: Arc::clone(&self.ring),
+            rate: self.rate,
+        }
+    }
+}
+
+impl Pcm {
+    /// A ring holding `seconds` of stereo audio, rounded up to a power of two.
+    pub fn new(rate: u32, seconds: u32) -> Self {
+        let samples = (rate as usize * 2 * seconds.max(1) as usize).next_power_of_two();
+        Self {
+            ring: Arc::new(PcmRing {
+                slots: (0..samples).map(|_| UnsafeCell::new(0.0)).collect(),
+                head: AtomicUsize::new(0),
+                tail: AtomicUsize::new(0),
+                underruns: AtomicU64::new(0),
+                overruns: AtomicU64::new(0),
+            }),
+            rate,
+        }
+    }
+
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// File interleaved samples, dropping the tail when the ring is full. Returns how many went in.
+    pub fn push(&self, interleaved: &[f32]) -> usize {
+        let ring = &self.ring;
+        let mask = ring.slots.len() - 1;
+        let tail = ring.tail.load(Ordering::Relaxed);
+        let head = ring.head.load(Ordering::Acquire);
+        let free = ring.slots.len() - tail.wrapping_sub(head);
+        let take = interleaved.len().min(free);
+        for (at, sample) in interleaved[..take].iter().enumerate() {
+            // SAFETY: `take` keeps `tail..tail+take` within the free span, and the producer is the
+            // only writer of `tail`.
+            unsafe { *ring.slots[(tail.wrapping_add(at)) & mask].get() = *sample };
+        }
+        ring.tail.store(tail.wrapping_add(take), Ordering::Release);
+        if take < interleaved.len() {
+            ring.overruns
+                .fetch_add((interleaved.len() - take) as u64, Ordering::Relaxed);
+        }
+        take
+    }
+
+    /// Fill `out` with interleaved samples. A short fill leaves the remainder silent and counts one
+    /// underrun; returns how many samples were written.
+    pub fn pull(&self, out: &mut [f32]) -> usize {
+        let ring = &self.ring;
+        let mask = ring.slots.len() - 1;
+        let head = ring.head.load(Ordering::Relaxed);
+        let tail = ring.tail.load(Ordering::Acquire);
+        let take = tail.wrapping_sub(head).min(out.len());
+        for at in 0..take {
+            // SAFETY: every slot in `head..tail` was published by `push` and is not yet released;
+            // the consumer is the only reader of `head`.
+            out[at] = unsafe { *ring.slots[(head.wrapping_add(at)) & mask].get() };
+        }
+        ring.head.store(head.wrapping_add(take), Ordering::Release);
+        if take < out.len() {
+            ring.underruns.fetch_add(1, Ordering::Relaxed);
+            out[take..].fill(0.0);
+        }
+        take
+    }
+
+    pub fn underruns(&self) -> u64 {
+        self.ring.underruns.load(Ordering::Relaxed)
+    }
+
+    pub fn overruns(&self) -> u64 {
+        self.ring.overruns.load(Ordering::Relaxed)
+    }
 }
 
 pub struct Shared {
@@ -468,6 +587,17 @@ pub struct Shared {
     /// relaxed load on the UI thread; one relaxed store per [`crate::cpu::CANCEL_LOOK`] instructions
     /// on the guest thread, and only in a windowed run.
     progress: Arc<AtomicU64>,
+    /// Clips this run streamed, and how many times a stream ran dry.
+    ///
+    /// Published here rather than kept in the speaker because the speaker lives on the guest thread
+    /// and the report is read on this one. `streamed` is a count of clips; `underruns` is a count of
+    /// blocks the decode thread did not fill in time — not an error, but the number that says whether
+    /// streaming is keeping up on the machine the run is on.
+    audio_streamed: AtomicUsize,
+    audio_underruns: AtomicU64,
+    /// The PCM the worker renders, for a host's device. One second of slack absorbs a callback
+    /// arriving late relative to the guest's turn.
+    audio: Pcm,
     /// The decoder backend the worker's speaker should use for clips it has not decoded yet.
     ///
     /// It lives here rather than only in the window because the speaker belongs to the guest thread;
@@ -499,6 +629,9 @@ pub struct Shared {
     net_target: Mutex<Option<std::net::SocketAddr>>,
     /// A one-shot "zero the counters", taken by the worker.
     net_clear: std::sync::atomic::AtomicBool,
+    /// Whether the window has asked the run to stand still. The worker checks it between turns and
+    /// sleeps rather than pumping; `cancel` still wins, so a paused run can always be closed.
+    paused: AtomicBool,
     /// Filled by the worker before it returns, taken by whoever owns the run. A lock rather than a
     /// channel so a reader arriving early simply finds `None` and does not have to interpret a closed
     /// sender.
@@ -605,21 +738,77 @@ impl Shared {
     }
 
     pub fn press(&self, code: u32) {
+        self.press_with(code, 0);
+    }
+
+    pub fn press_with(&self, code: u32, modifiers: u32) {
         self.record_key(code, true);
         self.inbox
             .lock()
             .expect("nothing poisons this lock")
             .events
-            .push(Queued::Key { code, down: true });
+            .push(Queued::Key {
+                code,
+                down: true,
+                modifiers,
+            });
+    }
+
+    /// One repeat from the host keyboard, forwarded as `EVT_KEY` with `KB_AUTOREPEAT`.
+    pub fn repeat_with(&self, code: u32, modifiers: u32) {
+        self.inbox
+            .lock()
+            .expect("nothing poisons this lock")
+            .events
+            .push(Queued::Repeat { code, modifiers });
     }
 
     pub fn release(&self, code: u32) {
+        self.release_with(code, 0);
+    }
+
+    pub fn release_with(&self, code: u32, modifiers: u32) {
         self.record_key(code, false);
         self.inbox
             .lock()
             .expect("nothing poisons this lock")
             .events
-            .push(Queued::Key { code, down: false });
+            .push(Queued::Key {
+                code,
+                down: false,
+                modifiers,
+            });
+    }
+
+    /// Queue one ready-made event, in the order the window saw it. `EVT_CHAR` is the one this is
+    /// used for today; keeping the door generic means a character and the key that produced it go
+    /// through the same inbox rather than racing each other.
+    pub fn event(&self, evt: u32, wp: u32, dwp: u32) {
+        self.inbox
+            .lock()
+            .expect("nothing poisons this lock")
+            .events
+            .push(Queued::Event { evt, wp, dwp });
+    }
+
+    pub fn character(&self, text: u32, modifiers: u32) {
+        self.event(crate::abi::generated::EVT_CHAR, text, modifiers);
+    }
+
+    /// One provisional character of an input-method composition. The reference text control appends
+    /// it and keeps it selected, so the next update or the commit replaces it.
+    pub fn update_character(&self, text: u32, modifiers: u32) {
+        self.event(crate::abi::generated::EVT_UPDATECHAR, text, modifiers);
+    }
+
+    /// Stand the worker still between turns. A turn already inside the guest is allowed to finish;
+    /// `cancel` is checked first, so closing a paused run never waits for a resume.
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Relaxed);
+    }
+
+    pub fn paused(&self) -> bool {
+        self.paused.load(Ordering::Relaxed)
     }
 
     pub fn contact(&self, event: u32, x: i32, y: i32) {
@@ -694,6 +883,29 @@ impl Shared {
     /// clips already decoded keep playing.
     pub fn set_audio_backend(&self, backend: AudioBackend) {
         self.audio_backend.store(backend as u8, Ordering::Relaxed);
+    }
+
+    /// The rate the mixer renders at; a host opens its output stream at this rate.
+    pub fn audio_rate(&self) -> u32 {
+        self.audio.rate()
+    }
+
+    /// Fill `out` with interleaved stereo samples. A short fill leaves silence and counts one
+    /// underrun; returns how many samples were written.
+    pub fn audio_pull(&self, out: &mut [f32]) -> usize {
+        self.audio.pull(out)
+    }
+
+    pub fn audio_underruns(&self) -> u64 {
+        self.audio.underruns()
+    }
+
+    pub fn audio_overruns(&self) -> u64 {
+        self.audio.overruns()
+    }
+
+    fn audio_push(&self, interleaved: &[f32]) -> usize {
+        self.audio.push(interleaved)
     }
 
     pub(crate) fn audio_backend_handle(&self) -> Arc<AtomicU8> {
@@ -819,6 +1031,38 @@ impl Guest {
         control: Option<Control>,
         format: crate::screen::Format,
     ) -> Guest {
+        Self::start_with_rate(rt, sound, backend, control, format, AUDIO_RATE)
+    }
+
+    /// As [`Guest::start_with_backend`], with the mixer rendering at the rate the host's device
+    /// actually runs at. A device that cannot do [`AUDIO_RATE`] would otherwise pitch every clip.
+    pub fn start_with_rate(
+        rt: Runtime,
+        sound: Sound,
+        backend: AudioBackend,
+        control: Option<Control>,
+        format: crate::screen::Format,
+        sample_rate: u32,
+    ) -> Guest {
+        // A tenth of a second for a caller that did not name a device. A host that owns one passes
+        // the cushion its own block size asks for through `start_with_latency`.
+        Self::start_with_latency(rt, sound, backend, control, format, sample_rate, sample_rate / 10)
+    }
+
+    /// As [`Guest::start_with_rate`], with the ring primed with `prefill_frames` of silence.
+    ///
+    /// The cushion is what lets a device that opens before the first turn start without an underrun
+    /// per callback; a host whose block size is `n` frames wants a few blocks of it, not a fixed
+    /// hundred milliseconds.
+    pub fn start_with_latency(
+        rt: Runtime,
+        sound: Sound,
+        backend: AudioBackend,
+        control: Option<Control>,
+        format: crate::screen::Format,
+        sample_rate: u32,
+        prefill_frames: u32,
+    ) -> Guest {
         // Read out before the machine moves: nothing on this thread reaches a `Runtime` again.
         let (wide, high, model) = (
             u32::from(rt.device.width),
@@ -846,21 +1090,29 @@ impl Guest {
             cancel: Arc::clone(&cancel),
             progress: Arc::new(AtomicU64::new(0)),
             audio_backend: Arc::new(AtomicU8::new(backend as u8)),
+            audio_streamed: AtomicUsize::new(0),
+            audio_underruns: AtomicU64::new(0),
+            audio: Pcm::new(sample_rate, 1),
             profile_on: AtomicBool::new(armed),
             profile_reset: AtomicBool::new(false),
             flame: Mutex::new(None),
             network: Mutex::new(None),
             net_target: Mutex::new(None),
             net_clear: std::sync::atomic::AtomicBool::new(false),
+            paused: AtomicBool::new(false),
             finished: Mutex::new(None),
             input_log: Mutex::new(input_log),
         });
+        // A device that opens before the worker's first turn would find an empty ring and underrun
+        // once per callback. The caller's cushion — a few device blocks — is what lets production
+        // stay exactly on the clock without the callback ever seeing less than a full block.
+        shared.audio_push(&vec![0.0f32; prefill_frames as usize * 2]);
         let worker_shared = Arc::clone(&shared);
         let join = std::thread::Builder::new()
             // Named, because this is the thread a frozen picture gets blamed on, and a stack sample
             // that says `guest` answers the question such a sample usually leaves open.
             .name("guest".to_string())
-            .spawn(move || run(rt, sound, control, cancel, worker_shared, format))
+            .spawn(move || run(rt, sound, control, cancel, worker_shared, format, sample_rate))
             .expect("one thread per run is not a resource limit worth handling");
         Guest {
             shared,
@@ -904,6 +1156,7 @@ fn run(
     cancel: Arc<AtomicBool>,
     shared: Arc<Shared>,
     format: crate::screen::Format,
+    sample_rate: u32,
 ) {
     // The clock rate is a property of the run: read once, before the first turn, so the audio thread
     // and the pacing loop can never disagree about it.
@@ -929,11 +1182,13 @@ fn run(
     // otherwise stall its simulation for the same time, with the picture frozen on it.
     let opened = match &sound {
         Sound::Silent => None,
-        Sound::BuiltIn => Some(Speaker::new_with_backend_handle(
+        Sound::BuiltIn => Some(Speaker::without_device_with_backend_handle(
+            sample_rate as i32,
             None,
             Arc::clone(&backend_handle),
         )),
-        Sound::File(path) => Some(Speaker::new_with_backend_handle(
+        Sound::File(path) => Some(Speaker::without_device_with_backend_handle(
+            sample_rate as i32,
             Some(path),
             Arc::clone(&backend_handle),
         )),
@@ -958,6 +1213,10 @@ fn run(
         speaker.set_speed(permille);
     }
     let mut started = Playing::default();
+    let mut pcm_left = Vec::new();
+    let mut pcm_right = Vec::new();
+    let mut pcm_interleaved = Vec::new();
+    let mut audio_carry = 0u64;
     let mut pumped = Dispatched::default();
     // The frame last handed to a window, and `None` while the pack has not presented one yet — which is
     // a state the window is allowed to say out loud, not one to paint over. See [`worth_publishing`].
@@ -1001,6 +1260,11 @@ fn run(
         if cancel.load(Ordering::Relaxed) {
             why = End::Cancelled;
             break;
+        }
+        if shared.paused.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            last = Instant::now();
+            continue;
         }
         let since = last.elapsed();
         if let Some(base) = pace(since, target_speed) {
@@ -1072,10 +1336,25 @@ fn run(
                 }
             }
             // Sound follows the same edge the guest does: this turn is the one that ran whatever code
-            // asked for a clip, and `follow` acts on a `Play` once rather than once per look.
+            // asked for a clip, and `mix_with_requests` acts on a `Play` once while rendering the
+            // frames the virtual clock owes. The frames go to the host's ring, which is where a
+            // device — the window's own, or none at all — takes them.
             if let Some(speaker) = speaker.as_mut() {
+                let total = audio_carry + u64::from(sample_rate) * u64::from(ms);
+                let frames = (total / 1_000) as usize;
+                audio_carry = total % 1_000;
+                pcm_left.resize(frames, 0.0);
+                pcm_right.resize(frames, 0.0);
                 let sound_at = rt.clock_ms;
-                let asked = speaker.follow(&rt, &mut started);
+                let asked =
+                    speaker.mix_with_requests(&rt, &mut started, &mut pcm_left, &mut pcm_right);
+                pcm_interleaved.clear();
+                pcm_interleaved.reserve(frames * 2);
+                for i in 0..frames {
+                    pcm_interleaved.push(pcm_left[i]);
+                    pcm_interleaved.push(pcm_right[i]);
+                }
+                shared.audio_push(&pcm_interleaved);
                 // Behind the same switch as the mixer's own trace. These lines used to print
                 // unconditionally, which in a window is a log with no reader and no end: a pack
                 // that plays a sound per frame grows stdout by the second. `QUOIN_AUDIO_TRACE` is
@@ -1201,7 +1480,9 @@ fn run(
             let wanted = crate::socket::Policy {
                 real: target.is_some(),
                 proxy: target,
-            };
+                // Filled from the radio when a socket is actually used; the window does not know
+                // which wireless mode the handset was given.
+                };
             if rt.host_sockets.policy() != wanted {
                 rt.host_sockets.set_policy(wanted);
             }
@@ -1302,11 +1583,23 @@ fn run(
         status.why = reason;
         status.ended = error.clone();
     }
+    // The speaker is still alive here — it is a local of this function and this is its last act — and
+    // this is the only moment both numbers exist: after the last turn and before the device closes.
+    if let Some(speaker) = speaker.as_ref() {
+        shared
+            .audio_streamed
+            .store(speaker.streamed(), std::sync::atomic::Ordering::Relaxed);
+        shared
+            .audio_underruns
+            .store(shared.audio.underruns(), std::sync::atomic::Ordering::Relaxed);
+    }
     *shared.finished.lock().expect("nothing poisons this lock") = Some(Finished {
         rt,
         pumped,
         error,
         why: reason,
+        streamed: shared.audio_streamed.load(std::sync::atomic::Ordering::Relaxed),
+        underruns: shared.audio_underruns.load(std::sync::atomic::Ordering::Relaxed),
     });
 }
 
@@ -1318,8 +1611,18 @@ fn run(
 fn deliver(rt: &mut Runtime, events: Vec<Queued>) -> Result<(), String> {
     for q in events {
         match q {
-            Queued::Key { code, down: true } => rt.post_key_press(code),
-            Queued::Key { code, down: false } => rt.post_key_release(code),
+            Queued::Key {
+                code,
+                down: true,
+                modifiers,
+            } => rt.post_key_press_with(code, modifiers),
+            Queued::Key {
+                code,
+                down: false,
+                modifiers,
+            } => rt.post_key_release_with(code, modifiers),
+            Queued::Repeat { code, modifiers } => rt.post_key_repeat_with(code, modifiers),
+            Queued::Event { evt, wp, dwp } => rt.post_event(evt, wp, dwp),
             Queued::Contact { event, x, y } => {
                 if let Err(e) = rt.post_pointer(event, x, y) {
                     return Err(e.to_string());
@@ -1328,6 +1631,145 @@ fn deliver(rt: &mut Runtime, events: Vec<Queued>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// A run whose machine the caller advances itself.
+///
+/// [`Guest`] hands the machine to a worker thread so a window thread can draw while the guest
+/// computes. A browser has no thread to give it — wasm32 has no threads at all — so this driver
+/// keeps the [`Runtime`] on the caller's thread: `pump` is one turn, `take_frame` the picture that
+/// turn produced. Input is posted through the same doors the worker's inbox uses.
+///
+/// The clock is the caller's too: `pump(ms)` advances the virtual clock by exactly the milliseconds
+/// it is handed, so a page that calls it once per animation frame is paced by the browser and a
+/// worker that batches turns decides its own rate.
+pub struct Driver {
+    rt: Runtime,
+    screen: crate::screen::Screen,
+    painted: Option<u32>,
+    frame: Option<Frame>,
+    /// A mixer with no device behind it. `None` is a silent run; a browser that wants sound names
+    /// the rate it will render at and pulls interleaved frames from [`Driver::mix_audio`].
+    speaker: Option<Speaker>,
+    playing: Playing,
+    audio_rate: i32,
+    /// Remainder of `rate * ms` not yet turned into a frame. Without it 16 ms at 44.1 kHz would
+    /// round 705.6 down on every turn and the mixer would drift a few frames behind the device.
+    audio_carry: u64,
+}
+
+impl Driver {
+    pub fn new(rt: Runtime, format: crate::screen::Format) -> Self {
+        Self {
+            rt,
+            screen: crate::screen::Screen::with_format(format),
+            painted: None,
+            frame: None,
+            speaker: None,
+            playing: Playing::default(),
+            audio_rate: 0,
+            audio_carry: 0,
+        }
+    }
+
+    /// The same driver with a device-less mixer. `sample_rate` is the rate the caller will play
+    /// at: one number for both ends, because two of them drift apart.
+    pub fn with_audio(
+        rt: Runtime,
+        format: crate::screen::Format,
+        sample_rate: i32,
+    ) -> Result<Self, String> {
+        let speaker = Speaker::without_device(sample_rate, None)?;
+        let mut driver = Self::new(rt, format);
+        driver.speaker = Some(speaker);
+        driver.audio_rate = sample_rate;
+        Ok(driver)
+    }
+
+    /// Render the audio `ms` of virtual time owes, into two equal-length buffers. Returns the frame
+    /// count, or 0 for a silent driver.
+    pub fn mix_audio(&mut self, ms: u32, left: &mut Vec<f32>, right: &mut Vec<f32>) -> usize {
+        let total = self.audio_carry + self.audio_rate.max(1) as u64 * u64::from(ms);
+        let frames = (total / 1_000) as usize;
+        self.audio_carry = total % 1_000;
+        left.resize(frames, 0.0);
+        right.resize(frames, 0.0);
+        let Some(speaker) = self.speaker.as_mut() else {
+            return 0;
+        };
+        speaker.mix(&self.rt, &mut self.playing, left, right);
+        frames
+    }
+
+    pub fn audio_rate(&self) -> i32 {
+        self.audio_rate
+    }
+
+    /// The files the app wrote this run, for a front end that persists them itself.
+    pub fn save_files(&self) -> Vec<(String, Vec<u8>)> {
+        self.rt.volume.export_written()
+    }
+
+    /// Advance the machine by `ms` of virtual time, and publish a frame when the guest presented
+    /// one. The published frame stays until [`Driver::take_frame`] takes it.
+    pub fn pump(&mut self, ms: u32) -> Result<(), String> {
+        self.rt.pump(ms).map_err(|e| e.to_string())?;
+        if self.painted != Some(self.rt.presentations()) {
+            self.painted = Some(self.rt.presentations());
+            self.rt
+                .capture(&mut self.screen)
+                .map_err(|e| e.to_string())?;
+            let (width, height) = self.screen.size();
+            self.frame = Some(Frame {
+                presentations: self.rt.presentations(),
+                width,
+                height,
+                pixels: self.screen.pixels().to_vec(),
+                format: self.screen.format(),
+                bands: self.screen.bands().to_vec(),
+            });
+        }
+        Ok(())
+    }
+
+    /// The last picture the guest presented, or `None` when nothing has been presented since the
+    /// last call.
+    pub fn take_frame(&mut self) -> Option<Frame> {
+        self.frame.take()
+    }
+
+    /// The picture without taking it, for a caller that copies out of `Frame::pixels` itself.
+    pub fn frame(&self) -> Option<&Frame> {
+        self.frame.as_ref()
+    }
+
+    pub fn press(&mut self, code: u32) {
+        self.rt.post_key_press_with(code, 0);
+    }
+
+    pub fn release(&mut self, code: u32) {
+        self.rt.post_key_release_with(code, 0);
+    }
+
+    pub fn repeat(&mut self, code: u32) {
+        self.rt.post_key_repeat_with(code, 0);
+    }
+
+    pub fn event(&mut self, evt: u32, wp: u32, dwp: u32) {
+        self.rt.post_event(evt, wp, dwp);
+    }
+
+    pub fn contact(&mut self, event: u32, x: i32, y: i32) -> Result<(), String> {
+        self.rt.post_pointer(event, x, y).map_err(|e| e.to_string())
+    }
+
+    pub fn clock_ms(&self) -> u32 {
+        self.rt.clock_ms
+    }
+
+    pub fn presentations(&self) -> u32 {
+        self.rt.presentations()
+    }
 }
 
 #[cfg(test)]

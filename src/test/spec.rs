@@ -367,7 +367,11 @@ fn a_carrier_speaks_for_the_whole_text_side() {
     .apply_to(crate::device::DeviceProfile::standard());
     assert!(!kddi.text_bytes, "au's firmware takes AECHAR");
     assert_eq!(kddi.encoding, crate::abi::generated::AEE_ENC_S_JIS as u16);
-    assert_eq!((kddi.font_normal, kddi.font_large), (20, 24));
+    assert_eq!(
+        (kddi.font_normal, kddi.font_large),
+        (12, 15),
+        "the cell the KDDI handset's own BDF is drawn in: 12 px, ascent 10 / descent 2"
+    );
 
     let ktf = resolve(
         Some(spec_by_name("classic-1.1").unwrap()),
@@ -399,9 +403,10 @@ fn the_shipped_ktf_handset_under_its_own_generation_is_returned_unchanged() {
             "font_normal",
             "font_large",
             "object_premap",
-            "module_base"
+            "module_base",
+            "ktf"
         ],
-        "the file names all seven, so no default may reach this handset"
+        "the file names every key it sets, so no default may reach this handset"
     );
 
     let r = resolve(
@@ -455,6 +460,9 @@ fn a_carrier_brings_the_memory_its_packs_point_into() {
     // The object region is a handset's own statement, not a carrier default: A carrier build leaves it at the
     // host's lazy mapping until a device file says otherwise.
     assert_eq!(ktf_profile.object_premap, 0);
+    // The carrier names its private class set, and only its own.
+    assert!(ktf_profile.ktf);
+    assert!(!ktf_profile.kddi);
 
     let public = resolve(
         None,
@@ -467,6 +475,29 @@ fn a_carrier_brings_the_memory_its_packs_point_into() {
     assert!(public_profile.ram_windows.is_empty());
     assert_eq!(public_profile.heap_premap, 0);
     assert_eq!(public_profile.object_premap, 0);
+    assert!(!public_profile.ktf && !public_profile.kddi);
+
+    // The au extension is the KDDI carrier's, on the same rule.
+    let kddi = resolve(
+        None,
+        Some(carrier_by_name("kddi").unwrap()),
+        &compat(None, None),
+        std::path::Path::new(LOOSE_PACK),
+    )
+    .unwrap();
+    let kddi_profile = kddi.apply_to(DeviceProfile::standard());
+    assert!(kddi_profile.kddi);
+    assert!(!kddi_profile.ktf);
+    // A device file that states the bit keeps its word.
+    let mine = DeviceProfile {
+        kddi: false,
+        declared: crate::device::Declared {
+            kddi: true,
+            ..Default::default()
+        },
+        ..DeviceProfile::standard()
+    };
+    assert!(!kddi.apply_to(mine).kddi);
 
     // A handset that names its own spans keeps them, including when it names none: an empty list is
     // the statement "this handset has no such region", not silence.

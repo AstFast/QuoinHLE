@@ -28,6 +28,7 @@ pub enum Kind {
     Expression,
     Modulation,
     PitchBend,
+    PitchBendRange,
     OctaveShift,
 }
 
@@ -73,8 +74,12 @@ impl Score {
             match chunk {
                 SmafChunk::ScoreTrack(track_number, track) => {
                     let handy = track.format_type == FormatType::HandyPhoneStandard;
+                    // Format 3 (MA-7) exposes 32 channels as one flat bank, so its track number
+                    // does not offset the channel base the way the 16-channel Mobile format does.
                     let base = if handy {
                         (*track_number).wrapping_mul(4)
+                    } else if track.format_type == FormatType::Sequ {
+                        0
                     } else {
                         (*track_number).wrapping_mul(16)
                     };
@@ -169,7 +174,7 @@ fn append_sequence(
     voices: &mut Vec<ParsedVoice>,
 ) {
     let mut now = 0u32;
-    let mut running_velocity = [64u8; 16];
+    let mut running_velocity = [64u8; 32];
     for item in sequence {
         now = now.saturating_add(item.duration.saturating_mul(u32::from(track.timebase_d)));
         let channel = |local: u8| base.wrapping_add(local) & 0x7f;
@@ -194,10 +199,10 @@ fn append_sequence(
                     match *velocity {
                         Some(value) => {
                             let value = value & 0x7f;
-                            running_velocity[(local & 0x0f) as usize] = value;
+                            running_velocity[(local & 0x1f) as usize] = value;
                             value
                         }
-                        None => running_velocity[(local & 0x0f) as usize],
+                        None => running_velocity[(local & 0x1f) as usize],
                     }
                 };
                 let note = if handy { note.saturating_add(36) } else { note };
@@ -327,7 +332,7 @@ fn append_sequence(
                 control,
                 value,
             } => {
-                // The reference decoder consumes controllers 0/32/7/10/11/1 and ignores the
+                // The reference decoder consumes controllers 0/32/7/10/11/1/15 and ignores the
                 // rest. Emitting the rest would make the timeline longer than the engine's
                 // (bell has 20 such events, and they are exactly its 882-vs-862 difference).
                 let kind = match *control {
@@ -337,6 +342,7 @@ fn append_sequence(
                     10 => Kind::Pan,
                     11 => Kind::Expression,
                     1 => Kind::Modulation,
+                    15 => Kind::PitchBendRange,
                     _ => continue,
                 };
                 events.push(Event {

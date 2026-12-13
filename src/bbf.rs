@@ -334,6 +334,58 @@ impl Bbf {
         self
     }
 
+    /// A copy whose cells are `target` columns wide, sampling the original columns nearest each
+    /// destination column.
+    ///
+    /// This is the horizontal half of a condensed face: the cell height, ascent and descent stay
+    /// the size they were drawn at, while the advance and the ink both narrow together. Only the
+    /// version-2 single-cell layout can be condensed; a variable-width face has no one column to
+    /// rescale, and a target that is not narrower than the original is not a compression.
+    pub fn condensed(&self, target: u16) -> Option<Bbf> {
+        let Widths::Cell(cell) = &self.widths else {
+            return None;
+        };
+        let cell = *cell;
+        if target == 0 || target >= cell {
+            return None;
+        }
+        let columns = usize::from(self.header.width) / usize::from(cell);
+        let width = columns.checked_mul(usize::from(target))?;
+        if width == 0 || width > usize::from(u16::MAX) {
+            return None;
+        }
+        let pitch = (width + 31) / 32 * 4;
+        let mut bitmap = vec![0u8; pitch.checked_mul(usize::from(self.header.height))?];
+        for y in 0..usize::from(self.header.height) {
+            for column in 0..columns {
+                for x in 0..usize::from(target) {
+                    let source = column * usize::from(cell)
+                        + x * usize::from(cell) / usize::from(target);
+                    if !self.bit(source as u16, y as u16) {
+                        continue;
+                    }
+                    let at = column * usize::from(target) + x;
+                    let row = usize::from(self.header.height) - 1 - y;
+                    bitmap[row * pitch + at / 8] |= 1 << (7 - (at % 8));
+                }
+            }
+        }
+        let mut header = self.header;
+        header.width = width as u16;
+        Some(Bbf {
+            header,
+            ranges: self.ranges.clone(),
+            key_space: self.key_space,
+            widths: Widths::Cell(target),
+            bitmap: bitmap.into(),
+            pitch,
+            cell_height: self.cell_height,
+            half_widths: self.half_widths,
+            ascent: self.ascent,
+            descent: self.descent,
+        })
+    }
+
     /// A copy with every ink pixel extended one column to the right, within its own cell.
     ///
     /// This is the host's synthetic bold for a CJK face whose source font has no bold cut — the
@@ -440,16 +492,34 @@ impl Bbf {
     /// Columns the code unit advances. Version 2 answers half a cell for a code unit below
     /// `wHalfWidths` — the test is on the *character*, not the glyph index, which is how the
     /// delivered `CHAR_WIDTH` lets one fixed-cell face carry ASCII and ideographs together.
+    ///
+    /// `wHalfWidths` is one threshold, and the characters that need half a cell are not one range:
+    /// the single-byte katakana band sits *above* it in both key spaces — `0xA1`–`0xDF` in Shift-JIS,
+    /// `0xFF61`–`0xFF9F` in Unicode — so a face built from those bytes advances them by a whole cell
+    /// while the handset draws them at half. A dialog sized for `ﾈｯﾄﾜｰｸ` then loses its right edge,
+    /// which is what `devil4`'s fixed-width box did before this.
     pub fn advance(&self, ch: u16) -> u16 {
         match &self.widths {
             Widths::Positions(_) => self.glyph(ch).width,
             Widths::Cell(cell) => {
-                if ch < self.half_widths {
+                if self.is_half_cell(ch) {
                     cell / 2
                 } else {
                     *cell
                 }
             }
+        }
+    }
+
+    /// Whether a code unit occupies half a cell — the header's own threshold, plus the katakana band
+    /// its single number cannot name.
+    fn is_half_cell(&self, ch: u16) -> bool {
+        if ch < self.half_widths {
+            return true;
+        }
+        match self.key_space {
+            KeySpace::Device => (0xa1..=0xdf).contains(&ch),
+            KeySpace::Unicode => (0xff61..=0xff9f).contains(&ch),
         }
     }
 

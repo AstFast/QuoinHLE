@@ -563,6 +563,10 @@ impl Gles {
         {
             let (x0, y0, x1, y1) = self.scissor_bounds(target.surface.width, target.surface.height);
             let s = &mut target.surface;
+            if mask & 0x4000 != 0 {
+                // The cleared rectangle is GL's own write, so it is what the copy has to carry.
+                s.note_dirty_rect([x0, y0, x1, y1]);
+            }
             for y in y0..y1 {
                 for x in x0..x1 {
                     let Some(idx) = s.index(x, y) else {
@@ -677,6 +681,7 @@ impl Gles {
         if vertices.is_empty() {
             return Ok(());
         }
+        egl.mark_dirty();
         let projection = self.matrices[1].current;
         let mut cvs = Vec::with_capacity(vertices.len());
         for v in vertices {
@@ -1194,6 +1199,9 @@ impl Gles {
         }
         if self.depth_mask {
             s.depth[idx] = z;
+        }
+        if self.color_mask.iter().any(|m| *m) {
+            s.note_dirty(x, y);
         }
     }
 

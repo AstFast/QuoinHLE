@@ -288,9 +288,19 @@ pub struct Probe {
     /// something a report has to hold on to.
     pub refusal: Option<String>,
     pub brew: Option<Brew>,
+    /// The entry offset the header declares and where its two trampoline branches land, for a
+    /// `BREW`-headered image. See [`crate::loader::entry_trampoline`] for the measured rule.
+    pub trampoline: Option<crate::loader::Trampoline>,
     pub app_info: Option<AppInfo>,
     /// The manifest the app's own records came from, by name.
     pub manifest: Option<String>,
+    /// What the manifest says about the pack: `RESTYPE_STRING` ids 20, 6 and 7.
+    pub app_name: Option<String>,
+    pub vendor: Option<String>,
+    pub version: Option<String>,
+    /// The classes the manifest declares as external — `RESTYPE_BINARY` id 3. A dependency list, not
+    /// an export list: measured over the sample set, it never contains the applet's own class.
+    pub external_classes: Vec<u32>,
     pub containers: Vec<(String, Census)>,
     /// `(file, id, how many strings, the first one)`.
     pub strings: Vec<(String, u32, usize, String)>,
@@ -415,8 +425,13 @@ impl Probe {
             word0,
             refusal: loader::precheck(&bytes, false).map(|e| e.to_string()),
             brew: brew_header(&bytes),
+            trampoline: loader::entry_trampoline(&bytes),
             app_info: store.applet_info().as_deref().and_then(app_info_of),
             manifest: store.manifest(),
+            app_name: store.app_name(),
+            vendor: store.vendor(),
+            version: store.version(),
+            external_classes: store.external_classes(),
             containers,
             strings,
             audio: audio.into_values().collect(),
@@ -495,6 +510,24 @@ impl Probe {
             ),
             None => "  BREW relocation header: none (flat image, ER_RO copied verbatim)".to_string(),
         });
+        if let Some(t) = &self.trampoline {
+            let first = t.first.map(|v| format!("{v:#x}")).unwrap_or_else(|| "?".into());
+            let second = t.second.map(|v| format!("{v:#x}")).unwrap_or_else(|| "?".into());
+            out.push(if t.lands_on_entry() {
+                format!(
+                    "  entry trampoline: b {first} / b {second} — the header says {:#x} and {:#x} (matches)",
+                    t.entry,
+                    t.entry.wrapping_add(8)
+                )
+            } else {
+                format!(
+                    "  {CAUTION_MARK} entry trampoline: b {first} / b {second}, but the header says \
+                     {:#x} and {:#x}: this is not the image the header describes",
+                    t.entry,
+                    t.entry.wrapping_add(8)
+                )
+            });
+        }
         out.push(match &self.app_info {
             Some(a) => format!(
                 "  AEEAppInfo: cls={:#010x} wIDBase={} wAppType={:#x} host={}.{} wFlags={:#x} (manifest {})",
@@ -508,6 +541,41 @@ impl Probe {
             ),
             None => "  AEEAppInfo: none (no manifest mounted, or no id 2 in it)".to_string(),
         });
+        let described: Vec<String> = [
+            self.app_name.as_ref().map(|n| format!("name {n:?}")),
+            self.vendor.as_ref().map(|v| format!("vendor {v:?}")),
+            self.version.as_ref().map(|v| format!("version {v:?}")),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        out.push(if described.is_empty() {
+            match &self.manifest {
+                Some(_) => "  manifest strings: none (the manifest carries no name, vendor or version)"
+                    .to_string(),
+                None => "  manifest strings: none (no manifest mounted)".to_string(),
+            }
+        } else {
+            format!("  manifest strings: {}", described.join(", "))
+        });
+        if !self.external_classes.is_empty() {
+            let listed: Vec<String> = self
+                .external_classes
+                .iter()
+                .take(6)
+                .map(|c| format!("{c:#010x}"))
+                .collect();
+            let more = if self.external_classes.len() > 6 {
+                format!(" … ({} total)", self.external_classes.len())
+            } else {
+                String::new()
+            };
+            out.push(format!(
+                "  declares {} external class(es): {}{more}",
+                self.external_classes.len(),
+                listed.join(" ")
+            ));
+        }
         if self.containers.is_empty() {
             out.push("  resource containers: none mounted".to_string());
         }

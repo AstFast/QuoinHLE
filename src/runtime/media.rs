@@ -1348,6 +1348,171 @@ impl Runtime {
         Ok(None)
     }
 
+    /// `IDLS`: the bank an `AEECLSID_MEDIADLS` object holds.
+    ///
+    /// The object is not a player. `AEEMediaDLS.h` describes the relationship as many-to-many: a
+    /// pack loads a bank once and links it to whichever media objects should play through it, and
+    /// several banks can be linked to one object. What this half does is the loading.
+    ///
+    /// **The linking is not implemented, and that is a finding rather than a gap.**
+    /// `AEEMediaDLS.h` says the linker is reached by `IMEDIA_QueryInterface(AEECLSID_MEDIADLSLINKER)`
+    /// and never defines that id — not in 3.1.2, not in 4.0.2, not in Brew MP, and not in the API
+    /// documentation. The firmware settles it: `firmware/SPH-M330_CG21_JTAG_RNS.bin`, the one image
+    /// here whose MIME table holds `audio/dls`, carries `AEECLSID_MEDIADLS` (0x01005513) in its class
+    /// registry and pairs it with `0x010301ad` (`AEEIID_MEDIADLS`) in its QI table — and contains
+    /// **no** `0x010301af`, nor `0x010301ae`. A handset with the bank and without the linker is
+    /// exactly what a pack on this device sees, so answering `ECLASSNOTSUPPORT` for a linker id is
+    /// the device-faithful answer; inventing `0x010301af` as a class id would be the FLAC/Ogg
+    /// mistake again, with the same consequence: a capability the hardware does not have.
+    ///
+    /// `Load` is asynchronous by signature (`AEECallback *`) even though nothing here waits on a
+    /// device: the conversion and the parse happen inside the call, and the callback is fired after
+    /// the answer is written, which is the ordering a pack that reads `pnRet` in its callback sees.
+    pub(crate) fn idls(&mut self, id: u32, this: u32, label: &str, name: &str) -> HResult<u32> {
+        let unimplemented = || HleError::Unimplemented {
+            id,
+            label: label.to_string(),
+            this,
+        };
+        match name {
+            "Load" => {
+                let [pmd, pcb, pnret] = self.args()?;
+                let at = |field: &str| {
+                    abi::offset_of("AEEMediaData", field).expect("AEEMediaData is in the tables")
+                };
+                if pmd == 0 {
+                    return Ok(g::AEE_EBADPARM);
+                }
+                let kind = self.cpu.mem.read_u32(pmd + at("clsData"))?;
+                let data = self.cpu.mem.read_u32(pmd + at("pData"))?;
+                let size = self.cpu.mem.read_u32(pmd + at("dwSize"))?;
+
+                let bytes: Result<Vec<u8>, String> = if kind == g::MMD_BUFFER {
+                    if data == 0 || size == 0 {
+                        Err("a DLS bank named as a buffer with no bytes".to_string())
+                    } else {
+                        match self.cpu.mem.read_bytes(data, size as usize) {
+                            Ok(bytes) => Ok(bytes),
+                            Err(fault) => {
+                                Err(format!("the buffer at {data:#x} is not readable: {fault:?}"))
+                            }
+                        }
+                    }
+                } else if kind == g::MMD_FILE_NAME {
+                    match self.cstring(data) {
+                        Ok(path) => match self.volume.open(&path, g::_OFM_READ) {
+                            // The same ceiling the audio path uses for a name with no length.
+                            Ok(opened) => Ok(self.volume.read(&opened, 8 << 20)),
+                            Err(error) => Err(format!("{path}: AEE 0x{error:08x}")),
+                        },
+                        Err(error) => Err(format!("the file name is not readable: {error:?}")),
+                    }
+                } else {
+                    Err(format!(
+                        "clsData {kind:#x} is neither a buffer nor a file name"
+                    ))
+                };
+
+                let outcome = bytes
+                    .and_then(|bytes| audio::dls::to_soundfont(&bytes))
+                    .and_then(|image| {
+                        rustysynth::SoundFont::new(&mut std::io::Cursor::new(image))
+                            .map_err(|error| format!("the converted bank does not parse: {error}"))
+                    });
+                match outcome {
+                    Ok(font) => {
+                        self.dls.insert(this, Arc::new(font));
+                        if pnret != 0 {
+                            self.cpu.mem.write_u32(pnret, 0)?;
+                        }
+                    }
+                    Err(why) => {
+                        // A refusal with its reason, and the object stays unloaded — `IsLoaded`
+                        // answering TRUE for a bank that failed to parse would be the one lie a
+                        // caller cannot recover from.
+                        self.dls.remove(&this);
+                        self.display
+                            .note(format!("IDLS::Load: {why}"));
+                        if pnret != 0 {
+                            self.cpu.mem.write_u32(pnret, MM_EBADMEDIADATA)?;
+                        }
+                    }
+                }
+                self.fire_callback(pcb);
+                Ok(g::SUCCESS)
+            }
+            "Unload" => {
+                let [pcb, pnret] = self.args()?;
+                self.dls.remove(&this);
+                if pnret != 0 {
+                    self.cpu.mem.write_u32(pnret, 0)?;
+                }
+                self.fire_callback(pcb);
+                Ok(g::SUCCESS)
+            }
+            "IsLoaded" => {
+                let [pb] = self.args()?;
+                if pb == 0 {
+                    return Ok(g::AEE_EBADPARM);
+                }
+                let loaded = u32::from(self.dls.contains_key(&this));
+                self.cpu.mem.write_u32(pb, loaded)?;
+                Ok(g::SUCCESS)
+            }
+            "IsGlobal" => {
+                let [pb] = self.args()?;
+                if pb == 0 {
+                    return Ok(g::AEE_EBADPARM);
+                }
+                // The platform's answer is "is this bank the device's own, shared by every object",
+                // and this host has no device-level bank: one is loaded onto an object and lives
+                // there. FALSE is the truthful answer rather than the convenient one.
+                self.cpu.mem.write_u32(pb, 0)?;
+                Ok(g::SUCCESS)
+            }
+            _ => Err(unimplemented().into()),
+        }
+    }
+
+    /// Run one `AEECallback` after the call that queued it has been answered.
+    ///
+    /// Its failure is noted rather than returned: `IDLS::Load` has already succeeded by the time
+    /// this runs, and turning a faulting callback into a failed load would tell the pack its bank
+    /// was not loaded when it was. The `?` the other callbacks in this file use sits in functions
+    /// whose error type this one cannot reach.
+    fn fire_callback(&mut self, pcb: u32) {
+        if pcb == 0 {
+            return;
+        }
+        let at = |name: &str| {
+            abi::offset_of("_AEECallback", name)
+                .unwrap_or_else(|| panic!("_AEECallback::{name} is not in the ABI tables"))
+        };
+        let pfn = match self.cpu.mem.read_u32(pcb + at("pfnNotify")) {
+            Ok(pfn) => pfn,
+            Err(error) => {
+                self.display
+                    .note(format!("a media callback is not readable: {error:?}"));
+                return;
+            }
+        };
+        if pfn == 0 {
+            return;
+        }
+        let user = match self.cpu.mem.read_u32(pcb + at("pNotifyData")) {
+            Ok(user) => user,
+            Err(error) => {
+                self.display
+                    .note(format!("a media callback is not readable: {error:?}"));
+                return;
+            }
+        };
+        if let Err(error) = self.call_guest(pfn, &[user]) {
+            self.display
+                .note(format!("a media callback faulted: {error:?}"));
+        }
+    }
+
     pub(crate) fn imedia(&mut self, id: u32, this: u32, label: &str, name: &str) -> HResult<u32> {
         if !self.players.contains_key(&this) {
             // Not a media object this host handed out, so not one with anything to answer from.

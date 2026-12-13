@@ -36,6 +36,10 @@ fn a_save_directory_keeps_what_the_app_writes() {
         b"level=3",
         "the write reached the host's disk, not only the volume"
     );
+    assert!(
+        !pack.join("progress").exists(),
+        "a save directory is the only write target: the pack's own tree is the read-only base"
+    );
 
     // A nested name gets its directories, because a pack that files its data under `res/` writes
     // there too.
@@ -1185,4 +1189,71 @@ fn write_back_to_mirrors_new_and_rewritten_files_into_the_pack_directory() {
     let mut s = v.open("s0.save", g::_OFM_READWRITE).unwrap();
     assert_eq!(v.write(&mut s, b"new!"), Ok(4));
     assert_eq!(std::fs::read(pack.join("s0.save")).unwrap(), b"new!");
+}
+
+/// A clone space over a pack that already ships a save of the same name: the space's copy wins, and
+/// the pack's file is still the pack's. This is what lets one install run twice with two saves.
+#[test]
+fn a_space_shadows_a_save_the_pack_also_ships() {
+    let pack = scratch("space-pack");
+    std::fs::write(pack.join("app.mod"), b"image").unwrap();
+    std::fs::write(pack.join("progress"), b"level=1").unwrap();
+    let space = scratch("space-home");
+    std::fs::write(space.join("progress"), b"level=3").unwrap();
+
+    let mut v = Volume::default();
+    v.mount_beside(&pack.join("app.mod"));
+    let loaded = v.persist_to(&space);
+    assert_eq!(loaded, vec!["progress".to_string()]);
+
+    let mut f = v.open("progress", g::_OFM_READ).unwrap();
+    assert_eq!(v.read(&f, 16), b"level=3");
+
+    // The pack's own file is untouched, so the next clone starts from level=1 again.
+    assert_eq!(std::fs::read(pack.join("progress")).unwrap(), b"level=1");
+}
+
+/// The browser hands a pack over as bytes, so the same volume has to mount a set of
+/// `(name, bytes)` pairs. Names carry `/` regardless of the host; a nested name still gets its
+/// directory entries, because a pack files its data under `res/` and enumerates it.
+#[test]
+fn files_from_memory_mount_with_their_directories() {
+    let files = vec![
+        ("app.mod".to_string(), b"image".to_vec()),
+        ("res/data.bin".to_string(), b"blob".to_vec()),
+        (r"res\win.txt".to_string(), b"ok".to_vec()),
+    ];
+    let mut v = Volume::default();
+    let mounted = v.mount_memory(&files);
+    assert_eq!(
+        mounted.join(","),
+        "app.mod,res,res/data.bin,res/win.txt",
+        "the browser's names are relative to the app's own directory"
+    );
+    assert_eq!(v.test("res/data.bin"), g::AEE_SUCCESS);
+    let f = v.open("res/data.bin", g::_OFM_READ).unwrap();
+    assert_eq!(v.read(&f, 64), b"blob");
+    assert_eq!(v.test("res"), g::AEE_SUCCESS, "the directory exists too");
+}
+
+/// A save the host kept earlier is mounted as a written entry: the app reads its progress, not
+/// the template the pack ships, and the export hands the save back rather than the reference copy.
+#[test]
+fn a_mounted_save_shadows_the_read_only_copy() {
+    let mut v = Volume::default();
+    v.mount_memory(&[("score.dat".to_string(), b"template".to_vec())]);
+    let mounted = v.mount_written(&[
+        ("score.dat".to_string(), b"progress".to_vec()),
+        ("res/save2".to_string(), b"two".to_vec()),
+    ]);
+    assert_eq!(mounted.join(","), "res/save2,score.dat");
+    let f = v.open("score.dat", g::_OFM_READ).unwrap();
+    assert_eq!(v.read(&f, 64), b"progress");
+    let exports = v.export_written();
+    assert!(
+        exports
+            .iter()
+            .any(|(name, bytes)| name == "score.dat" && bytes == b"progress"),
+        "the save exports as the app's own file: {exports:?}"
+    );
 }

@@ -17,6 +17,10 @@ fn call(rt: &mut Runtime, id: u32, this: u32, args: &[u32]) -> Result<u32, Error
 }
 
 fn create(rt: &mut Runtime, cls: u32) -> u32 {
+    if matches!(cls, jp::AEECLSID_KDDIPHONESYSTEM | jp::AEECLSID_KDDIPPP) {
+        // The carrier serves its own private classes; this is the flag `--carrier kddi` sets.
+        rt.device.kddi = true;
+    }
     let id = abi::method_of("IShell", "CreateInstance").unwrap();
     let shell = rt.shell;
     let slot = rt.cpu.mem.alloc(4, 4).unwrap();
@@ -182,15 +186,45 @@ fn the_phone_system_answers_only_what_a_host_can_know() {
         jp::KDDI_MANNERMODE_OFF
     );
 
-    // Identity, profile, battery, vibrator and volume are device records this host does not have;
-    // the header's own failure code for each is a refusal a pack can tell from a value.
+    // The handset type is `KDDI-` plus a maker and a model code no record here gives; the header's
+    // refusal is a code a pack can tell from a value. The subscriber token is the profile's own
+    // number, which the device item `0x58f1` answers too — one token, two doors.
     assert_eq!(
         call_name(&mut rt, "GetHandSetType", &[buf]),
         jp::KDDI_EFAILED
     );
     assert_eq!(
         call_name(&mut rt, "GetSubscriberID", &[buf]),
-        jp::KDDI_EFAILED
+        jp::KDDI_SUCCESS
+    );
+    let number = rt.device.subscriber_number.clone();
+    let mut got = vec![0u8; number.len() + 1];
+    for (i, byte) in got.iter_mut().enumerate() {
+        *byte = rt.cpu.mem.read_u8(buf + i as u32).unwrap();
+    }
+    assert_eq!(&got[..number.len()], number.as_bytes());
+    assert_eq!(got[number.len()], 0, "the header says it is terminated");
+    // The reference body answers a null destination with `KDDI_EBADPARAM`.
+    assert_eq!(
+        call_name(&mut rt, "GetSubscriberID", &[0]),
+        jp::KDDI_EBADPARAM
+    );
+    // The buffer is the header's `KDDI_SUBSCRIBERID_LENGTH + 1`; a longer entry is cut there.
+    rt.device.subscriber_number = "7".repeat(0x50);
+    let long = out_buffer(&mut rt, jp::KDDI_SUBSCRIBERID_LENGTH + 1);
+    assert_eq!(
+        call_name(&mut rt, "GetSubscriberID", &[long]),
+        jp::KDDI_SUCCESS
+    );
+    for i in 0..jp::KDDI_SUBSCRIBERID_LENGTH {
+        assert_eq!(rt.cpu.mem.read_u8(long + i).unwrap(), b'7');
+    }
+    assert_eq!(
+        rt.cpu
+            .mem
+            .read_u8(long + jp::KDDI_SUBSCRIBERID_LENGTH)
+            .unwrap(),
+        0
     );
     assert_eq!(
         call_name(&mut rt, "GetMyProfile", &[0, buf]),
@@ -412,4 +446,34 @@ fn the_unicode_sjis_extension_converts_both_ways_and_refuses_a_short_buffer() {
     // The i-mode slot has no mapping here; the header's failure answer is the input.
     let imode = abi::method_id(abi::UNICODESJIS_IFACE, abi::UNICODESJIS_IMODESJISTOSJIS);
     assert_eq!(call(&mut rt, imode, obj, &[0x1234]).unwrap(), 0x1234);
+}
+
+/// The au extension is the carrier's. With no carrier named, its classes fall to the normal
+/// unknown-class answer; `--carrier kddi` (or a sample directory that names it) sets
+/// `device.kddi`, and then both doors open.
+#[test]
+fn the_au_classes_are_served_only_under_the_carrier_that_owns_them() {
+    let mut rt = Runtime::new();
+    let create = abi::method_of("IShell", "CreateInstance").unwrap();
+    let shell = rt.shell;
+    let slot = rt.cpu.mem.alloc(4, 4).unwrap();
+
+    assert_eq!(
+        call(&mut rt, create, shell, &[jp::AEECLSID_KDDIPHONESYSTEM, slot]).unwrap(),
+        g::AEE_ECLASSNOTSUPPORT
+    );
+    assert_eq!(
+        call(&mut rt, create, shell, &[0x0104_6da0, slot]).unwrap(),
+        g::AEE_ECLASSNOTSUPPORT
+    );
+
+    rt.device.kddi = true;
+    assert_eq!(
+        call(&mut rt, create, shell, &[jp::AEECLSID_KDDIPHONESYSTEM, slot]).unwrap(),
+        g::AEE_SUCCESS
+    );
+    assert_eq!(
+        call(&mut rt, create, shell, &[0x0104_6da0, slot]).unwrap(),
+        g::AEE_SUCCESS
+    );
 }

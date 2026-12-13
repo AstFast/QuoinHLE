@@ -5,19 +5,15 @@ edition = "2021"
 description = "QuoinHLE — a high-level emulation (HLE) core for the BREW application runtime (classic 1.x–4.x, Brew MP)"
 license.workspace = true
 
-# One workspace, one target directory, one lock file. Everything a front end lives under
-# `platform/`: the libretro core is a member, not a second crate with its own build output,
-# while `platform/web` stays outside because Trunk builds it for wasm32 with its own lock file.
+# The core is the only package here. Every front end — the command line, the two windows, the
+# libretro core and the Web bundle — lives in the QuoinUI checkout, which builds against this
+# one by path. The vendored trees below keep their own manifests on purpose.
 [workspace]
 resolver = "2"
-members = ["platform/libretro"]
-exclude = ["platform/web", "third_party/rynarmic"]
+exclude = ["third_party/rynarmic", "third_party/smaf"]
 
-# The one place a workspace version is written. Members inherit it with
-# `version.workspace = true`, so one edit moves every crate together instead of
-# three literals that can drift apart; `build/Version.psm1` writes this line from
-# `VERSION` before a build. `platform/web` is outside this workspace and keeps its
-# own literal, which the same script updates.
+# The one place the core's version is written. QuoinUI's `build/Version.psm1` writes this line
+# from `VERSION` before a release build, so the product and the kernel cannot drift apart.
 #
 # The licence is written once for the same reason, and it has to stay `or-later`:
 # `cpal`, `winit`, `glutin` and the glyph crates are Apache-2.0 alone, which is
@@ -37,10 +33,11 @@ rynarmic = { path = "third_party/rynarmic/rynarmic", optional = true }
 # here on purpose: it has been "nine" for long enough that three more entries arrived without anyone
 # updating the sentence, which is exactly the kind of claim a reader trusts and a diff never checks.
 #
-# Some are behind a part of the *machine* rather than a part of the emulator — `cpal` and `rustysynth`
-# are the sound card, `eframe` and `rfd` are the window and its file dialog, and a headless run uses
-# none of them. Others serve the *guest's own data and code*, used by the emulator rather than by a
-# device the guest talks to: `flate2` inflates what a pack wraps its module in, `png`, `jpeg-decoder`
+# Some are behind a part of the *machine* rather than a part of the emulator — `rustysynth` is the
+# synthesizer, `rfd` is the consent dialog, and a headless run uses none of them. The sound *card*
+# is not here at all: the hosts in QuoinUI own cpal/WebAudio and pull frames from the mixer.
+# Others serve the *guest's own data and code*, used by the emulator rather than by a device the
+# guest talks to: `flate2` inflates what a pack wraps its module in, `png`, `jpeg-decoder`
 # and `gif` decode the pictures a pack carries (`gif` is the one with no delivered decoder behind it —
 # see `resource::gif` for what that costs and where the widening stops), `yaxpeax-arm` (with its
 # `yaxpeax-arch` trait
@@ -69,13 +66,6 @@ rynarmic = { path = "third_party/rynarmic/rynarmic", optional = true }
 # off by default, so the tree above still builds and tests without a C toolchain. The
 # dependency that only some builds have is exactly why the feature is explicit rather than
 # a second always-on decoder.
-
-# A stream to hand rendered frames to: WASAPI, CoreAudio and ALSA from one piece of code. What this
-# host has is a stream it renders rather than a file it opens, so the bottom of the audio stack wants
-# a callback to fill. On Windows it needs no feature flag and no C toolchain, which matters here —
-# this repository builds with mingw, and a C toolchain in the audio path would be one more thing that
-# can fail before a note is heard.
-cpal = { version = "0.18.2", optional = true }
 
 # A SoundFont MIDI synthesizer: pure Rust, and no dependencies of its own. The sample set holds many payloads
 # this host plays as `audio/mid` and not one waveform (both corpora, 827 packs; an earlier
@@ -131,18 +121,6 @@ symphonia = { version = "0.5.4", default-features = false, features = [
 # build never links it, and the GUI/CLI mark the FFmpeg backend unavailable when it is off.
 ffmpeg-next = { version = "9.0.0", optional = true }
 
-# The window, for `--window`: a screen and a keyboard for a person to play a run with. `eframe` is
-# egui's desktop backend, and the only one of the three that is not on the sound path.
-#
-# `default-features = false` is not tidiness — the defaults pull in the accessibility stack and the
-# wgpu path, which together are 404 packages against these 277, and `glow` (OpenGL) is the one that
-# still works on a machine with weak or virtualised drivers.
-eframe = { version = "0.31", optional = true, default-features = false, features = [
-    "default_fonts",
-    "glow",
-    "wayland",
-    "x11",
-] }
 # The deflate half of `IUnzipAStream`, and the gzip container a pack wraps its own module in. Pure
 # Rust (miniz_oxide) by default, so it adds no C toolchain to a build that already has to link with
 # mingw; a pack in the sample set ships its `program.bin` as a gzip stream, and
@@ -208,7 +186,13 @@ gif = "0.14.2"
 # Mobile dialects, including the Huffman body; the synthesis, voice decoding and the
 # timeline mapping to the MA player are ours. Kept separate from `smaf-player`, whose
 # output is GM-mapped MIDI and would lose the file's own voice selection.
-smaf = "0.1.4"
+#
+# A submodule (`third_party/smaf`) pinned at our fork of 0.1.4 with one addition: format
+# byte 3 (MA-7, 32 channels). Upstream rejects that track format before it can hand over a
+# single event, and crates.io has no newer release. The fork adds the reader and nothing
+# else, so the API is upstream's; the crate itself sits in the `smaf/` member directory,
+# which is how upstream's workspace lays it out.
+smaf = { path = "third_party/smaf/smaf" }
 
 # Outline rasterization for `--make-bbf`: a system TrueType/OpenType face becomes the bitmap
 # container BBF v2, which is the format the guest's own `IFont` bodies read. Both crates are pure
@@ -233,8 +217,8 @@ texture2ddecoder = "0.1.2"
 socket2 = "0.6"
 
 # The HTTP client a run reaches for when it is pointed at a local proxy (`--net-proxy`): the guest's
-# own requests are then really sent and the answer is handed back through `IWebResp`. Like `cpal` and
-# `eframe` this is something a *device* needs rather than something on the guest's execution path,
+# own requests are then really sent and the answer is handed back through `IWebResp`. Like the
+# sound card this is something a *device* needs rather than something on the guest's execution path,
 # and a run without `--net-proxy` never calls into it. A device feature, so it cannot build on
 # wasm32 and `net_stub.rs` refuses it.
 ureq = "3.4.2"
@@ -250,7 +234,7 @@ mlua = { version = "0.10", features = ["lua54", "vendored", "send"], optional = 
 rfd = { version = "0.15", optional = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
-# `platform/android/entry.rs` uses both to request media permissions through JNI.
+# `QuoinUI/android/entry.rs` uses both to request media permissions through JNI.
 android-activity = "0.6"
 jni = "0.22"
 
@@ -259,47 +243,28 @@ jni = "0.22"
 # and outside the guest path; the manager uses it to pick Chinese or English on first open.
 windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
 
-# The Web entry template in `platform/web/` needs these on wasm32. They are already in the lock
-# through eframe/web-sys; the desktop build does not compile them.
+# A browser host lives in QuoinUI; the kernel keeps only the switch the crypto stack needs.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wasm-bindgen = "0.2"
-wasm-bindgen-futures = "0.4"
-web-sys = { version = "0.3", features = ["HtmlCanvasElement", "Window", "Navigator", "Storage"] }
-# `platform/web/entry.rs` installs a panic hook before starting `WebRunner`.
-console_error_panic_hook = "0.1"
 # `getrandom` refuses wasm32-unknown-unknown unless its JS backend is selected. ring has the same
 # switch; without it `SystemRandom` is not a `SecureRandom` and rustls cannot compile.
 getrandom = { version = "0.2", features = ["js"] }
 ring = { version = "0.17", features = ["wasm32_unknown_unknown_js"] }
 rustls-pki-types = { version = "1.15", features = ["std", "web"] }
 
-[build-dependencies]
-# The icon is committed as SVG; the window PNG and Windows ICO are generated from it.
-image = { version = "0.25", default-features = false, features = ["png"] }
-
 [features]
-default = ["script", "ui", "device", "jit"]
-# Device backend: `Speaker::new` is wired to a sound card (WASAPI / CoreAudio /
-# ALSA through `cpal`). With this off, `Speaker::without_device` still works - a
-# host that drives the clock itself (libretro core, headless rendering,
-# `--dump-audio`) never needs that half, and keeping it would link a device stack
-# the core never calls. On by default because the desktop shell wants sound;
-# `--no-default-features` builds do not carry it.
-device = ["dep:cpal"]
+default = ["script", "jit"]
 # Execution backend: hands instruction execution to Rynarmic's block cache and
 # x64 JIT (see `src/cpu/jit.rs`). On by default for the desktop binary. The JIT
 # emits x86-64 code only, so a non-x86-64 build must disable default features
 # and name the ones it does want; `build.ps1 -NoJit` does that, and `--no-jit` at
 # runtime keeps the interpreter even in a build that has the backend.
-# `platform/libretro` and `platform/web` depend with `default-features = false`, so
-# they never pull this in and stay on the pure interpreter path.
+# `platform/libretro` depends with `default-features = false` and stays on the pure
+# interpreter path; `platform/web` names `jit` and `jit-wasm` for the WebAssembly backend.
 jit = ["dep:rynarmic"]
-# Desktop shell: `--window` and the game library screen. `eframe` is its only
-# extra dependency, and none of the emulation path needs it - a libretro core or
-# an embedded frontend built with `--no-default-features --features script`
-# links no UI toolkit. That boundary is what lets another frontend attach: the
-# core knows nothing about windows, and the window calls into the core.
-ui = ["dep:eframe"]
+# Web JIT: Rynarmic's WebAssembly backend. The crate never touches a browser API itself — a host
+# implements `quoin::wasm::WasmRuntime` and installs it with `Cpu::enable_wasm_jit` — so only the
+# wasm32 hosts enable this; desktop builds keep the x64 backend alone.
+jit-wasm = ["jit", "rynarmic/wasm-backend"]
 # Lua packages (`manifest.lua` + hooks) and the native consent dialog. Turning this off replaces
 # `src/script.rs` with `src/script_stub.rs` and drops `mlua`/`rfd` from the binary.
 script = ["dep:mlua", "dep:rfd"]
@@ -310,10 +275,17 @@ ffmpeg = ["dep:ffmpeg-next"]
 # it with `--enable-static --disable-shared`. It removes the runtime DLL dependency, at the
 # cost of needing git, make, nasm/yasm and a C toolchain at build time.
 ffmpeg-static = ["ffmpeg", "ffmpeg-next/build"]
+# Decode through vgmstream (`third_party/vgmstream`, release r2168). The C library is built into
+# this crate by `build.rs` with the same MinGW compiler the Rust GNU target already uses; no
+# runtime DLL and no CMake. The vendored build keeps the built-in G.722.1/G.719/ATRAC9 codecs and
+# leaves the external MP3/Vorbis/FFmpeg codecs out, because this tree already carries those.
+vgmstream = []
 
-[[bin]]
-name = "quoin"
-path = "src/main.rs"
+[build-dependencies]
+# vgmstream's C sources are compiled by the `cc` crate; `parallel` rides Cargo's jobserver so a
+# feature build uses the same job count as rustc instead of one core.
+cc = { version = "1.8", features = ["parallel"] }
+
 
 # Interpreter throughput on hand-written guest bytes - no pack, no HLE, no window,
 # so nothing here needs an external sample set. `harness = false` keeps it on the
@@ -361,7 +333,7 @@ codegen-units = 1
 [dev-dependencies]
 rcgen = { version = "0.14.10", default-features = false, features = ["ring", "pem"] }
 
-# A past attempt (2026-10-11): a `[lib] crate-type = ["rlib", "cdylib"]` section
+# A past attempt: a `[lib] crate-type = ["rlib", "cdylib"]` section
 # was tried here so this crate alone could emit a frontend-loadable dynamic
 # library. It does not link on the default windows-gnu toolchain:
 #

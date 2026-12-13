@@ -454,6 +454,14 @@ pub struct Hle {
     /// arena at frame rate — and since a bitmap's pixels now live inside its block, that walk is
     /// kilobytes a frame rather than a few dozen bytes.
     freed_objects: Vec<(u32, u32)>,
+    /// Guest spans the object arena must not hand out, as `(lo, hi)`.
+    ///
+    /// The module image lives inside the same address range the arena bumps through (a handset
+    /// links packs at 0x10000000, the arena starts at 0x04000000 and runs to the guest heap). Two
+    /// minutes into a bitmap-heavy run the cursor reached the image, and the next surface's pixels
+    /// were written over the two loader words below it — the module then read a null helper pointer
+    /// and faulted nowhere near the write. The loader reserves its span here when it maps one.
+    reserved: Vec<(u32, u32)>,
     heap_next: u32,
     /// Bytes handed out per block, by address: what `IHeap::Realloc` needs to copy a block it cannot
     /// grow in place. A bump arena can only move a block, so the copy is the whole of `realloc` here.
@@ -514,6 +522,7 @@ impl Hle {
             payloads: HashMap::new(),
             object_cursor: layout::OBJECT_BASE,
             freed_objects: Vec::new(),
+            reserved: Vec::new(),
             heap_next: 0,
             sizes: HashMap::new(),
             calls: Vec::new(),
@@ -539,8 +548,21 @@ impl Hle {
         Ok(addr)
     }
 
-    fn bump(mem: &mut Mem, cursor: &mut u32, len: u32) -> MResult<u32> {
-        let addr = (*cursor + 3) & !3;
+    fn bump(
+        mem: &mut Mem,
+        cursor: &mut u32,
+        len: u32,
+        reserved: &[(u32, u32)],
+    ) -> MResult<u32> {
+        let mut addr = (*cursor + 3) & !3;
+        // Step over a span the host has promised to someone else (the module image): an object
+        // written into that range is a surface painted over the pack's own code.
+        while let Some((_, hi)) = reserved
+            .iter()
+            .find(|(lo, hi)| addr < *hi && addr.saturating_add(len) > *lo)
+        {
+            addr = (*hi + 3) & !3;
+        }
         mem.map(addr, len);
         *cursor = addr + len;
         Ok(addr)
@@ -556,7 +578,7 @@ impl Hle {
             mem.map(addr, want);
             return Ok(addr);
         }
-        Self::bump(mem, &mut self.object_cursor, want)
+        Self::bump(mem, &mut self.object_cursor, want, &self.reserved)
     }
 
     /// The vtable for an interface index, built once and cached. Slot `n` holds the stub for
@@ -579,7 +601,7 @@ impl Hle {
                 .methods
                 .len(),
         };
-        let base = Self::bump(mem, &mut self.vtable_cursor, (slots * 4) as u32)?;
+        let base = Self::bump(mem, &mut self.vtable_cursor, (slots * 4) as u32, &[])?;
         for slot in 0..slots as u32 {
             let stub = Self::stub(mem, abi::method_id(index, slot))?;
             mem.write_u32(base + slot * 4, stub)?;
@@ -604,7 +626,7 @@ impl Hle {
     /// back out of the id, so the two ends cannot drift apart silently.
     pub fn vtable_ordered(&mut self, mem: &mut Mem, name: &str, order: &[u32]) -> MResult<u32> {
         let index = iface_index(name).ok_or(Fault::Unmapped { addr: 0 })?;
-        let base = Self::bump(mem, &mut self.vtable_cursor, (order.len() as u32) * 4)?;
+        let base = Self::bump(mem, &mut self.vtable_cursor, (order.len() as u32) * 4, &[])?;
         for (position, slot) in order.iter().enumerate() {
             let stub = Self::stub(mem, abi::method_id(index, *slot))?;
             mem.write_u32(base + 4 * position as u32, stub)?;
@@ -623,7 +645,7 @@ impl Hle {
             return Ok(self.helper_table);
         }
         let info = abi::struct_info(HELPER_STRUCT).ok_or(Fault::Unmapped { addr: 0 })?;
-        let base = Self::bump(mem, &mut self.vtable_cursor, info.size)?;
+        let base = Self::bump(mem, &mut self.vtable_cursor, info.size, &[])?;
         for field in info.fields {
             let stub = Self::stub(mem, helper_id(field.off))?;
             mem.write_u32(base + field.off, stub)?;
@@ -649,7 +671,7 @@ impl Hle {
     ) -> MResult<u32> {
         let vtable = self.vtable_named(mem, iface)?;
         let want = size.max(8);
-        let addr = Self::bump(mem, &mut self.object_cursor, want)?;
+        let addr = Self::bump(mem, &mut self.object_cursor, want, &self.reserved)?;
         mem.write_u32(addr, vtable)?;
         mem.write_u32(addr + refs_off, 1)?;
         for (off, val) in tail {
@@ -703,6 +725,12 @@ impl Hle {
             },
         );
         Ok(addr)
+    }
+
+    /// Keep the object arena out of `lo..hi`: the module image and the words the loader wrote below
+    /// it. The arena skips the span instead of allocating through it.
+    pub fn reserve_span(&mut self, lo: u32, hi: u32) {
+        self.reserved.push((lo, hi));
     }
 
     pub fn object(&self, addr: u32) -> Option<&Object> {

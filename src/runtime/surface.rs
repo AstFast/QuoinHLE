@@ -36,7 +36,22 @@ impl Runtime {
         for y in 0..img.height {
             for x in 0..img.width {
                 let (r, g, b) = img.rgb(x, y);
-                let at = dst.px + (y as i32 * dst.pitch) as u32 + x as u32 * u32::from(depth) / 8;
+                // The offset is computed in 64 bits on purpose: `y * pitch` for a picture the size
+                // cap still accepts (a wide strip, or a tall one) passes i32 and wraps when cast
+                // back, and a wrapped destination lands anywhere in the guest map — it used to
+                // overwrite the two loader words below the module image and take the run with it
+                // two minutes later, with a fault nowhere near the write.
+                let offset = i64::from(y as u32) * i64::from(dst.pitch)
+                           + i64::from(x as u32 * u32::from(depth) / 8);
+                let at = u32::try_from(i64::from(dst.px) + offset).map_err(|_| {
+                    HleError::Unsupported {
+                        what: format!(
+                            "a {}x{} picture laid out past the bitmap it was given (px={:#x}, \
+                             pitch={}, depth={depth})",
+                            img.width, img.height, dst.px, dst.pitch
+                        ),
+                    }
+                })?;
                 if depth == 32 {
                     self.cpu
                         .mem
@@ -225,6 +240,11 @@ impl Runtime {
             label: label.to_string(),
             this,
         };
+        // A handset's GL window and its display are one surface, so a GL frame is already behind
+        // whatever `IDisplay` draws next. This host keeps them apart until the copy is asked for,
+        // and this is the ask: everything GL drew lands before the 2D call that follows it, which
+        // is what lets a pack paint its GL frame and then its text on top of it.
+        self.egl.flush_pending(&mut self.cpu.mem, &mut self.display)?;
         match name {
             // `AECHAR IDisplay_GetSymbol(IDisplay *po, AEESymbol sym, AEEFont fnt)` returns "the AECHAR value
             // corresponding to the specified symbol value", and its Comments name the answer
@@ -565,6 +585,7 @@ impl Runtime {
             label: label.to_string(),
             this,
         };
+        self.egl.flush_pending(&mut self.cpu.mem, &mut self.display)?;
         match name {
             "QueryInterface" => {
                 let [iid, ppv] = self.args()?;
@@ -1232,6 +1253,9 @@ impl Runtime {
         // the app is entitled to change — so read it back before answering, rather than drawing with the
         // size and buffer this host picked when it created the object.
         self.display.sync_bitmap(&self.cpu.mem, this)?;
+        // Same order as `idisplay`: a GL frame drawn into the screen is already there when a 2D blit
+        // reaches it.
+        self.egl.flush_pending(&mut self.cpu.mem, &mut self.display)?;
         match name {
             "QueryInterface" => {
                 // `IBitmap` inherits `IQI`, unlike `IShell` — and its `IId` is the same number as

@@ -1,10 +1,10 @@
-//! Host settings a mobile or web entry installs before the manager starts.
+//! Host settings an entry installs before it opens its window.
 //!
 //! Desktop builds leave these unset: [`crate::library::program_data_dir`] falls back to
 //! `QUOIN_DATA_DIR` and then `data/` beside the executable, the language comes from the OS or the
 //! environment, and the CJK font comes from the desktop font paths. A mobile bundle has no
 //! `current_exe` layout it can rely on, so its entry calls [`set_data_dir`] (and usually
-//! [`set_ui_lang`] and [`set_font_file`]) before `manager::run`.
+//! [`set_ui_lang`] and [`set_font_file`]) before it starts a run.
 //!
 //! Each setter keeps the first value. An entry that has already chosen a directory must not have it
 //! replaced by a later library call.
@@ -13,8 +13,6 @@ pub mod console;
 pub mod data;
 pub mod fonts;
 pub mod lang;
-#[cfg(target_arch = "wasm32")]
-pub mod wasm;
 pub mod window;
 
 use std::path::{Path, PathBuf};
@@ -45,7 +43,7 @@ pub fn ui_lang() -> Option<&'static str> {
 }
 
 /// Set the CJK font file the interface should load. Later calls replace an earlier choice, which
-/// is what the manager's font page needs; mobile entries call it once before `manager::run`.
+/// is what a font page needs; an entry calls it once before it starts a run.
 pub fn set_font_file(path: &str) {
     if let Ok(mut slot) = FONT_FILE.lock() {
         *slot = Some(path.to_owned());

@@ -26,6 +26,8 @@
 //! construction, the opposite of what a block cache assumes.
 
 use rynarmic::memory::{AccessFault, AccessKind, FastWindow, Memory, MAX_WINDOWS};
+#[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+use rynarmic::backend::wasm::{WasmLayout, WasmRuntime, WasmStop, WasmWindow};
 use rynarmic::{Cpsr, Cpu as Core, ExceptionKind};
 
 use super::backend::Backend;
@@ -144,6 +146,52 @@ fn publish_windows(mem: &Mem) -> [Option<FastWindow>; MAX_WINDOWS] {
     out
 }
 
+/// Publish the mapped spans as a **shared-memory** WebAssembly layout.
+///
+/// The host imports the module's own linear memory into the emitted module (the only memory a
+/// wasm32 host can share), so every offset here is an absolute address in that memory:
+///
+/// - a window's `host_offset` is the span's page pointer, exactly the bytes `Mem` holds — compiled
+///   loads and stores are the guest's own accesses, with nothing to copy in or out;
+/// - the state area is a kernel-owned box at a stable address; the runner reads and writes it
+///   through `MemoryWords`, never through a slice from address zero.
+///
+/// Watchpointed spans are left out: their accesses must reach the Rust callback, so the emitter
+/// side-exits on them and the interpreter serves the instruction.
+#[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+fn publish_wasm_layout(mem: &Mem, state_offset: u32) -> WasmLayout {
+    let mut windows = [None; MAX_WINDOWS];
+    for (slot, &(base, page, pages)) in mem.fast_spans().iter().enumerate() {
+        let len = pages * PAGE_SIZE;
+        let watched = mem
+            .watch
+            .iter()
+            .any(|&(start, wlen)| start < base + (len as u32) && base < start + wlen);
+        if watched {
+            continue;
+        }
+        let Some(ptr) = mem.page_ptr(page) else {
+            continue;
+        };
+        windows[slot] = Some(WasmWindow {
+            guest_base: base,
+            len: len as u32,
+            host_offset: ptr as u32,
+            writable: true,
+        });
+    }
+    WasmLayout {
+        windows,
+        state_offset,
+        // Rynarmic reserves 256 bytes of scratch behind the state area for the side-exit record.
+        scratch_offset: state_offset + 256,
+        // The import is matched against the module's own memory, whose declared initial already
+        // covers every offset here; leaving the maximum open matches any host memory.
+        min_pages: 1,
+        max_pages: None,
+    }
+}
+
 impl Bridge {
     fn mem(&mut self) -> &mut Mem {
         // SAFETY: the pointer is set to `&mut Cpu::mem` by `Cpu::run_jit` before each entry into
@@ -251,14 +299,47 @@ pub struct Jit {
     /// window count is truncated — and it decides whether each access on the stack is inlined
     /// (0.79 ns/instruction) or goes back into a Rust callback (1.88 ns/instruction).
     windows: usize,
+    /// The WebAssembly backend's host half, when a host installed one. `None` on every platform
+    /// that never calls [`Cpu::enable_wasm_jit`] — which is every platform but the browser.
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    wasm: Option<WasmHost>,
 }
+
+/// What the kernel keeps on its side of the WebAssembly backend.
+#[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+struct WasmHost {
+    /// `ArmState` plus the side-exit scratch slots, at a stable address. The emitted modules
+    /// address it by its absolute offset in the shared linear memory, and the runner moves the
+    /// state through `MemoryWords`, so this box must outlive every region.
+    state: Box<WasmState>,
+    /// The layout the installed backend is compiled against. Kept so a generation change can hand
+    /// the backend the new windows, and a trap can uninstall it without re-planning.
+    layout: WasmLayout,
+}
+
+/// The state area the modules and the runner share.
+///
+/// Page-aligned because the emitted code stores words here with plain `i32.store`s; ArmState and
+/// the 256-byte scratch reserve are both far smaller than the page.
+#[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+#[repr(C, align(4096))]
+struct WasmState([u8; 4096]);
+
+/// How many new regions one turn may build.
+///
+/// A region is a whole module: compiling and instantiating one in a browser costs milliseconds,
+/// not the microseconds `dynasm` spends per x64 block. The turn therefore ends after a few, and
+/// the interpreter carries the guest until the next turn adds more — the same trade
+/// `COMPILE_BUDGET_PER_TURN` makes on the desktop, with a size the browser can afford.
+#[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+const WASM_REGIONS_PER_TURN: u32 = 16;
 
 // Move safety: `Bridge::mem` is set only in `run_jit` and read only during
 // `run_cached_counted`; the pointer can go stale when `Cpu` is moved, but every entry into the
 // backend rebinds it and it is never dereferenced while stale. `Bridge::slot` points at the
 // backend's own `ArmState::fault` and is rebound by Rynarmic before each execution, for the same
 // reason.
-// `Cpu` as a whole is moved into the worker thread (`thread::spawn` in `manager.rs`), and only that
+// `Cpu` as a whole is moved into the session worker thread (`thread::spawn` in `session.rs`), and only that
 // thread touches it afterwards.
 unsafe impl Send for Jit {}
 
@@ -291,7 +372,102 @@ impl Jit {
             last_pc: 0,
             window_gen: u64::MAX,
             windows: 0,
+            #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+            wasm: None,
         }
+    }
+
+    /// Build the backend with a WebAssembly runtime installed: the browser's path.
+    ///
+    /// The runtime owns the region memory and the kernel seeds it from `Mem` around every call; a
+    /// window-generation change republishes the layout, which drops the regions whose offsets are
+    /// baked in, and keeps the same runtime.
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    fn with_wasm(factory: fn() -> Box<dyn WasmRuntime>, mem: &Mem) -> Self {
+        let mut jit = Self::new();
+        let state = Box::new(WasmState([0u8; 4096]));
+        let layout = publish_wasm_layout(mem, state.0.as_ptr() as u32);
+        jit.core.set_wasm_runtime(Some((factory)()), layout);
+        // A shared-memory host has no per-region RAM — a region is compiled code only — so the
+        // cache is sized for the working set: every eviction costs a synchronous module compile in
+        // the worker, and that compile is what delays the next frame (and its audio pull).
+        if let Some(backend) = jit.core.wasm_backend_mut() {
+            backend.set_cache_limits(512, 256);
+        }
+        // The windows were just published into the layout; the next entry must not republish and
+        // throw away the regions for no reason.
+        jit.window_gen = mem.window_generation();
+        jit.wasm = Some(WasmHost { state, layout });
+        jit
+    }
+
+    /// Drive one slice through the WebAssembly backend, falling back to one interpreted instruction
+    /// per side exit. Returns the instructions the modules retired (the interpreted side-exit
+    /// instructions have already charged `cpu.steps` themselves) and a terminal stop, if any.
+    ///
+    /// The host is a shared-memory one: the emitted modules import the machine's own linear memory
+    /// and the published windows point straight at `Mem`'s pages, so there is nothing to seed or
+    /// flush — the guest's writes are the modules' writes.
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    fn run_wasm_slice(&mut self, cpu: &mut Cpu, budget: u64) -> (u64, Option<Stop>) {
+        // `done` is what the modules retired (the caller adds it to `steps`); `spent` also counts
+        // the instructions interpreted on side exits, so a guest that lives on side exits cannot
+        // run past the slice and starve the cancel checkpoint.
+        let mut done = 0u64;
+        let mut spent = 0u64;
+        while spent < budget {
+            {
+                let core = &mut self.core;
+                core.state.set_pc(cpu.pc);
+                core.state.cpsr = Cpsr::from_bits(cpu.cpsr);
+                core.state.r[..REGS].copy_from_slice(&cpu.r);
+            }
+            let run = self.core.run_wasm(budget - spent);
+            {
+                let core = &self.core;
+                cpu.r.copy_from_slice(&core.state.r[..REGS]);
+                cpu.pc = core.state.pc();
+                cpu.cpsr = core.state.cpsr.bits();
+            }
+            self.last_pc = cpu.pc;
+            done = done.saturating_add(run.executed);
+            spent = spent.saturating_add(run.executed);
+            match run.stop {
+                WasmStop::Budget | WasmStop::CompileBudget => {
+                    if run.executed == 0 {
+                        break;
+                    }
+                }
+                WasmStop::SideExit(_) => {
+                    // The record leaves the guest on the access's instruction with the state it had
+                    // before the instruction; interpreting that one instruction reproduces the
+                    // handler's effect (a device access, a watchpoint record) or the exact partial
+                    // effects of a faulting multi-register transfer.
+                    spent = spent.saturating_add(1);
+                    match cpu.run_interpreter(1) {
+                        Stop::Budget { .. } => {}
+                        other => return (done, Some(other)),
+                    }
+                }
+                WasmStop::Raised(kind) => return (done, Some(stop_from_exception(cpu, kind))),
+                WasmStop::Exception => {
+                    return (done, run.exception.map(|kind| stop_from_exception(cpu, kind)));
+                }
+                WasmStop::EngineTrap | WasmStop::NotInstalled => {
+                    // The engine refused or trapped: hand the rest of the turn to the interpreter
+                    // and leave the wasm backend uninstalled from here on.
+                    let layout = self.wasm.as_ref().map_or_else(WasmLayout::default, |h| h.layout);
+                    self.core.set_wasm_runtime(None, layout);
+                    self.wasm = None;
+                    let stop = cpu.run_interpreter(budget - spent);
+                    return match stop {
+                        Stop::Budget { .. } => (done, None),
+                        other => (done, Some(other)),
+                    };
+                }
+            }
+        }
+        (done, None)
     }
 }
 
@@ -307,6 +483,18 @@ impl Cpu {
         if !self.jit_enabled() {
             self.backend = Some(Box::new(Jit::new()));
         }
+    }
+
+    /// Install the WebAssembly backend with a host-supplied engine, replacing whatever backend was
+    /// installed. Call [`Cpu::enable_jit`] first if the machine must keep its warm block cache;
+    /// this constructs a fresh backend because the runtime is a function of the current memory map.
+    ///
+    /// The host's engine (`factory`) names its own linear memory — in the browser that is the
+    /// module's own memory — and the kernel publishes [`crate::Mem`]'s mapped spans as the windows
+    /// the emitted code may inline. Anything outside them side-exits and is interpreted.
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    pub fn enable_wasm_jit(&mut self, factory: fn() -> Box<dyn crate::wasm::WasmRuntime>) {
+        self.backend = Some(Box::new(Jit::with_wasm(factory, &self.mem)));
     }
 
     /// Turn the translating backend off (back to the plain interpreter), for same-machine A/B.
@@ -344,6 +532,82 @@ impl Jit {
     }
 }
 
+/// Turn the exception a translating backend raised into the `Stop` the interpreter would return.
+///
+/// Both paths share this: the x64 backend answers `run_cached_counted` with an `ExceptionKind`, the
+/// WebAssembly backend reports the same kinds through `WasmStop::Raised`/`Exception`, and the HLE
+/// contract (`pc` past the stub, `at` on the `SVC`, return through `LR`) is the same either way.
+fn stop_from_exception(cpu: &mut Cpu, kind: ExceptionKind) -> Stop {
+    let thumb = cpu.cpsr & (1 << 5) != 0;
+    match kind {
+        ExceptionKind::SoftwareInterrupt(id) => {
+            // Point for point with the interpreter's `supervisor()`: the stub was called by
+            // `BLX`/`BX`, so it **returns from LR like a function** (bit0 carries the interwork
+            // state) instead of resuming after the `SVC` — which would be the next stub.
+            let at = cpu.pc;
+            cpu.hle_calls += 1;
+            let lr = cpu.r[14];
+            cpu.branch_to(lr, true);
+            if debug_on() {
+                eprintln!(
+                    "JIT HLE id={id:#x} at={at:#010x} lr={lr:#010x} -> pc={:#010x} steps={}",
+                    cpu.pc, cpu.steps
+                );
+            }
+            Stop::Hle { id, at }
+        }
+        // When the page HALT lives on is unmapped, the fetch fails — and that failure is the halt
+        // signal.
+        ExceptionKind::AccessFault { addr, kind }
+            if addr == crate::layout::HALT && kind == AccessKind::Fetch =>
+        {
+            Stop::Halted {
+                addr: crate::layout::HALT,
+            }
+        }
+        ExceptionKind::AccessFault { addr, kind } => {
+            let pc = cpu.pc;
+            Stop::Fault(CpuFault {
+                pc,
+                thumb,
+                kind: match kind {
+                    AccessKind::Fetch => FaultKind::UnmappedFetch { addr },
+                    _ => FaultKind::Data {
+                        addr,
+                        reason: MemFault::Unmapped { addr },
+                    },
+                },
+            })
+        }
+        ExceptionKind::UndefinedInstruction(word) => {
+            let pc = cpu.pc;
+            Stop::Fault(CpuFault {
+                pc,
+                thumb,
+                kind: FaultKind::Illegal { word },
+            })
+        }
+        ExceptionKind::Breakpoint(_) if cpu.pc == crate::layout::HALT => {
+            Stop::Halted { addr: cpu.pc }
+        }
+        other => {
+            let pc = cpu.pc;
+            Stop::Fault(CpuFault {
+                pc,
+                thumb,
+                kind: FaultKind::Unimplemented {
+                    group: match other {
+                        ExceptionKind::UnsupportedInstruction(_) => "rynarmic decode",
+                        ExceptionKind::Breakpoint(_) => "breakpoint",
+                        _ => "rynarmic",
+                    },
+                    word: 0,
+                },
+            })
+        }
+    }
+}
+
 impl Backend for Jit {
     fn as_any(&self) -> &dyn std::any::Any {
         self
@@ -361,6 +625,14 @@ impl Backend for Jit {
         // The halt trap: confirmed on every entry (loading remaps pages), one read and a compare.
         self.install_halt_trap(cpu);
 
+        // A region is a whole module compile, which a browser pays for in milliseconds; the turn
+        // therefore builds at most a few and lets the interpreter carry the guest until the next
+        // one. The desktop quota (`COMPILE_BUDGET_PER_TURN`) is unrelated to this backend.
+        #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+        if self.wasm.is_some() {
+            self.core.set_compile_budget(Some(WASM_REGIONS_PER_TURN));
+        }
+
         // The window set is republished only when the invalidation generation changes; mapping the
         // heap across a new page does not advance it (see `Mem::window_generation`), so once this is
         // set up a long run never invalidates the cache again. On the first entry `window_gen` is
@@ -377,6 +649,16 @@ impl Backend for Jit {
             self.windows = published.iter().filter(|w| w.is_some()).count();
             self.core.memory.windows = published;
             self.window_gen = gen;
+            // A WebAssembly region bakes the same span bases in, so its layout is rebased as a
+            // whole too; the state area stays where it is, only the windows move.
+            #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+            if let Some(host) = self.wasm.as_mut() {
+                let layout = publish_wasm_layout(&cpu.mem, host.state.0.as_ptr() as u32);
+                host.layout = layout;
+                if let Some(backend) = self.core.wasm_backend_mut() {
+                    backend.set_layout(layout);
+                }
+            }
         }
 
         // The memory pointer is rebound on every call: `Mem` is owned by `Runtime`, so its address
@@ -419,6 +701,26 @@ impl Backend for Jit {
                 slice = slice.min(n);
             }
 
+            #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+            if self.wasm.is_some() {
+                let (executed, stop) = self.run_wasm_slice(cpu, slice);
+                cpu.steps = cpu.steps.saturating_add(executed);
+                if let Some(stop) = stop {
+                    return stop;
+                }
+                // No progress and no stop cannot be answered again: end the turn rather than spin.
+                if executed == 0 {
+                    return Stop::Budget { steps: cpu.steps };
+                }
+                if debug_on() {
+                    eprintln!("WASM slice end pc={:#010x} steps={}", cpu.pc, cpu.steps);
+                }
+                if cpu.pc == crate::layout::HALT {
+                    return Stop::Halted { addr: cpu.pc };
+                }
+                continue;
+            }
+
             // Enter the backend, run one slice, take the state back. `core` borrows this `Jit`; the
             // machine state it reads and writes is `cpu`'s, a different object.
             let (executed, result) = {
@@ -437,7 +739,6 @@ impl Backend for Jit {
             };
             cpu.steps = cpu.steps.saturating_add(executed);
 
-            let thumb = cpu.cpsr & (1 << 5) != 0;
             match result {
                 Ok(()) => {
                     if debug_on() {
@@ -447,71 +748,7 @@ impl Backend for Jit {
                         return Stop::Halted { addr: cpu.pc };
                     }
                 }
-                Err(ExceptionKind::SoftwareInterrupt(id)) => {
-                    // Point for point with the interpreter's `supervisor()`: the stub was called by
-                    // `BLX`/`BX`, so it **returns from LR like a function** (bit0 carries the interwork
-                    // state) instead of resuming after the `SVC` — which would be the next stub.
-                    let at = cpu.pc;
-                    cpu.hle_calls += 1;
-                    let lr = cpu.r[14];
-                    cpu.branch_to(lr, true);
-                    if debug_on() {
-                        eprintln!(
-                            "JIT HLE id={id:#x} at={at:#010x} lr={lr:#010x} -> pc={:#010x} steps={}",
-                            cpu.pc, cpu.steps
-                        );
-                    }
-                    return Stop::Hle { id, at };
-                }
-                // When the page HALT lives on is unmapped, the fetch fails — and that failure is the
-                // halt signal.
-                Err(ExceptionKind::AccessFault { addr, kind })
-                    if addr == crate::layout::HALT && kind == AccessKind::Fetch =>
-                {
-                    return Stop::Halted {
-                        addr: crate::layout::HALT,
-                    };
-                }
-                Err(ExceptionKind::AccessFault { addr, kind }) => {
-                    let pc = cpu.pc;
-                    return Stop::Fault(CpuFault {
-                        pc,
-                        thumb,
-                        kind: match kind {
-                            AccessKind::Fetch => FaultKind::UnmappedFetch { addr },
-                            _ => FaultKind::Data {
-                                addr,
-                                reason: MemFault::Unmapped { addr },
-                            },
-                        },
-                    });
-                }
-                Err(ExceptionKind::UndefinedInstruction(word)) => {
-                    let pc = cpu.pc;
-                    return Stop::Fault(CpuFault {
-                        pc,
-                        thumb,
-                        kind: FaultKind::Illegal { word },
-                    });
-                }
-                Err(ExceptionKind::Breakpoint(_)) if cpu.pc == crate::layout::HALT => {
-                    return Stop::Halted { addr: cpu.pc };
-                }
-                Err(other) => {
-                    let pc = cpu.pc;
-                    return Stop::Fault(CpuFault {
-                        pc,
-                        thumb,
-                        kind: FaultKind::Unimplemented {
-                            group: match other {
-                                ExceptionKind::UnsupportedInstruction(_) => "rynarmic decode",
-                                ExceptionKind::Breakpoint(_) => "breakpoint",
-                                _ => "rynarmic",
-                            },
-                            word: 0,
-                        },
-                    });
-                }
+                Err(kind) => return stop_from_exception(cpu, kind),
             }
         }
     }

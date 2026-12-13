@@ -82,6 +82,9 @@ mod media;
 mod networking;
 mod shell;
 mod surface;
+pub mod wifi;
+
+use wifi::{NoRadio, RadioHost, WifiOptions};
 
 /// Guest instructions one host→guest call may retire before it is reported as not returning. A
 /// runaway loop then costs a bounded amount of time and still leaves a trace to read; a reference
@@ -1496,7 +1499,87 @@ pub(crate) mod sensor_request {
     }
 }
 
+/// The media classes a handset advertised, which this host does not build — and why.
+///
+/// The reason is part of the answer rather than a comment, because `ENOTSUP` for AMR is not the same
+/// kind of absence as `ENOTSUP` for SAF. AMR is a published codec this host has no reference vectors
+/// for: a decoder written against the spec would be a decoder nothing could check, which is a
+/// different thing from not having written it. SAF/HVS/PMD are formats whose description this host has
+/// never seen. MPEG4 is a frame pipeline it does not have. And the two MIDI-out classes are in the
+/// headers with no method list at all.
+///
+/// What makes the list worth writing down is the census behind it: every class here is **declared** by
+/// some pack — `audio/amr` appears in 24 modules, all of them system apps' MIME tables — and **no pack
+/// in the corpus ships a byte of that format**. So a decoder would have nothing to run against even if
+/// it were written. A run that asks anyway now hears which of those two reasons applies.
+pub(crate) const UNSERVED_MEDIA: &[(u32, &str, &str)] = &[
+    (
+        g::AEECLSID_MEDIAPCM,
+        "MEDIAPCM",
+        "raw PCM; every WAV in the corpus names itself audio/adpcm and is decoded through MEDIAADPCM",
+    ),
+    (
+        g::AEECLSID_MEDIAAMR,
+        "MEDIAAMR",
+        "no AMR reference vectors were available, so a decoder could not be checked against one",
+    ),
+    (
+        g::AEECLSID_MEDIAAMRWB,
+        "MEDIAAMRWB",
+        "the wideband half of the same codec, with the same missing reference vectors",
+    ),
+    (
+        g::AEECLSID_MEDIASAF,
+        "MEDIASAF",
+        "SAF is described in no document this host has",
+    ),
+    (
+        g::AEECLSID_MEDIAHVS,
+        "MEDIAHVS",
+        "HVS is described in no document this host has",
+    ),
+    (
+        g::AEECLSID_MEDIAPMD,
+        "MEDIAPMD",
+        "PMD is a video container with no published description and no frame pipeline here",
+    ),
+    (
+        g::AEECLSID_MEDIAMPEG4,
+        "MEDIAMPEG4",
+        "MPEG-4 video: this host has no frame pipeline to hand decoded pictures to",
+    ),
+    (
+        g::AEECLSID_MEDIAMIDIOUTMSG,
+        "MEDIAMIDIOUTMSG",
+        "the MIDI-out interface is declared in the headers with no method list",
+    ),
+    (
+        g::AEECLSID_MEDIAMIDIOUTQCP,
+        "MEDIAMIDIOUTQCP",
+        "the QCP half of the same MIDI-out interface, with the same missing method list",
+    ),
+];
+
 pub(crate) const HOST_SERVICES: &[(&str, u32)] = &[
+    // Wi-Fi: the configuration store, plus the options object its own interface is edited through.
+    // A machine with no manager answers the "no radio" shape rather than refusing the class, which is
+    // what lets a pack's wireless screen exist instead of failing at its first call.
+    ("IWIFI", g::AEECLSID_WIFI),
+    ("IWIFI", g::AEECLSID_WIFI_313),
+    ("IWIFIOpts", g::AEECLSID_WIFI_OPTS),
+    // Bluetooth's manager: the radio state and the local settings a title asks for first. The
+    // command channel and profiles are separate classes and come later.
+    ("IBTMgr", g::AEECLSID_BTMgr),
+    // The command channel: `IBT_GetRadioState` and `IBT_GetLocalInfo` are answered from the host,
+    // the setters refuse, and `GetObject` (the device database) is not served yet.
+    ("IBT", g::AEECLSID_BT),
+    // The 2.x/3.1.2 set. The classes shipped on the handsets of that era; the interfaces are
+    // served with honest refusals until a transport is wired for them.
+    ("IBTSIOPort", g::AEECLSID_BTSIOPORT),
+    ("IBTSDP", g::AEECLSID_BTSDP),
+    ("IBTAG", g::AEECLSID_BTAG),
+    // Brew MP's class factory: the modern way to reach the manager, the radio and the discoverer.
+    ("IBTClassFactory", g::AEECLSID_BTClassFactory),
     ("IFileMgr", g::AEECLSID_FILEMGR),
     // The 3.1.3 spelling of the same class: `AEECLSID_FILEMGR.bid` names it as a second id for
     // `IFileMgr` (deprecated, but still asked for first). A pack that probes it and falls back on
@@ -1532,6 +1615,13 @@ pub(crate) const HOST_SERVICES: &[(&str, u32)] = &[
     // `gAEEJPEGClasses` registers it under its own id (`0x01026e22`, one above the BMP decoder's).
     ("IImageDecoder", g::AEECLSID_JPEGDECODER),
     ("IForceFeed", g::AEECLSID_JPEGDECODER),
+    // The PNG decoder is the third id in the delivered decoder family (`gAEEImageDecoders` names
+    // BMP, JPEG and PNG in that order). The picture itself is decoded by `resource::image`, which
+    // sniffs the bytes, so the class here is the same two faces over the same feed: no second
+    // decoder with a different answer. A pack holding this class no longer has to be refused
+    // merely because only the BMP and JPEG ids were registered.
+    ("IImageDecoder", g::AEECLSID_PNGDECODER),
+    ("IForceFeed", g::AEECLSID_PNGDECODER),
     // The sprite engine, `AEECLSID_SPRITE` (the header `CONTROL` family). It holds buffers and
     // a destination, so unlike the text-only services it needs per-object
     // state, and its destination is a bitmap it keeps a reference on.
@@ -1658,14 +1748,29 @@ pub(crate) const HOST_SERVICES: &[(&str, u32)] = &[
     // QCELP/EVRC media controller. It shares the `IMedia` record with MIDI; the speaker decides
     // whether these bytes decode (QCELP13) or are reported unsupported (EVRC/unknown).
     ("IMedia", g::AEECLSID_MEDIAQCP),
+    // IMA-ADPCM: the WAV/ADPCM player under the class its own entry in the format table names.
+    // The host has decoded RIFF/WAVE and its ADPCM payloads since Symphonia arrived; the class was
+    // the missing half, and `audio/wav` had no handler row at all, so a pack that detected a WAV
+    // and asked who plays it got zero for a format this host can play.
+    ("IMedia", g::AEECLSID_MEDIAADPCM),
     // Raw AAC/ADTS, decoded by Symphonia. MP4-carried AAC would need its own container class.
     ("IMedia", g::AEECLSID_MEDIAAAC),
     // Yamaha SMAF/MMF: the MA-3/MA-5 FM ringtone format. The decoder is the in-tree Rust port,
     // so the class is served on every target the host builds for.
     ("IMedia", g::AEECLSID_MEDIAMMF),
+    // iMelody: the ringtone text format the 3.1.2 and 4.0.2 headers both declare, with no
+    // dedicated interface (`IMedia`'s generic body is the whole class). Served because a pack that
+    // gets `ECLASSNOTSUPPORT` here stores the null and walks it — the same shape as the MIDI and MP3
+    // rows above — and because the format is a text grammar this host can read without a codec.
+    ("IMedia", g::AEECLSID_MEDIAIMELODY),
+    // DLS: a bank, not a player. `AEECLSID_MEDIADLS` is created and `IDLS::Load`ed by a pack, then
+    // linked to the media objects that should play through it (`AEEMediaDLS.h`: "the relationship
+    // between IDLS and IMedia is many to many"). Its own interface is `IDLS`, so the object is filed
+    // under that name — nothing here is an `IMedia`.
+    ("IDLS", g::AEECLSID_MEDIADLS),
     // Yamaha SPF, the Carrier extension's third media face. `IMediaMA3.dll` registers `audio/spf`
     // against this id and builds it with the same 14-slot `IMedia` body as the MIDI and MMF rows,
-    // changing only a format flag (`BREW_JP_ABI.md` §6.1) — so this is the same real player the
+    // changing only a format flag (the KDDI ABI note) — so this is the same real player the
     // `AEECLSID_MEDIAMMF` row is, not a success stub answering a capability probe. The J2B runtime
     // (`com.nttdocomo.ui.MediaSound`) creates this id first and hands the bytes over through
     // `SetMediaParm(MM_PARM_MEDIA_DATA, ...)`, which is the door the `Player` record already backs.
@@ -1846,6 +1951,31 @@ pub(crate) const HOST_SERVICES: &[(&str, u32)] = &[
     ("IFont", g::KDDI_FONT_FIXED24X24B),
     ("IFont", g::KDDI_FONT_FIXED32X32),
     ("IFont", g::KDDI_FONT_FIXED32X32B),
+    // `AEECLSID_BREWFONTS` .. `AEECLSID_BREWFONTS_LAST`: eleven class ids a pack creates to get an
+    // `IFont`, and the one family this host refused before `devil4` asked for it.
+    //
+    // **The sizes are inferred, not measured.** The shipped SDK names the two ends of the range and
+    // nothing else — `AEECLSID_BREWFONTS 0x0100a000`, `_LAST 0x0100a00a` — and no document in it says
+    // which of the eleven is which height, so each is answered with the normal face. What matters
+    // for a pack like `devil4` is not matching its handset's point size but that the object it
+    // *measures* with and the object it *draws* with are the same one: with the class refused it kept
+    // its own assumed advance, laid 13 glyphs into a 68-pixel box, and lost the right edge at every
+    // font size the host could be told to rasterize (`16`, `12`, `10`, `8`).
+    //
+    // If a real size table turns up — a firmware's OEM module table is where it would be — the
+    // change belongs in this block and in the `FONT_FACES` rows below, which is the pair that
+    // decides both the object's identity and the face behind it.
+    ("IFont", g::AEECLSID_BREWFONTS),
+    ("IFont", g::AEECLSID_BREWFONTS + 1),
+    ("IFont", g::AEECLSID_BREWFONTS + 2),
+    ("IFont", g::AEECLSID_BREWFONTS + 3),
+    ("IFont", g::AEECLSID_BREWFONTS + 4),
+    ("IFont", g::AEECLSID_BREWFONTS + 5),
+    ("IFont", g::AEECLSID_BREWFONTS + 6),
+    ("IFont", g::AEECLSID_BREWFONTS + 7),
+    ("IFont", g::AEECLSID_BREWFONTS + 8),
+    ("IFont", g::AEECLSID_BREWFONTS + 9),
+    ("IFont", g::AEECLSID_BREWFONTS + 10),
     // The web *service*, as distinct from the URL helper above: a pack builds a full request URL
     // with `IWebUtil`, creates one of these to carry it, and walks the pointer the shell gave it.
     // What it gets for the request itself is the same answer this host gives every network
@@ -1885,6 +2015,16 @@ pub(crate) const HOST_SERVICES: &[(&str, u32)] = &[
     // host served one of them. A pack naming the other was refused a service the handset it was built
     // for always had.
     ("IImage", g::AEECLSID_PNG),
+    // The JPEG viewer, the next sibling in the same block (`AEECLSID_VIEW+5`). `AEEJPEG.bid`'s
+    // constructor is `JPEGViewer_New`, which creates the JPEG decoder and hands it to the generic
+    // viewer; the viewer class adds no state of its own, so this is the same `IImage` as the PNG
+    // and BMP viewers. `AEECLSID_JPEGDECODER` is the decoder class beside it, not this one.
+    ("IImage", g::AEECLSID_JPEG),
+    // The GIF viewer, the first image sibling in the block (`AEECLSID_VIEW+3`). `AEEGIF.bid` is
+    // deprecated in favour of `AEECGIF.h`, but it names the same id and says the default interface
+    // is `IImage` with no other supported interface; the viewer class adds no state beyond the
+    // decoder. This host already has that decoder (`resource::gif` and the frame list behind it).
+    ("IImage", g::AEECLSID_GIF),
     // The BMP viewer, the other end of the same viewer block (`AEECLSID_VIEW+1`, with
     // `AEECLSID_NATIVEBMP` its second spelling). `res_object_of` already decodes BMP into this same
     // `IImage` for the file-backed route and `resource::DECODABLE` names it, so the only missing
@@ -1917,6 +2057,11 @@ pub(crate) const HOST_SERVICES: &[(&str, u32)] = &[
     // `EUNSUPPORTED`, and the four defined ids go to the OEM battery reader this machine has no
     // device for — so the class is served and that branch is the one it answers by name.
     ("IBattery", g::AEECLSID_BATTERY),
+    // The hinge query, the header. This is a read-only service: the two packs that ask for it
+    // call `QueryInterface`, `GetFlipPosition` and `Release`, and never `SetParm`. The class is
+    // listed here so a profile that says `bFlip` can answer it; `CreateInstance` refuses it on a
+    // profile without a hinge, which is the header's own rule for a device that has no flip.
+    ("IFlip", g::AEECLSID_FLIP),
     // The handler registry, the header. `Reg_GetHandler` and `Reg_SetHandler` are in this
     // box; the list is run-scoped and the write-through to the prefs store is not modelled.
     ("IRegistry", g::AEECLSID_REGISTRY),
@@ -1939,9 +2084,10 @@ pub(crate) const HOST_SERVICES: &[(&str, u32)] = &[
 /// phone opens that*, and the reference applet acts on it by
 /// leaving the file out of its list.
 ///
-/// MIDI and QCP are now joined by the formats Symphonia decodes: MP3, raw AAC/ADTS, RIFF/WAV and
-/// ADPCM. The MP3/AAC rows are present only because those decoders exist; `audio/wav` has no
-/// `AEECLSID_MEDIAWAV` row in this host yet, and a format still follows the rule
+/// MIDI and QCP are now joined by the formats Symphonia decodes: MP3, raw AAC/ADTS, RIFF/WAV,
+/// ADPCM and iMelody. Each row is present only because a decoder behind it exists — there is no
+/// `AEECLSID_MEDIAWAV` in the header set, so `audio/wav` is filed under `AEECLSID_MEDIAADPCM`,
+/// which is the class the format table names for it — and a format still follows the rule
 /// [`resource::sniff`] states: name it only if something below will honour it.
 ///
 /// Two rows for one sound and one row for one picture, and the picture row is the one worth arguing
@@ -1983,6 +2129,14 @@ pub(crate) const BUILTIN_HANDLERS: &[((u32, &str), u32)] = &[
         (g::AEECLSID_MEDIA, audio::MIME_QCP_LEGACY),
         g::AEECLSID_MEDIAQCP,
     ),
+    // IMA-ADPCM, filed exactly as the 4.0.2 format table files it: `audio/wav`, extension `wav`.
+    // The table's own comment calls the class CMX-only, which is a statement about the device and
+    // not about the format — this host decodes both the RIFF container and its ADPCM payload, so
+    // the row names a class it really creates and really plays.
+    (
+        (g::AEECLSID_MEDIA, audio::MIME_WAV),
+        g::AEECLSID_MEDIAADPCM,
+    ),
     // MP3 and raw AAC are now backed by Symphonia's pure-Rust decoder; the class rows existed
     // earlier only to avoid a null a guest pack walks into, and are now honest about playback.
     ((g::AEECLSID_MEDIA, audio::MIME_MP3), g::AEECLSID_MEDIAMP3),
@@ -1992,8 +2146,18 @@ pub(crate) const BUILTIN_HANDLERS: &[((u32, &str), u32)] = &[
     // lookup is honest because the Rust decoder is built for every target; the old C++ engine's
     // stub branch and its "object exists but Play has no decoder" shape are gone.
     ((g::AEECLSID_MEDIA, audio::MIME_MMF), g::AEECLSID_MEDIAMMF),
+    // iMelody, under the header's own spelling and under the one packs ask with. `audio/imy` is
+    // what the 4.0.2 format table files `AEECLSID_MEDIAIMELODY` under; `audio/imelody` is what the
+    // sample set's own packs write — nine occurrences across the BREW MP system apps and one retail
+    // title, against four for the header's spelling. A lookup has to take both; `sniff` answers the
+    // header's, the same split as MIDI's `snd/midi` row.
+    ((g::AEECLSID_MEDIA, audio::MIME_IMELODY), g::AEECLSID_MEDIAIMELODY),
+    (
+        (g::AEECLSID_MEDIA, audio::MIME_IMELODY_LEGACY),
+        g::AEECLSID_MEDIAIMELODY,
+    ),
     // SPF, filed the way the Carrier extension registers it: same module, same 14-slot body as the
-    // MMF row above, one format string apart (`BREW_JP_ABI.md` §6.1). A lookup for `audio/spf`
+    // MMF row above, one format string apart. A lookup for `audio/spf`
     // therefore names a class this host really creates and really plays.
     ((g::AEECLSID_MEDIA, audio::MIME_SPF), g::AEECLSID_MEDIAPHR),
     // The header's `MT_PNG "image/png"`, spelled from [`resource::MIME_PNG`] so the lookup
@@ -2003,6 +2167,15 @@ pub(crate) const BUILTIN_HANDLERS: &[((u32, &str), u32)] = &[
     // `HTYPE_VIEWER` is zero, and both doors rewrite 0 to `AEECLSID_VIEW` before they reach this map,
     // so a row filed under the literal 0 would never be found.
     ((g::AEECLSID_VIEW, resource::MIME_PNG), g::AEECLSID_PNG),
+    // The JPEG row beside it: `AEEJPEG.bid` names `AEECLSID_JPEG` as the viewer in the same block,
+    // and `HOST_SERVICES` now creates that class as an `IImage`. Before the class row this lookup
+    // had to answer zero, because naming a class the shell refuses would only move the refusal one
+    // call later.
+    ((g::AEECLSID_VIEW, resource::MIME_JPEG), g::AEECLSID_JPEG),
+    // The GIF viewer, the row beside JPEG. `AEECGIF.h` calls this class the implementation of the
+    // GIF viewer with `IImage` as its default interface, and the class row above now exists, so a
+    // lookup can name a class `CreateInstance` really builds.
+    ((g::AEECLSID_VIEW, resource::MIME_GIF), g::AEECLSID_GIF),
     // BMP under the id its own viewer block gives it. The door below is the one a handler lookup
     // feeds, and both halves now exist there: the decoder in `resource`, the `IImage` in
     // `HOST_SERVICES`. `AEECLSID_NATIVEBMP` is the same viewer under its second spelling; the
@@ -2251,6 +2424,20 @@ pub(crate) const FONT_FACES: &[(u32, u32)] = &[
     (g::KDDI_FONT_FIXED24X24B, g::AEE_FONT_LARGE),
     (g::KDDI_FONT_FIXED32X32, g::AEE_FONT_LARGE),
     (g::KDDI_FONT_FIXED32X32B, g::AEE_FONT_LARGE),
+    // The eleven BREW font classes, all on the normal face for the reason given where they are
+    // listed in `HOST_SERVICES`: the range's sizes are not in the shipped SDK, so none of them is
+    // guessed at, and the measurement a pack takes stays the one this host draws with.
+    (g::AEECLSID_BREWFONTS, g::AEE_FONT_NORMAL),
+    (g::AEECLSID_BREWFONTS + 1, g::AEE_FONT_NORMAL),
+    (g::AEECLSID_BREWFONTS + 2, g::AEE_FONT_NORMAL),
+    (g::AEECLSID_BREWFONTS + 3, g::AEE_FONT_NORMAL),
+    (g::AEECLSID_BREWFONTS + 4, g::AEE_FONT_NORMAL),
+    (g::AEECLSID_BREWFONTS + 5, g::AEE_FONT_NORMAL),
+    (g::AEECLSID_BREWFONTS + 6, g::AEE_FONT_NORMAL),
+    (g::AEECLSID_BREWFONTS + 7, g::AEE_FONT_NORMAL),
+    (g::AEECLSID_BREWFONTS + 8, g::AEE_FONT_NORMAL),
+    (g::AEECLSID_BREWFONTS + 9, g::AEE_FONT_NORMAL),
+    (g::AEECLSID_BREWFONTS + 10, g::AEE_FONT_NORMAL),
 ];
 
 /// Longest run of guest bytes this host will take for one URL, form buffer or base64 text. Every
@@ -3808,11 +3995,44 @@ pub(crate) struct ItemSpec {
 #[derive(Debug, Clone, Copy)]
 pub struct HeldKey {
     pub code: u32,
+    /// The `KB_*` bits the device reported with the press. A repeat is the same key going down
+    /// again, so it carries the bits the press carried — the header's schedule has no other place
+    /// for them, and a pack that reads Shift off the key event needs them on every repeat too.
+    pub modifiers: u32,
     pub next: u32,
     /// The applet the key was pressed for, so that its repeats are delivered to that applet and not to
     /// whatever happens to own the loop when the next one comes due. `0` means no owner, which the
     /// delivery rule treats as "whoever is running". See [`Job::Event`].
     pub owner: u32,
+}
+
+/// The three clock helpers, answered without the generic dispatch.
+///
+/// `aee_GetTimeMS` and `aee_GetUpTimeMS` are the same number here (the run has one clock) and
+/// `aee_GetSeconds` is that number divided by a thousand, which is what
+/// [`crate::runtime::helper`] answers for them. One pack in the sample set asked for the uptime
+/// 9.4 million times in four seconds, so the ids are resolved once and compared as numbers: the
+/// label lookup and the interface match are the two table walks this path exists to skip.
+///
+/// `None` for every other id, including one that is not a helper at all.
+pub(crate) fn clock_helper(id: u32, clock_ms: u32) -> Option<(&'static str, u32)> {
+    static IDS: std::sync::OnceLock<[u32; 3]> = std::sync::OnceLock::new();
+    let ids = IDS.get_or_init(|| {
+        let at = |name: &str| {
+            let off = abi::offset_of("AEEHelperFuncs", name).expect("AEEHelperFuncs is in the tables");
+            abi::helper_id(off)
+        };
+        [at("aee_GetUpTimeMS"), at("aee_GetTimeMS"), at("aee_GetSeconds")]
+    });
+    if id == ids[0] {
+        Some(("aee_GetUpTimeMS", clock_ms))
+    } else if id == ids[1] {
+        Some(("aee_GetTimeMS", clock_ms))
+    } else if id == ids[2] {
+        Some(("aee_GetSeconds", clock_ms / 1000))
+    } else {
+        None
+    }
 }
 
 /// Whether queued work belongs to the applet running now.
@@ -4761,8 +4981,19 @@ pub(crate) const OEM_RESCTL_CLASSES: [u32; 3] = [0x0104_6d8b, 0x0104_6d95, 0x010
 /// on a free resource, and that answer is reproduced.
 #[derive(Clone)]
 pub struct ResourceCtl {
-    /// Whether this client holds the sound resource.
+    /// Whether this client holds the resource.
     pub held: bool,
+    /// Whether this controller reports the au user-status word instead of the generic
+    /// `FREE`/`ACQUIRED` bits. The 3D controller's clients arm `RESCTL_STATUS_USER_BASE` and read
+    /// the granted state as that base; the generic bit would tell them "held, not ready".
+    pub user_base: bool,
+    /// The au 3D controller's grant phase: 0 free, 1 granted (`USER_BASE`), 2 attached
+    /// (`ACQUIRED`). A second capability request moves 1 to 2, which is the state its release
+    /// branch looks for.
+    pub oem_phase: u8,
+    /// The reason that moved phase 0 to 1, so asking for the same capability again does not count
+    /// as the attach request.
+    pub oem_grant: u32,
     /// The last reason named through `Request`/`CanAcquire`. The documented behaviour stores it at `+76` and
     /// `GetStatus` hands the same word back as "why".
     pub reason: u32,
@@ -4794,11 +5025,32 @@ impl Default for ResourceCtl {
     fn default() -> Self {
         Self {
             held: false,
+            user_base: false,
+            oem_phase: 0,
+            oem_grant: 0,
             reason: crate::abi::generated::RESCTL_REASON_BASE + 1,
             relinquish: Vec::new(),
             notify: (0, 0),
             wake: 0,
             owner: 0,
+        }
+    }
+}
+
+impl ResourceCtl {
+    /// The word `Request`/`GetStatus`/`CanAcquire` report.
+    pub(crate) fn status(&self) -> u32 {
+        if self.user_base {
+            return match self.oem_phase {
+                0 => g::RESCTL_STATUS_FREE,
+                1 => g::RESCTL_STATUS_USER_BASE,
+                _ => g::RESCTL_STATUS_ACQUIRED,
+            };
+        }
+        if !self.held {
+            g::RESCTL_STATUS_FREE
+        } else {
+            g::RESCTL_STATUS_ACQUIRED
         }
     }
 }
@@ -4888,6 +5140,20 @@ pub struct Runtime {
     /// null-terminated array into it.
     pub net_mask: u32,
     pub net_events: Vec<(u32, u32)>,
+    /// What the platform says about its radios — the seam `IWIFI` is answered through. A run with
+    /// no manager gets [`NoRadio`], which is the "no WLAN on this machine" shape the header defines.
+    pub radio: Box<dyn RadioHost>,
+    /// The options each live `IWIFIOpts` object holds, by object address.
+    pub wifi_options: HashMap<u32, WifiOptions>,
+    /// The profile ids the last `IWIFI::EnumProfileInit` took, and the cursor `EnumNextProfile` walks.
+    pub wifi_profiles: Vec<u32>,
+    pub wifi_cursor: usize,
+    /// Live `IBTSPPClient` objects, by object address.
+    pub spp: HashMap<u32, wifi::SppState>,
+    /// Where each `IBTDevDB` object's enumeration has reached.
+    pub devdb_cursor: HashMap<u32, u32>,
+    /// Live `IBTSIOPort` objects from the 2.x/3.1.2 API.
+    pub old_spp: HashMap<u32, wifi::OldSpp>,
     /// Dispatch id → the host function a stub in that slot runs. See [`HostFn`].
     pub host_fns: HashMap<u32, HostFn>,
     /// The address already minted for each host function, so a block rewritten twice keeps one.
@@ -5035,6 +5301,11 @@ pub struct Runtime {
     /// per resource and drives each of them with `IResourceCtl`, so a pack that holds the 3D one must
     /// not find the sound resource's state in it.
     pub oem_res_ctl: Vec<(u32, ResourceCtl)>,
+    /// The OEM controller whose state is currently swapped into [`Runtime::res_ctl`], if any.
+    ///
+    /// A nested call on that same controller has to read `res_ctl` directly: the entry in
+    /// `oem_res_ctl` holds the parked sound state while the swap is live, not the OEM state.
+    pub oem_res_ctl_active: Option<usize>,
     /// `IShell::EnumAppletInit`/`EnumNextApplet`'s walk. One `bool` and not an index, because there is
     /// exactly one applet to enumerate — the same fact `IAppletCtl_GetRunningList` already answers with.
     pub applet_enum: bool,
@@ -5161,6 +5432,11 @@ pub struct Runtime {
     /// [`crate::audio`] when a front end is running, and this record is what the getters answer
     /// from the rest of the time.
     pub players: HashMap<u32, Player>,
+    /// One loaded DLS bank per `AEECLSID_MEDIADLS` object, in the form the synthesiser plays.
+    ///
+    /// A bank that is not loaded has no entry — `IDLS::IsLoaded` is the presence of this, so there
+    /// is no second flag to fall out of step with it.
+    pub dls: HashMap<u32, Arc<rustysynth::SoundFont>>,
     /// The run's one `CRingerMgr` — `gMgr` is a static in the documented behaviour — and the address it is
     /// handed out at. Made on the first `CreateInstance(AEECLSID_RINGERMGR)`, because `CRingerMgr_New`
     /// is what builds it.
@@ -5267,6 +5543,11 @@ pub struct Runtime {
     /// Either face's address to that key. The reference second face is `me + 8` of the same 40-byte record;
     /// this host gives each face its own object, so the pair is a lookup rather than an offset.
     pub jpeg_faces: HashMap<u32, u32>,
+    /// Face addresses belonging to `AEECLSID_PNGDECODER`. The two decoder faces share one vtable
+    /// implementation, so without this the `QueryInterface` of a PNG decoder would answer with
+    /// the BMP class and a caller that checks the class id would see a different object than the
+    /// one `CreateInstance` gave it.
+    pub png_faces: HashSet<u32>,
     /// The key's other half: the `IForceFeed` object that belongs to a decoder. `QueryInterface` answers
     /// `AEEIID_IForceFeed` with this address, which is the guest's `me + 8`.
     pub jpeg_other: HashMap<u32, u32>,
@@ -5314,6 +5595,19 @@ pub struct Runtime {
     /// The `IFont` slots look here after the per-object foundry table and before [`FONT_FACES`],
     /// which is the nearest-designator fallback for a run with no system font at all.
     pub font_class_faces: HashMap<u32, font::Face>,
+    /// Per-class cell heights the caller named for `AEECLSID_BREWFONTS` .. `+10`, in pixels.
+    ///
+    /// Empty is the default: every class uses the normal face, because the shipped SDK does not
+    /// say which of the eleven is which height. A caller that fills this is making a tuning choice,
+    /// not the host claiming a measurement; [`crate::systemfont::install`] rasterizes a face for
+    /// each entry and leaves a class without one on its `FONT_FACES` fallback.
+    pub font_class_px: HashMap<u32, u16>,
+    /// A target advance in pixels for every installed system face, when the caller names one.
+    ///
+    /// `None` keeps each face's own cell width. A value narrower than the face condenses the
+    /// bitmap and the advance together ([`crate::bbf::Bbf::condensed`]), which is the only way to
+    /// change a pack's line width without changing its cell height.
+    pub font_advance_px: Option<u16>,
     /// How many twenty-byte draws the host has made. The reference generator asks the OEM for fresh
     /// entropy the first time a call runs out of digest bytes (`bridle_SystemCall(bridle_oemran_swi)`,
     /// falling back to `GetRand`) and does not ask again inside that call, so the stand-in has to change
@@ -5469,7 +5763,7 @@ pub struct Runtime {
     pub profile: profile::Profile,
     /// One line per host call, when a run is being compared against another engine.
     ///
-    /// The failure families in `docs/fwa-failures.md` are found by asking which of two runs
+    /// The failure families in the KDDI failure note are found by asking which of two runs
     /// diverges *first*, and a per-instruction trace is far too large to diff across a whole run.
     /// The call sequence with its arguments and a hash of the registers is the fingerprint that
     /// stays small and still names the first disagreement — same guest code and same host answers
@@ -5501,9 +5795,10 @@ pub struct Runtime {
     /// when the queue is empty.
     pub queue: VecDeque<Job>,
     /// A key release that arrived while its own `EVT_KEY_PRESS` was still queued, waiting for the
-    /// next turn: `(code, owner)`, the owner being the applet the press was posted for. See
-    /// [`Runtime::post_key_release`] for why the two are never delivered together.
-    pub pending_release: Vec<(u32, u32)>,
+    /// next turn: `(code, owner, modifiers)`, the owner being the applet the press was posted for
+    /// and the modifiers the `KB_*` bits the release carries. See [`Runtime::post_key_release`] for
+    /// why the press and the release are never delivered together.
+    pub pending_release: Vec<(u32, u32, u32)>,
     /// The `IDisplay::SetPrefs` settings the run asked for, as written, deduplicated. This host
     /// accepts and records them because it has no published list to judge them against.
     pub display_prefs: Vec<String>,
@@ -5582,6 +5877,14 @@ pub struct Runtime {
     /// given for. `None` keeps the reference behavior: the premium class comes from a real library or
     /// is refused, never pretended.
     pub(crate) authorization: Option<(crate::auth::Profile, String)>,
+    /// The title this run serves the host's own premium provider for, when a person asked for it
+    /// instead of naming a profile. `None` keeps the reference machine: the class comes from a real
+    /// library or is refused. A profile wins over this when both are set.
+    pub(crate) premium_builtin: Option<String>,
+    /// The Auth transaction the virtual premium object is in the middle of, if any. It lives here
+    /// rather than in the guest object because it is the host's own bookkeeping: which stage the
+    /// caller has been answered for, and where it wants the result record written.
+    pub(crate) premium_tx: Option<crate::auth::Transaction>,
     /// The register file as it stood at the guest's most recent fault, if it has had one. Set where
     /// the fault is raised, read by whoever reports it.
     pub crash: Option<Crash>,
@@ -6195,6 +6498,13 @@ impl Runtime {
             net_linger_ms: 30_000,
             net_mask: 0,
             net_events: Vec::new(),
+            radio: Box::new(NoRadio),
+            wifi_options: HashMap::new(),
+            wifi_profiles: Vec::new(),
+            wifi_cursor: 0,
+            spp: HashMap::new(),
+            devdb_cursor: HashMap::new(),
+            old_spp: HashMap::new(),
             host_fns: HashMap::new(),
             host_fn_addr: HashMap::new(),
             active_dialog: 0,
@@ -6238,6 +6548,7 @@ impl Runtime {
             resource_ctl: 0,
             res_ctl: ResourceCtl::default(),
             oem_res_ctl: Vec::new(),
+            oem_res_ctl_active: None,
             applet_enum: false,
             system_callbacks: Vec::new(),
             sys_cb_owners: std::collections::HashMap::new(),
@@ -6266,6 +6577,7 @@ impl Runtime {
                 .collect(),
             prefs: HashMap::new(),
             players: HashMap::new(),
+            dls: HashMap::new(),
             ringer: Ringer::born(),
             ringer_object: 0,
             position_fix: 0,
@@ -6303,6 +6615,7 @@ impl Runtime {
             sock_pending: None,
             jpeg: HashMap::new(),
             jpeg_faces: HashMap::new(),
+            png_faces: HashSet::new(),
             jpeg_other: HashMap::new(),
             ssl: HashMap::new(),
             ssl_faces: HashMap::new(),
@@ -6316,6 +6629,8 @@ impl Runtime {
             foundry_object: 0,
             foundry_fonts: HashMap::new(),
             font_class_faces: HashMap::new(),
+            font_class_px: HashMap::new(),
+            font_advance_px: None,
             random_draws: 0,
             net: None,
             script_root: crate::library::program_data_dir()
@@ -6366,6 +6681,8 @@ impl Runtime {
             loaded_library_paths: Vec::new(),
             virtual_libraries: Vec::new(),
             authorization: None,
+            premium_builtin: None,
+            premium_tx: None,
             crash: None,
             last_fault: None,
             watched: None,
@@ -6414,6 +6731,9 @@ impl Runtime {
         // The loader parks the initial SP at its default reserve; a device profile may leave a
         // larger loader frame below the stack top.
         self.cpu.r[13] = layout::STACK_TOP - self.device.stack_reserve;
+        // The image sits inside the object arena's address range; keep the arena out of it.
+        self.hle
+            .reserve_span(loaded.base.saturating_sub(8), loaded.base.saturating_add(loaded.len));
         self.module = Some(loaded);
         self.hle.set_heap(self.cpu.mem.heap_high());
         Ok(loaded)
@@ -6482,15 +6802,39 @@ impl Runtime {
         self.authorization = Some((profile, app_id));
     }
 
-    /// What the profile says about the title this run was started for.
-    fn authorization_decision(&self) -> Option<crate::auth::Decision> {
-        self.authorization
-            .as_ref()
-            .map(|(profile, app_id)| profile.decision_for(app_id))
+    /// Serve the paid-content class from the host's own provider with no profile at all.
+    ///
+    /// This is the "load iPremium" answer a person can give per title in the window: the provider
+    /// is the host's own, and it answers `authorized` for the title the run was started for. It is
+    /// separate from [`Runtime::set_authorization`] because a profile names an allowlist and a
+    /// subscriber; this switch names neither, and exists only where somebody asked for it. A
+    /// profile set alongside it wins.
+    pub fn set_builtin_premium(&mut self, app_id: String) {
+        self.premium_builtin = Some(app_id);
     }
 
-    /// One call on the virtual premium object. The guest packs reach only slot 3 (`Auth`); the
-    /// reference slots keep the host object counting like every other one.
+    /// Whether a paid-content class is answered by this host rather than refused.
+    fn premium_served(&self) -> bool {
+        self.authorization.is_some() || self.premium_builtin.is_some()
+    }
+
+    /// What the profile says about the title this run was started for.
+    fn authorization_decision(&self) -> Option<crate::auth::Decision> {
+        if let Some((profile, app_id)) = &self.authorization {
+            return Some(profile.decision_for(app_id));
+        }
+        self.premium_builtin
+            .as_ref()
+            .map(|_| crate::auth::Decision::Authorized)
+    }
+
+    /// One call on the virtual premium object.
+    ///
+    /// The reference object has ten slots and the pack uses three of them: `Auth` to start a
+    /// transaction, the event slot to hand back every applet event it receives, and `Release`. The
+    /// five stage slots are the pack asking for the next step of a transaction it was told about;
+    /// they answer the next stage rather than refusing by name, because a refusal there would end a
+    /// run over a call the reference object would have accepted.
     fn premium_call(&mut self, id: u32) -> Result<u32, Error> {
         let this = self.cpu.r[0];
         match abi::slot_of_method_id(id) {
@@ -6501,6 +6845,9 @@ impl Runtime {
                 let refs = self.hle.change_refs(&mut self.cpu.mem, this, -1)?;
                 if refs == 0 {
                     self.hle.forget(this);
+                    // The transaction belongs to the object: a released object has nobody left to
+                    // answer, and a later stage must not write into a buffer its caller freed.
+                    self.premium_tx = None;
                 }
                 Ok(refs)
             }
@@ -6518,12 +6865,13 @@ impl Runtime {
                 let decision = self
                     .authorization_decision()
                     .unwrap_or(crate::auth::Decision::Deny);
-                let (app, subscriber) = match &self.authorization {
-                    Some((profile, app)) => (
+                let (app, subscriber) = match (&self.authorization, &self.premium_builtin) {
+                    (Some((profile, app)), _) => (
                         app.clone(),
                         profile.subscriber_number.clone().unwrap_or_default(),
                     ),
-                    None => (String::from("<none>"), String::new()),
+                    (None, Some(app)) => (app.clone(), String::from("<built-in>")),
+                    (None, None) => (String::from("<none>"), String::new()),
                 };
                 eprintln!(
                     "auth: app={app} subscriber={subscriber} -> {}",
@@ -6532,7 +6880,48 @@ impl Runtime {
                 // The reference middleware answers a failed subscription with a non-zero status; the
                 // pack's failure branch is the one the investigation saw (2). `trial` is not mapped
                 // to an answer yet, so only `authorized` grants access.
-                Ok(if decision.allows() { 0 } else { 2 })
+                if !decision.allows() {
+                    self.premium_tx = None;
+                    return Ok(2);
+                }
+                // The third argument is where the caller wants the result record. The reference
+                // middleware keeps it and fills it when the stage finishes; this host fills it
+                // before posting the completion, because the pack reads the record — not the
+                // event — to decide what to do next.
+                //
+                // A null third argument is refused the way the reference refuses a null argument
+                // (0x1D) rather than writing through it: there is nowhere to put the answer, and a
+                // caller that passed nothing has no way to read one.
+                let record = self.cpu.r[2];
+                if record == 0 {
+                    self.premium_tx = None;
+                    return Ok(crate::auth::AUTH_NO_ARGUMENT);
+                }
+                self.premium_tx = Some(crate::auth::Transaction { record, stage: 1 });
+                self.premium_answer(1)?;
+                Ok(0)
+            }
+            crate::auth::premium_slots::SAKN_REQ
+            | crate::auth::premium_slots::SVNS_REQ
+            | crate::auth::premium_slots::SVKN_REQ
+            | crate::auth::premium_slots::SVKY_REQ
+            | crate::auth::premium_slots::SKT_REQ => {
+                // The pack acknowledged the stage it was told about and is asking for the next one.
+                // The reference object builds the next request from its own state; here the answer is
+                // the next stage's result, with the same record and the same completion event.
+                if let Some(tx) = self.premium_tx {
+                    let next = (tx.stage + 1).min(crate::auth::STAGES);
+                    self.premium_tx = Some(crate::auth::Transaction { stage: next, ..tx });
+                    self.premium_answer(next)?;
+                }
+                Ok(0)
+            }
+            crate::auth::premium_slots::HANDLE_EVENT => {
+                // Every applet event is forwarded here by the pack's wrapper. The reference object
+                // absorbs the ones addressed to its own hidden UI and answers FALSE for the rest;
+                // refusing by name would turn a forwarded key into a crash in the wrapper, and the
+                // wrapper reads the result record itself either way.
+                Ok(0)
             }
             _ => Err(Error::Hle(HleError::Unimplemented {
                 id,
@@ -6540,6 +6929,41 @@ impl Runtime {
                 this,
             })),
         }
+    }
+
+    /// Fill the caller's result record and tell it the stage is over.
+    ///
+    /// Two channels, both used by the reference middleware: the record at the `Auth` caller's third
+    /// argument (`rslt_cd` and `rsn_cd`, decimal text, read with `atoi`) and the `0xC000` event whose
+    /// `wp` is the stage. The pack's wrapper forwards the event to the object and then reads the
+    /// record, so the record is written first.
+    fn premium_answer(&mut self, stage: u32) -> Result<(), Error> {
+        let Some(tx) = self.premium_tx else {
+            return Ok(());
+        };
+        if tx.record != 0 {
+            // `0` for every stage this host has no protocol to describe: it is one of the codes the
+            // shipped pack accepts, and it is the only honest answer a simulated carrier can give —
+            // the transaction did not fail, and there is no subscription state to report.
+            let rslt = crate::auth::result_code::OK;
+            let rsn = 0u16;
+            let mut record = [0u8; crate::auth::RESULT_RECORD];
+            let rslt_text = format!("{rslt:03}");
+            let rsn_text = format!("{rsn:03}");
+            record[0..3].copy_from_slice(&rslt_text.as_bytes()[..3]);
+            // Four bytes for `rsn_cd`: three digits and the terminator the reference copies with
+            // them, which is what makes `atoi` stop at the field boundary.
+            record[3..6].copy_from_slice(&rsn_text.as_bytes()[..3]);
+            // The other two fields `sub_11043D0` fills: a four-byte remaining-use count and a
+            // thirteen-byte expiry stamp, both decimal text. An all-zero stamp is a date in the past,
+            // so a pack that reads it would see an expired subscription; this profile is an explicit
+            // statement that the run may open the title, and the record says the same.
+            record[7..10].copy_from_slice(b"999");
+            record[0xB..0x17].copy_from_slice(b"209912312359");
+            self.cpu.mem.write_bytes(tx.record, &record)?;
+        }
+        self.post_event(crate::auth::PREMIUM_COMPLETE_EVENT, stage, 0);
+        Ok(())
     }
 
     /// One call on the au paid-content object (`0x0102f14b`).
@@ -6699,6 +7123,8 @@ impl Runtime {
             base,
         )
         .map_err(|e| e.to_string())?;
+        self.hle
+            .reserve_span(loaded.base.saturating_sub(8), loaded.base.saturating_add(loaded.len));
         let out = self
             .run_bounded(self.step_limit)
             .map_err(|e| e.to_string())?;
@@ -7333,6 +7759,15 @@ impl Runtime {
     }
 
     fn dispatch_inner(&mut self, id: u32, at: u32) -> Result<u32, Error> {
+        // The clock helpers come before the label lookup and the interface match: a polling pack
+        // asks for them millions of times, and each of those walks was a table search for an answer
+        // this host already had. Everything below still takes the ordinary road.
+        if let Some((label, answer)) = clock_helper(id, self.clock_ms) {
+            self.last_call = label;
+            self.last_call_refused = false;
+            self.cpu.r[0] = answer;
+            return Ok(answer);
+        }
         let label = abi::label(id);
         // A stub in the host-function range runs one of this host's own legs: the addresses the
         // delivered bodies store into pack-owned blocks (`pfnCancel` and friends) so a pack can call
@@ -8222,8 +8657,10 @@ impl Runtime {
                 }
                 Ok(0)
             }
-            // The header's only failure for the two identity strings is `KDDI_EFAILED`, and a
-            // host with no subscriber record has nothing to write into the caller's buffer.
+            // `GetHandSetType` wants `KDDI-` + a two-digit maker code + a two-digit model code.
+            // No local record gives those digits for any handset, and the marketing model name
+            // (`W53S`) is not that string — answering it would hand the pack a token shaped
+            // unlike the one the header describes.
             ("IKDDIPHONESYSTEM", "GetHandSetType") => Ok(jp::KDDI_EFAILED),
             ("IKDDIPHONESYSTEM", "GetHistory") => {
                 let [kind, buf, count] = self.args()?;
@@ -8259,7 +8696,21 @@ impl Runtime {
                 Ok(0)
             }
             ("IKDDIPHONESYSTEM", "GetPowerSupplyLevel") => Ok(jp::KDDI_EUNSUPPORTED),
-            ("IKDDIPHONESYSTEM", "GetSubscriberID") => Ok(jp::KDDI_EFAILED),
+            // The subscriber token is the same field `AEE_DEVICEITEM_CARRIER_KDDI_SUBSCRIBER_NO`
+            // answers: the number the profile says this handset was issued. The header sizes the
+            // caller's buffer at `KDDI_SUBSCRIBERID_LENGTH + 1` including the terminator, so a
+            // longer profile entry is cut there rather than written past the end.
+            ("IKDDIPHONESYSTEM", "GetSubscriberID") => {
+                let [buf] = self.args()?;
+                if buf == 0 {
+                    return Ok(jp::KDDI_EBADPARAM);
+                }
+                let number = self.device.subscriber_number.as_bytes();
+                let len = number.len().min(jp::KDDI_SUBSCRIBERID_LENGTH as usize);
+                self.cpu.mem.write_bytes(buf, &number[..len])?;
+                self.cpu.mem.write_u8(buf + len as u32, 0)?;
+                Ok(jp::KDDI_SUCCESS)
+            }
             ("IKDDIPHONESYSTEM", "GetVibrationStatus") => {
                 let [kind] = self.args()?;
                 if !self.device.flags.vibrator {
@@ -8510,7 +8961,7 @@ impl Runtime {
                     // gate is modelled: the `IKDDIPPP` body asks `CheckPrivLevel(parent, 2, 1)` and
                     // answers 21, but this host reads no MIF privilege words — the same treatment
                     // the masked socket-port class gets.
-                    jp::AEECLSID_KDDIPHONESYSTEM => {
+                    jp::AEECLSID_KDDIPHONESYSTEM if self.device.kddi => {
                         if ppv == 0 {
                             return Ok(g::AEE_EBADPARM);
                         }
@@ -8524,7 +8975,7 @@ impl Runtime {
                         )?;
                         Ok(self.give_object(addr, ppv)?)
                     }
-                    jp::AEECLSID_KDDIPPP => {
+                    jp::AEECLSID_KDDIPPP if self.device.kddi => {
                         if ppv == 0 {
                             return Ok(g::AEE_EBADPARM);
                         }
@@ -8542,7 +8993,7 @@ impl Runtime {
                     // `IResourceCtl`. A fresh object per call, because each id is a different
                     // resource; the state travels with the object, so `Request` on one controller
                     // cannot report the other's status.
-                    cls if OEM_RESCTL_CLASSES.contains(&cls) => {
+                    cls if self.device.kddi && OEM_RESCTL_CLASSES.contains(&cls) => {
                         if ppv == 0 {
                             return Ok(g::AEE_EBADPARM);
                         }
@@ -8551,6 +9002,9 @@ impl Runtime {
                                 .new_object(&mut self.cpu.mem, "IResourceCtl", cls, 8, 4, &[])?;
                         let mut state = ResourceCtl::default();
                         state.owner = self.applet;
+                        // The 3D controller answers in the user-status word; the other two OEM
+                        // controllers keep the generic bits.
+                        state.user_base = cls == 0x0104_6da0;
                         self.oem_res_ctl.push((addr, state));
                         Ok(self.give_object(addr, ppv)?)
                     }
@@ -8656,6 +9110,12 @@ impl Runtime {
                             if cls == g::AEECLSID_GL && !self.device.gl.igl {
                                 return Ok(g::AEE_ECLASSNOTSUPPORT);
                             }
+                            // The header says creation "should not succeed if the device does not
+                            // have a flip". `bFlip` is the profile's answer to that, so the class
+                            // is served only where the profile says there is a hinge.
+                            if cls == g::AEECLSID_FLIP && !self.device.flags.flip {
+                                return Ok(g::AEE_ECLASSNOTSUPPORT);
+                            }
                             let ifaces: Vec<&'static str> = HOST_SERVICES
                                 .iter()
                                 .filter(|(_, c)| *c == cls)
@@ -8702,10 +9162,13 @@ impl Runtime {
                         // fallback for a missing module and can never shadow one that owns the
                         // class. The object is the same kind the host service table builds: its
                         // methods answer from the host, and a slot without a body refuses by name.
-                        // A paid title's premium class, when a profile says who this run is: the
-                        // host builds the object the preinstalled middleware would have. Real
-                        // libraries were asked first, so a loaded iPremium still wins its class.
-                        if cls == crate::auth::AEECLSID_KDDIPREMIUM && self.authorization.is_some()
+                        // A paid title's premium class, when a profile says who this run is, or when
+                        // the run was explicitly told to serve the host's own provider: the host
+                        // builds the object the preinstalled middleware would have. Real libraries
+                        // were asked first, so a loaded iPremium still wins its class.
+                        if (cls == crate::auth::AEECLSID_KDDIPREMIUM
+                            || cls == crate::auth::AEECLSID_IPREMIUM)
+                            && self.premium_served()
                         {
                             let addr = self.hle.new_object(
                                 &mut self.cpu.mem,
@@ -8770,6 +9233,14 @@ impl Runtime {
                             return Ok(self.give_object(addr, ppv)?);
                         }
                         if refuse_by_name_before_asking(cls, self.applet_field("cls")) {
+                            // A media class this host knows of and does not build says so by name.
+                            // `Display::note` drops a repeat, so a pack that asks once a frame does
+                            // not bury the other notes — and the refusal itself is unchanged.
+                            if let Some((_, name, why)) =
+                                UNSERVED_MEDIA.iter().find(|(c, _, _)| *c == cls)
+                            {
+                                self.display.note(format!("{name} is not served: {why}"));
+                            }
                             if !self.missing_classes.contains(&cls) {
                                 self.missing_classes.push(cls);
                             }
@@ -9219,7 +9690,15 @@ impl Runtime {
                 if evt < 8 {
                     return Ok(g::FALSE);
                 }
-                if cls != 0 && cls != self.app_cls {
+                // A pack may post itself a private event from its own constructor, before the
+                // shell has adopted the applet: the class sits on `creating` and is the only
+                // record that the destination exists yet. That one is queued, not refused —
+                // `owner` is 0 until adoption and `owned(0, running)` hands it to whatever
+                // starts. A synchronous send cannot be served for the same reason (there is no
+                // applet to call yet), so it keeps the refusal.
+                let constructing =
+                    self.applet == 0 && self.creating.contains(&cls) && flags & g::EVTFLG_ASYNC != 0;
+                if cls != 0 && cls != self.app_cls && !constructing {
                     self.display.note(format!(
                         "SendEvent for {cls:#010x}: the running applet is {:#010x}",
                         self.app_cls
@@ -10048,7 +10527,7 @@ impl Runtime {
             //
             // This host has no message box to create. `Runtime` draws into a display and hands events
             // to an applet; a modal box that *waits for a key press* is a front-end concern, on the
-            // other side of the line `egui_window` sits on. So the answer is FALSE — the header's own
+            // other side of the line a front end sits on. So the answer is FALSE — the header's own
             // word for "it was not created" — and the note carries what the pack wanted to say, which
             // is the part a report can act on. TRUE would report a box nobody can see, and no reader
             // could tell that from a device that really put one up.
@@ -10263,6 +10742,7 @@ impl Runtime {
             ("INetUtils", name) => Ok(self.inetutils(id, this, label, name)?),
             ("IBCMCSDB", name) => Ok(self.ibcmcsdb(id, this, label, name)?),
             ("IBattery", name) => Ok(self.ibattery(id, this, label, name)?),
+            ("IFlip", name) => Ok(self.iflip(id, this, label, name)?),
             ("IRegistry", name) => Ok(self.iregistry(id, this, label, name)?),
             ("IBearerTechnology", name) => Ok(self.ibearertechnology(id, this, label, name)?),
             // `IBitmapDev2` inherits `IBitmapDev`, so it is the same
@@ -10274,6 +10754,7 @@ impl Runtime {
             ("IMemAStream", name) => Ok(self.imemastream(id, this, label, name)?),
             ("ITransform", name) => Ok(self.itransform(id, this, label, name)?),
             ("IHeap", name) => Ok(self.iheap(id, this, label, name)?),
+            ("IDLS", name) => Ok(self.idls(id, this, label, name)?),
             ("IWebUtil", name) => Ok(self.iwebutil(id, this, label, name)?),
             ("ISprite", name) => Ok(self.isprite(id, this, label, name)?),
             ("IAClockCtl", name) => Ok(self.iaclock(id, this, label, name)?),
@@ -10314,6 +10795,20 @@ impl Runtime {
             ("IAStream", name) => Ok(self.iastream(id, this, label, name)?),
             ("ISourceUtil", name) => Ok(self.isourceutil(id, this, label, name)?),
             ("IRingerMgr", name) => Ok(self.iringermgr(id, this, label, name)?),
+            ("IWIFI", name) => Ok(self.iwifi(id, this, label, name)?),
+            ("IBTMgr", name) => Ok(self.ibtmgr(id, this, label, name)?),
+            ("IBT", name) => Ok(self.ibt(id, this, label, name)?),
+            ("IBTSPPClient", name) => Ok(self.ibt_spp_client(id, this, label, name)?),
+            ("IBTSPPServer", name) => Ok(self.ibt_spp_server(id, this, label, name)?),
+            ("IBTDevDB", name) => Ok(self.ibt_devdb(id, this, label, name)?),
+            ("IBTClassFactory", name) => Ok(self.ibt_class_factory(id, this, label, name)?),
+            ("IBTRadio", name) => Ok(self.ibt_radio(id, this, label, name)?),
+            ("IBTMgr1", name) => Ok(self.ibt_mgr1(id, this, label, name)?),
+            ("IBTDiscoverer", name) => Ok(self.ibt_discoverer(id, this, label, name)?),
+            ("IBTSIOPort", name) => Ok(self.ibtsioport(id, this, label, name)?),
+            ("IBTSDP", name) => Ok(self.ibtsdp(id, this, label, name)?),
+            ("IBTAG", name) => Ok(self.ibtag(id, this, label, name)?),
+            ("IWIFIOpts", name) => Ok(self.iwifi_opts(id, this, label, name)?),
             ("IPosDet", name) => Ok(self.iposdet(id, this, label, name)?),
             ("IPeek", name) => Ok(self.ipeek(id, this, label, name)?),
             ("IGetline", name) => Ok(self.igetline(id, this, label, name)?),
@@ -13736,11 +14231,18 @@ impl Runtime {
             || cls == g::AEECLSID_DISPLAY
             || HOST_SERVICES.iter().any(|(_, served)| *served == cls)
             || self.virtual_iface(cls).is_some()
-            || (self.authorization.is_some() && cls == crate::auth::AEECLSID_KDDIPREMIUM)
+            || self.premium_served()
+                && (cls == crate::auth::AEECLSID_KDDIPREMIUM
+                    || cls == crate::auth::AEECLSID_IPREMIUM)
             || (self.authorization.is_some() && cls == crate::auth::AEECLSID_AU_COLLECT)
             || (self.device.ktf && cls == abi::AEECLSID_KTF_OEM)
             || (self.device.ktf && cls == abi::AEECLSID_KTF_FC)
-            || OEM_RESCTL_CLASSES.contains(&cls)
+            // The au extension is the KDDI carrier's, and only that carrier serves it. Listing
+            // them here keeps the class probe from asking the module about them.
+            || (self.device.kddi
+                && (OEM_RESCTL_CLASSES.contains(&cls)
+                    || cls == jp::AEECLSID_KDDIPHONESYSTEM
+                    || cls == jp::AEECLSID_KDDIPPP))
             || matches!(
                 cls,
                 g::AEECLSID_DISPLAY1
@@ -14297,15 +14799,15 @@ impl Runtime {
         // the press is still sitting in the queue when this turn starts. Queuing it here rather than
         // delivering it keeps every event going through the same door, in order.
         let held_back = std::mem::take(&mut self.pending_release);
-        for (code, owner) in held_back {
+        for (code, owner, modifiers) in held_back {
             let waiting = self.queue.iter().any(|job| {
                 matches!(job, Job::Event { evt, wp, .. }
                     if *evt == g::EVT_KEY_PRESS && *wp == code)
             });
             if waiting {
-                self.pending_release.push((code, owner));
+                self.pending_release.push((code, owner, modifiers));
             } else {
-                self.post_event(g::EVT_KEY_RELEASE, code, 0);
+                self.post_event_for(g::EVT_KEY_RELEASE, code, modifiers, owner);
             }
         }
         let target = self.clock_ms.saturating_add(ms);
@@ -14419,17 +14921,17 @@ impl Runtime {
                 .iter_mut()
                 .filter(|k| k.next <= at && owned(k.owner, running))
             {
-                due_repeat.push((key.code, key.owner));
+                due_repeat.push((key.code, key.owner, key.modifiers));
                 key.next = key.next.saturating_add(rate).max(at + 1);
             }
             // A repeat goes to the applet the key was pressed for, not to whoever owns the loop now:
             // `post_event` would stamp the running applet, which during a popup is not the one waiting
             // to hear that its key is still down.
-            for (code, owner) in due_repeat {
+            for (code, owner, modifiers) in due_repeat {
                 self.queue.push_back(Job::Event {
                     evt: g::EVT_KEY,
                     wp: code,
-                    dwp: g::KB_AUTOREPEAT,
+                    dwp: modifiers | g::KB_AUTOREPEAT,
                     owner,
                 });
             }
@@ -15487,14 +15989,47 @@ impl Runtime {
                     this,
                 }));
             };
+            // The state is already swapped in while this controller's own wake runs; the entry
+            // holds the parked other state, so reading it here would answer from the wrong one.
+            if self.oem_res_ctl_active == Some(idx) {
+                return self.resourcectl_slot(id, this, label, name);
+            }
+            let key = self.oem_res_ctl[idx].0;
             let mut state = std::mem::take(&mut self.oem_res_ctl[idx].1);
             std::mem::swap(&mut state, &mut self.res_ctl);
-            let out = self.resourcectl_slot(id, this, label, name, true);
-            std::mem::swap(&mut state, &mut self.res_ctl);
-            self.oem_res_ctl[idx].1 = state;
+            self.oem_res_ctl[idx].1 = state; // park the state this call interrupted
+            let previous = self.oem_res_ctl_active;
+            self.oem_res_ctl_active = Some(idx);
+            let out = self.resourcectl_slot(id, this, label, name);
+            self.oem_res_ctl_active = previous;
+            // A slot may be the controller's own `Release`; the entry is looked up by address
+            // because the call can remove it (see `resource_ctl_died`).
+            self.restore_oem_state(key);
             return out;
         }
-        self.resourcectl_slot(id, this, label, name, false)
+        // The sound controller while an OEM controller's state is active: its state is parked in
+        // that OEM entry, so it is swapped back for the call.
+        if let Some(active) = self.oem_res_ctl_active {
+            let Some(active_key) = self.oem_res_ctl.get(active).map(|(obj, _)| *obj) else {
+                // The entry went with a release that ran between turns; there is no parked state
+                // to swap back, so answer from what `res_ctl` holds.
+                self.oem_res_ctl_active = None;
+                return self.resourcectl_slot(id, this, label, name);
+            };
+            let mut parked = std::mem::take(&mut self.oem_res_ctl[active].1);
+            std::mem::swap(&mut parked, &mut self.res_ctl);
+            let out = self.resourcectl_slot(id, this, label, name);
+            std::mem::swap(&mut parked, &mut self.res_ctl);
+            if let Some(at) = self
+                .oem_res_ctl
+                .iter()
+                .position(|(obj, _)| *obj == active_key)
+            {
+                self.oem_res_ctl[at].1 = parked;
+            }
+            return out;
+        }
+        self.resourcectl_slot(id, this, label, name)
     }
 
     /// One `IResourceCtl` slot, against whichever state is in `res_ctl`.
@@ -15504,7 +16039,6 @@ impl Runtime {
         this: u32,
         label: &str,
         name: &str,
-        oem: bool,
     ) -> Result<u32, Error> {
         let unimplemented = || HleError::Unimplemented {
             id,
@@ -15543,6 +16077,7 @@ impl Runtime {
                     self.res_ctl.reason = reason;
                 }
                 let was_held = self.res_ctl.held;
+                let before = self.res_ctl.status();
                 if reason == g::RESCTL_REASON_BASE {
                     // `AEEResMgr_Free`: a client that does not own the resource is refused with 41
                     // (`AEE_ENOTOWNER`); an owner frees it, the status word becomes FREE, and the
@@ -15551,22 +16086,38 @@ impl Runtime {
                         return Ok(g::AEE_ENOTOWNER);
                     }
                     self.res_ctl.held = false;
+                    if self.res_ctl.user_base {
+                        self.res_ctl.oem_phase = 0;
+                    }
+                } else if self.res_ctl.user_base {
+                    // The au 3D controller grants the first capability in the user-status word; a
+                    // later, different capability request is the attach step, whose generic
+                    // ACQUIRED state is what the pack's release branch reads.
+                    if self.res_ctl.oem_phase == 0 {
+                        self.res_ctl.oem_phase = 1;
+                        self.res_ctl.oem_grant = reason;
+                    } else if self.res_ctl.oem_phase == 1 && reason != self.res_ctl.oem_grant {
+                        self.res_ctl.oem_phase = 2;
+                    }
+                    self.res_ctl.held = true;
                 } else {
                     // `AEEResMgr_Acquire` takes a free resource; when this controller already owns
                     // it, the acquisition is a no-op that still answers success.
                     self.res_ctl.held = true;
                 }
                 if status != 0 {
-                    self.cpu.mem.write_u32(
-                        status,
-                        if self.res_ctl.held {
-                            g::RESCTL_STATUS_ACQUIRED
-                        } else {
-                            g::RESCTL_STATUS_FREE
-                        },
-                    )?;
+                    self.cpu.mem.write_u32(status, self.res_ctl.status())?;
                 }
-                if was_held != self.res_ctl.held && !oem {
+                if self.res_ctl.user_base {
+                    // The au controller keeps one registration for the whole session and reports
+                    // every move of its state word: the pack registers once, reads the status on
+                    // each callback, and never re-registers from the user-base branch. A change
+                    // matters when either end of it is a state the mask names.
+                    let after = self.res_ctl.status();
+                    if before != after && self.res_ctl.notify.0 & (before | after) != 0 {
+                        self.resource_status_notify_if(before | after)?;
+                    }
+                } else if was_held != self.res_ctl.held {
                     self.resource_status_notify()?;
                 }
                 Ok(g::AEE_SUCCESS)
@@ -15586,7 +16137,7 @@ impl Runtime {
                     // owns the resource; every other caller — including one asking about a free
                     // resource it has not taken — is told 4 (`RESCTL_STATUS_BUSY`).
                     let now = if self.res_ctl.held {
-                        g::RESCTL_STATUS_ACQUIRED
+                        self.res_ctl.status()
                     } else {
                         g::RESCTL_STATUS_BUSY
                     };
@@ -15625,25 +16176,21 @@ impl Runtime {
                     // its own choosing.
                     self.cpu.mem.write_u32(reason, self.res_ctl.reason)?;
                 }
-                Ok(if self.res_ctl.held {
-                    g::RESCTL_STATUS_ACQUIRED
-                } else {
-                    g::RESCTL_STATUS_FREE
-                })
+                Ok(self.res_ctl.status())
             }
             "OnStatusChangeNotify" => {
                 let [mask, pcb] = self.args()?;
                 if mask == 0 || pcb == 0 {
                     return Ok(g::AEE_EBADPARM);
                 }
-                if oem {
-                    // One client means no contention, so the status this mask is waiting for never
-                    // changes and there is nothing to wake. The pair is not recorded either: a wake
-                    // this host cannot route is worse than no wake, and success here is read as "you
-                    // will hear from me if it changes".
-                    return Ok(g::AEE_SUCCESS);
-                }
                 self.res_ctl.notify = (mask, pcb);
+                // The au 3D teardown releases first and arms `FREE` afterwards, so its status has to
+                // be level-triggered: the arm must see the state the controller is already in, or the
+                // callback that leaves the loading screen never runs. The sound controller keeps the
+                // edge-triggered contract, where only a later change wakes the client.
+                if self.res_ctl.user_base && self.res_ctl.status() & mask != 0 {
+                    self.resource_status_notify()?;
+                }
                 let at = |field: &str| {
                     abi::offset_of("_AEECallback", field)
                         .expect("_AEECallback is in the ABI tables")
@@ -16199,7 +16746,7 @@ impl Runtime {
     ///
     /// ⚠ **What must not happen is answering with a Qualcomm version.** A pack that asks this
     /// interface for "the version" and is told `4.0.2` has been told something this host is not —
-    /// the same reasoning `APP_NAME`'s own comment carries for the window title (`src/lib.rs:52-55`).
+    /// the same reasoning `APP_NAME`'s own comment carries for the window title.
     /// For the same reason the vendor name is **refused** rather than filled with an empty string:
     /// there is no vendor to name, and an empty answer is the "silent success" shape this repository
     /// treats as the worst.
@@ -19384,9 +19931,10 @@ impl Runtime {
             put_held(&mut out, key);
         }
         put_u32(&mut out, self.pending_release.len() as u32);
-        for (code, owner) in &self.pending_release {
+        for (code, owner, modifiers) in &self.pending_release {
             put_u32(&mut out, *code);
             put_u32(&mut out, *owner);
+            put_u32(&mut out, *modifiers);
         }
         self.display.write_state(&mut out);
         self.widgets.write_state(&mut out);
@@ -19497,7 +20045,7 @@ impl Runtime {
         let count = st.small()?;
         let mut pending_release = Vec::with_capacity(count);
         for _ in 0..count {
-            pending_release.push((st.u32()?, st.u32()?));
+            pending_release.push((st.u32()?, st.u32()?, st.u32()?));
         }
         let mut display = Display::empty();
         display.read_state(&mut st)?;
@@ -19770,6 +20318,7 @@ pub(crate) fn get_job(st: &mut crate::mem::State) -> Result<Job, String> {
 pub(crate) fn put_held(out: &mut Vec<u8>, key: &HeldKey) {
     use crate::mem::put_u32;
     put_u32(out, key.code);
+    put_u32(out, key.modifiers);
     put_u32(out, key.next);
     put_u32(out, key.owner);
 }
@@ -19778,6 +20327,7 @@ pub(crate) fn put_held(out: &mut Vec<u8>, key: &HeldKey) {
 pub(crate) fn get_held(st: &mut crate::mem::State) -> Result<HeldKey, String> {
     Ok(HeldKey {
         code: st.u32()?,
+        modifiers: st.u32()?,
         next: st.u32()?,
         owner: st.u32()?,
     })
@@ -20129,6 +20679,9 @@ impl Loose {
         put_u32_map(out, &self.dispatch.owners);
 
         put_bool(out, self.res_ctl.held);
+        put_bool(out, self.res_ctl.user_base);
+        out.push(self.res_ctl.oem_phase);
+        put_u32(out, self.res_ctl.oem_grant);
         put_u32(out, self.res_ctl.reason);
         put_u32(out, self.res_ctl.relinquish.len() as u32);
         for class in &self.res_ctl.relinquish {
@@ -20313,6 +20866,9 @@ impl Loose {
 
         let res_ctl = ResourceCtl {
             held: st.u8()? != 0,
+            user_base: st.u8()? != 0,
+            oem_phase: st.u8()?,
+            oem_grant: st.u32()?,
             reason: st.u32()?,
             relinquish: {
                 let count = st.small()?;

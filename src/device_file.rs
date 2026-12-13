@@ -80,6 +80,7 @@ pub fn to_json(profile: &DeviceProfile) -> Value {
                 ("device_info_size", Value::from(profile.device_info_size)),
                 ("platform_id", Value::from(profile.platform_id)),
                 ("ktf", Value::from(profile.ktf)),
+                ("kddi", Value::from(profile.kddi)),
                 ("dib_pixel_offset", Value::from(profile.dib_pixel_offset)),
                 ("dib_depth", Value::from(profile.dib_depth)),
                 (
@@ -406,6 +407,11 @@ pub fn from_json(value: &Value) -> Result<DeviceProfile, String> {
         }
         if let Some(v) = sec.bool("ktf")? {
             p.ktf = v;
+            p.declared.ktf = true;
+        }
+        if let Some(v) = sec.bool("kddi")? {
+            p.kddi = v;
+            p.declared.kddi = true;
         }
         if let Some(v) = sec.u32("dib_pixel_offset")? {
             p.dib_pixel_offset = v;

@@ -207,7 +207,7 @@ pub enum WatchBy {
 /// A watchpoint answers "who wrote these bytes" twice over — the trapped guest instruction, and the host
 /// method that wrote once it was in; only the second says whether content, length or destination was the
 /// wrong one, and it cannot be joined afterwards: the two records lose **opposite ends** (the call log
-/// drops its oldest half, `hle.rs:662`; this one is first-kept, `mem.rs:464`).
+/// drops its oldest half; this one is first-kept).
 #[derive(Debug, Clone, PartialEq)]
 pub struct WatchCall {
     /// Interned by `abi::label`, so stamping the in-flight call onto a watched store costs no

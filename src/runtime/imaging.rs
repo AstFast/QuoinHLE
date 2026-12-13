@@ -1148,6 +1148,15 @@ impl Runtime {
         addr: u32,
         faces: &[(&'static str, u32)],
     ) {
+        // A PNG class keeps only its face addresses: the bytes it is fed go through
+        // `resource::image`, which names the format from the bytes themselves, just as it does for
+        // the viewer door. No second feed state is needed.
+        if cls == g::AEECLSID_PNGDECODER {
+            for (_, made) in faces.iter() {
+                self.png_faces.insert(*made);
+            }
+            return;
+        }
         if cls != g::AEECLSID_JPEGDECODER {
             return;
         }
@@ -1331,17 +1340,22 @@ impl Runtime {
         if let Some(&key) = self.jpeg_faces.get(&this) {
             return self.jpeg_slot(id, this, label, name, key);
         }
+        let cls = if self.png_faces.contains(&this) {
+            g::AEECLSID_PNGDECODER
+        } else {
+            g::AEECLSID_BMPDecoder
+        };
         match name {
             // `AEEIID_IImageDecoder` is this face, `AEEIID_IForceFeed` is the one beside it, and anything
             // else is the base, which `answer_qi` answers with this same pointer.
             "QueryInterface" => {
                 let [iid, ppv] = self.args()?;
                 if iid == g::AEEIID_IForceFeed {
-                    self.return_face(g::AEECLSID_BMPDecoder, "IForceFeed", this, ppv)
+                    self.return_face(cls, "IForceFeed", this, ppv)
                 } else if iid == g::AEEIID_IImageDecoder {
-                    self.return_face(g::AEECLSID_BMPDecoder, "IImageDecoder", this, ppv)
+                    self.return_face(cls, "IImageDecoder", this, ppv)
                 } else {
-                    self.answer_qi(this, iid, ppv, &[g::AEECLSID_BMPDecoder])
+                    self.answer_qi(this, iid, ppv, &[cls])
                 }
             }
             // `int GetBitmap(IBitmap **ppiBitmap)`: "This function is used to retrieve the decoded bitmap".
@@ -1354,9 +1368,17 @@ impl Runtime {
                     return Ok(g::AEE_EBADPARM);
                 }
                 let bytes = std::mem::take(&mut self.decoder_bytes);
-                let Ok(img) = resource::bmp(&bytes) else {
+                // A BMP decoder keeps its one honest decoder. A PNG decoder goes through
+                // `resource::image`: the same sniffer-and-decoder the viewer door uses, so the
+                // bytes it accepted cannot be named one format and decoded as another.
+                let decoded = if cls == g::AEECLSID_PNGDECODER {
+                    resource::image(&[], &bytes)
+                } else {
+                    resource::bmp(&bytes)
+                };
+                let Ok(img) = decoded else {
                     self.display.note(format!(
-                        "{label}: a {}-byte feed is not a BMP this host decodes",
+                        "{label}: a {}-byte feed is not a picture this host decodes",
                         bytes.len()
                     ));
                     self.cpu.mem.write_u32(ppi, 0)?;
@@ -1373,7 +1395,12 @@ impl Runtime {
             // it has no alpha blending to answer `AEE_RO_BLEND` with.
             "GetRop" => {
                 let bytes = self.decoder_bytes.clone();
-                let rop = match resource::bmp(&bytes) {
+                let decoded = if cls == g::AEECLSID_PNGDECODER {
+                    resource::image(&[], &bytes)
+                } else {
+                    resource::bmp(&bytes)
+                };
+                let rop = match decoded {
                     Ok(img) if img.alpha.any_transparent() => g::AEE_RO_TRANSPARENT,
                     _ => g::AEE_RO_COPY,
                 };
@@ -1399,15 +1426,20 @@ impl Runtime {
         if let Some(&key) = self.jpeg_faces.get(&this) {
             return self.jpeg_slot(id, this, label, name, key);
         }
+        let cls = if self.png_faces.contains(&this) {
+            g::AEECLSID_PNGDECODER
+        } else {
+            g::AEECLSID_BMPDecoder
+        };
         match name {
             "QueryInterface" => {
                 let [iid, ppv] = self.args()?;
                 if iid == g::AEEIID_IImageDecoder {
-                    self.return_face(g::AEECLSID_BMPDecoder, "IImageDecoder", this, ppv)
+                    self.return_face(cls, "IImageDecoder", this, ppv)
                 } else if iid == g::AEEIID_IForceFeed {
-                    self.return_face(g::AEECLSID_BMPDecoder, "IForceFeed", this, ppv)
+                    self.return_face(cls, "IForceFeed", this, ppv)
                 } else {
-                    self.answer_qi(this, iid, ppv, &[g::AEECLSID_BMPDecoder])
+                    self.answer_qi(this, iid, ppv, &[cls])
                 }
             }
             // `int Write(void *pBuf, int cb)`: the encoded bytes, which accumulate until a `GetBitmap`.
