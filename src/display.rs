@@ -936,6 +936,14 @@ impl Display {
     }
 
     pub fn bitmap(&self, obj: u32) -> Option<Bitmap> {
+        // A live `IBitmap` object record is the authority for its own address. `pixel_owner`
+        // aliases a pixel base to its object (for callers handed `pBmp`), but an object arena
+        // reuses released blocks: a zero-sized DIB's pixel base sits just past its record, which
+        // is exactly where the next object lands, so a stale pixel alias must never shadow a
+        // real object record.
+        if let Some(b) = self.bitmaps.get(&obj) {
+            return Some(*b);
+        }
         let obj = self.pixel_owner.get(&obj).copied().unwrap_or(obj);
         self.bitmaps.get(&obj).copied()
     }
@@ -976,7 +984,11 @@ impl Display {
     /// black shapes for a whole frame. An app that never touches the struct gets back the bytes we wrote,
     /// so for every other pack in the sample set this is a no-op.
     pub fn sync_bitmap(&mut self, mem: &Mem, obj: u32) -> HResult<()> {
-        let obj = self.pixel_owner.get(&obj).copied().unwrap_or(obj);
+        let obj = if self.bitmaps.contains_key(&obj) {
+            obj
+        } else {
+            self.pixel_owner.get(&obj).copied().unwrap_or(obj)
+        };
         let Some(mut b) = self.bitmaps.get(&obj).copied() else {
             return Ok(());
         };
@@ -1004,7 +1016,9 @@ impl Display {
             trans & 0xffff
         };
         self.bitmaps.insert(obj, b);
-        self.pixel_owner.insert(b.px, obj);
+        if b.width > 0 && b.height > 0 {
+            self.pixel_owner.insert(b.px, obj);
+        }
         Ok(())
     }
 
@@ -3661,7 +3675,9 @@ impl Display {
             color & 0xffff
         };
         self.bitmaps.insert(obj, b);
-        self.pixel_owner.insert(b.px, obj);
+        if b.width > 0 && b.height > 0 {
+            self.pixel_owner.insert(b.px, obj);
+        }
         Ok(g::AEE_SUCCESS)
     }
 
@@ -3720,7 +3736,9 @@ impl Display {
             (pitch & 0xffff) | (u32::from(b.cnt_rgb) << 16),
         )?;
         self.bitmaps.insert(addr, made);
-        self.pixel_owner.insert(made.px, addr);
+        if made.width > 0 && made.height > 0 {
+            self.pixel_owner.insert(made.px, addr);
+        }
         // `DIB_NewEx` carries `ncTransparent` across. The **field** is what gets copied, not the
         // record's colour: a pack reads this number back through `GetTransparencyColor`, and an index
         // that went out through `NativeToRGB`/`RGBToNative` does not always come back as itself.
@@ -3781,7 +3799,11 @@ impl Display {
         };
         let (obj, px) = new_bitmap_object(mem, hle, &seed, self.dib_pixel_offset, false)?;
         self.bitmaps.insert(obj, Bitmap { obj, px, ..seed });
-        self.pixel_owner.insert(px, obj);
+        // The record wins for this address from here on; a stale pixel alias on it is gone.
+        self.pixel_owner.remove(&obj);
+        if width > 0 && height > 0 {
+            self.pixel_owner.insert(px, obj);
+        }
         Ok(obj)
     }
 
@@ -4209,7 +4231,9 @@ impl Display {
             self.drop_ref(mem, hle, state.dest)?;
         }
         if let Some(b) = self.bitmaps.remove(&addr) {
-            self.pixel_owner.remove(&b.px);
+            // `b.px` may have been restated by the pack since creation, so the creation-time
+            // alias would survive a remove of one key; drop everything owned by this object.
+            self.pixel_owner.retain(|_, owner| *owner != addr);
             // A picture's transparency record belongs to the bitmap it was laid out into, so it
             // leaves with it — nothing else can name this object again.
             self.alphas.remove(&addr);

@@ -3664,3 +3664,60 @@ fn updating_the_device_bitmap_takes_a_screen() {
         "two calls are two frames: this slot has no defer flag to coalesce them"
     );
 }
+
+/// A zero-sized DIB's creation-time pixel base is one past its record, which is where the next
+/// object in the arena lands. Its pixel alias must never outlive the bitmap or shadow a live
+/// object record: a pack asks `CreateDIBitmap(8, 0, 0)`, restates `pBmp`/`pRGB`/geometry, and keys
+/// its sprites with `RGBToNative(RGB_MASK_COLOR)`. A stale alias answered that call from another
+/// bitmap's palette, so the transparency key never matched and transparent blits painted solid
+/// blocks across the frame.
+#[test]
+fn a_pixel_alias_never_shadows_a_live_bitmap_or_outlives_its_owner() {
+    let mut mem = Mem::new();
+    mem.set_heap(layout::HEAP_BASE, layout::HEAP_LIMIT);
+    let mut hle = Hle::new();
+    let mut d = Display::new(&mut mem, &mut hle, 8, 4, 16).unwrap();
+
+    let a = d.new_bitmap(&mut mem, &mut hle, 4, 4, 8).unwrap();
+    let b = d.new_bitmap(&mut mem, &mut hle, 4, 4, 8).unwrap();
+    // Forge arena reuse: b's address was once a pixel base aliased to a.
+    d.pixel_owner.insert(b, a);
+    assert_eq!(
+        d.bitmap(b).unwrap().obj,
+        b,
+        "a live bitmap record wins over a stale pixel alias"
+    );
+    // sync_bitmap must also read b's own public IDIB, not a's.
+    let cx = abi::offset_of("IDIB", "cx").unwrap();
+    mem.write_u32(b + cx, 3 | (5 << 16)).unwrap();
+    d.sync_bitmap(&mem, b).unwrap();
+    assert_eq!(
+        (d.bitmap(b).unwrap().width, d.bitmap(b).unwrap().height),
+        (3, 5)
+    );
+    assert_eq!(
+        (d.bitmap(a).unwrap().width, d.bitmap(a).unwrap().height),
+        (4, 4)
+    );
+
+    // A pack may restate pBmp after creation; Release still drops every alias owned by the object.
+    let creation_px = a + DIB_PIXEL_OFFSET;
+    let restated_px = mem.alloc(16, 4).unwrap();
+    mem.write_u32(a + abi::offset_of("IDIB", "pBmp").unwrap(), restated_px)
+        .unwrap();
+    d.sync_bitmap(&mem, a).unwrap();
+    assert_eq!(d.bitmap(a).unwrap().px, restated_px);
+    d.pixel_owner.insert(creation_px, a);
+    d.forget(&mut mem, &mut hle, a).unwrap();
+    assert!(
+        !d.pixel_owner.values().any(|owner| *owner == a),
+        "every pixel alias owned by the released bitmap goes with it, not just its current pBmp"
+    );
+
+    // A zero-sized bitmap has no pixels, so its one-past-the-record px must not become an alias.
+    let z = d.new_bitmap(&mut mem, &mut hle, 0, 0, 8).unwrap();
+    assert!(
+        !d.pixel_owner.contains_key(&(z + DIB_PIXEL_OFFSET)),
+        "a zero-sized DIB's px is another object's address, not a pixel base"
+    );
+}
