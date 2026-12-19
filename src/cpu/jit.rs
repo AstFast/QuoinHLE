@@ -83,6 +83,18 @@ pub const COMPILE_BUDGET_PER_TURN: u32 = 512;
 /// moment the backend reaches it.
 const HALT_TRAP: u32 = 0xE120_0070;
 
+/// Measurement switch for the browser JIT's segmented dispatch path: on by default, off puts the
+/// host back on the old per-call [`Backend::run`] path for a same-binary A/B.
+#[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+static WASM_INLINE_HLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
+/// Turn the segmented browser path on or off (`setInlineHle` on the Web session).
+#[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+pub fn set_wasm_inline_hle(on: bool) {
+    WASM_INLINE_HLE.store(on, Ordering::Relaxed);
+}
+
 /// The diagnostic flag is read once at startup: `SVC` is the hot path and `env::var` has no
 /// business being there.
 fn debug_on() -> bool {
@@ -294,6 +306,11 @@ pub struct Jit {
     /// `u64::MAX` is the "not published yet" sentinel, forcing the windows to be set up on the first
     /// entry into the backend.
     window_gen: u64,
+    /// The `Mem::map_generation` when the halt sentinel was last confirmed. Loading remaps pages
+    /// (which advances `map_generation`), so the sentinel is re-checked whenever pages were added
+    /// or removed instead of on every entry into the backend — once per host call on an
+    /// SVC-heavy guest. `u64::MAX` forces the first check.
+    halt_gen: u64,
     /// How many non-empty spans the last published window set held. Diagnostic: `QUOIN_STATS`
     /// shows it as `win 7`, because "does the stack have a window at all" is invisible once the
     /// window count is truncated — and it decides whether each access on the stack is inlined
@@ -303,6 +320,26 @@ pub struct Jit {
     /// that never calls [`Cpu::enable_wasm_jit`] — which is every platform but the browser.
     #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
     wasm: Option<WasmHost>,
+    /// Whether this frame may still build regions. Opened once per pump by
+    /// [`Backend::begin_frame`] and spent by the first [`Backend::run`] of that frame.
+    ///
+    /// It starts closed on purpose: the load phase is not a frame, so it compiles nothing.
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    wasm_credit_open: bool,
+    /// Region-entry filter for the fallback interpreter, kept across slices and rebuilt only when
+    /// the backend's entry set changes (its version moves).
+    ///
+    /// It used to be a local of `run_wasm_slice`, which meant every 64k-instruction slice that
+    /// interpreted anything collected every cached entry out of the backend's hash map and built
+    /// a fresh table: an eight-hundred-entry allocation per slice once the warm-up compiled the
+    /// guest's loops.
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    wasm_entries: Option<(u64, super::RegionEntries)>,
+    /// Next retired-instruction count at which the segmented path polls finished background
+    /// compiles. Kept here rather than per segment so the browser host poll keeps the slice cadence
+    /// instead of running at every HLE boundary.
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    wasm_poll_at: u64,
 }
 
 /// What the kernel keeps on its side of the WebAssembly backend.
@@ -325,14 +362,60 @@ struct WasmHost {
 #[repr(C, align(4096))]
 struct WasmState([u8; 4096]);
 
-/// How many new regions one turn may build.
+/// How many new regions one frame may build.
 ///
 /// A region is a whole module: compiling and instantiating one in a browser costs milliseconds,
-/// not the microseconds `dynasm` spends per x64 block. The turn therefore ends after a few, and
-/// the interpreter carries the guest until the next turn adds more — the same trade
-/// `COMPILE_BUDGET_PER_TURN` makes on the desktop, with a size the browser can afford.
+/// not the microseconds `dynasm` spends per x64 block. A frame therefore ends after a few, and the
+/// interpreter carries the guest until the next one adds more — the same trade
+/// `COMPILE_BUDGET_PER_TURN` makes on the desktop, with a size the browser can afford. The period
+/// is the frame rather than the turn because a frame is also the only place the browser can land
+/// the compiles it starts (see [`Backend::begin_frame`]).
 #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
 const WASM_REGIONS_PER_TURN: u32 = 16;
+
+/// Which slice of the demand distribution the browser spends its frame credit on.
+///
+/// A narrower slice keeps compile slots for entries whose calls actually pay for the per-call
+/// host boundary (measured on two real packs with the same binary switch).
+#[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+const WASM_DEMAND_SHARE: usize = 128;
+
+/// Blocks a single compiled region may group.
+///
+/// Measured at 120 steps after the window fixes (min_hits 128): 16 blocks gave 104 regions /
+/// 65.6M compiled instructions and ratio ~0.68 vs the interpreter; 32 blocks grouped 1,363 blocks
+/// into 99 regions, cut `region_calls` from ~400k to ~27k and reached ratio ~0.555; 64 blocks added
+/// little (ratio ~0.564) while inflating each module. With min_hits 16 the 32-block setting runs
+/// ~890 instructions per call and compiles ~91.5% of the guest's retired instructions.
+#[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+const WASM_REGION_BLOCKS: usize = 32;
+
+/// Whether the handback interpreter returns to the backend for a PC sample every
+/// [`WASM_SAMPLE_STRIDE`] instructions.
+///
+/// With handback the backend only observes the PC at `run_wasm` calls, so without sampling the
+/// demand counts stay at one per slice and no entry is ever compiled. Sampling feeds those counts
+/// and, once the wasm layout actually covers image/stack/heap (see the republish and premap notes
+/// in `library.rs`/`cpu/jit.rs`), the compiled regions run long enough to pay for both the sampling
+/// and the per-instruction region-entry check: measured below the plain interpreter at 120 steps.
+#[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+const WASM_SAMPLING: bool = true;
+
+/// Instructions the sampled handback interpreter serves between backend calls
+/// ([`WASM_SAMPLING`]). Prime so the sample points do not alias with power-of-two loop lengths.
+#[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+const WASM_SAMPLE_STRIDE: u64 = 1021;
+
+/// Minimum requests before the browser compiles an entry at all.
+///
+/// With [`WASM_SAMPLING`] one request arrives per sample that lands on the entry (roughly one per
+/// `stride` executed instructions), so this floor is in samples. Measured at 120 steps with the
+/// fixed window set and 32-block regions: 64 → 155 regions / 74.2M compiled instructions / ratio
+/// ~0.503; 32 → 134 regions / 75.1M / ~0.493; 16 → 195 regions / 93.0M (~91.5% of retired
+/// instructions), 104k region calls (~890 instructions/call) and ratio ~0.364; 8 → 210 regions but
+/// 208k region calls (smaller fragments) and ~0.442. Sixteen is the sweet spot here.
+#[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+const WASM_DEMAND_MIN_HITS: u16 = 16;
 
 // Move safety: `Bridge::mem` is set only in `run_jit` and read only during
 // `run_cached_counted`; the pointer can go stale when `Cpu` is moved, but every entry into the
@@ -371,9 +454,16 @@ impl Jit {
             core,
             last_pc: 0,
             window_gen: u64::MAX,
+            halt_gen: u64::MAX,
             windows: 0,
             #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
             wasm: None,
+            #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+            wasm_credit_open: false,
+            #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+            wasm_entries: None,
+            #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+            wasm_poll_at: 0,
         }
     }
 
@@ -385,36 +475,62 @@ impl Jit {
     #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
     fn with_wasm(factory: fn() -> Box<dyn WasmRuntime>, mem: &Mem) -> Self {
         let mut jit = Self::new();
+        // The core's `jit_enabled` gates its native x86-64 block compiler. A wasm32 host never
+        // has that backend, and leaving it on made every interpreted block spend a unit of the
+        // shared compile quota trying the off-target placeholder compile, starving wasm regions.
+        jit.core.set_jit_enabled(false);
         let state = Box::new(WasmState([0u8; 4096]));
         let layout = publish_wasm_layout(mem, state.0.as_ptr() as u32);
         jit.core.set_wasm_runtime(Some((factory)()), layout);
+        // Blocks without a compiled region are handed back to this CPU's own interpreter
+        // (`RegionEntries` + `run_interpreter_until`) instead of the crate's slower fallback.
+        jit.core.set_wasm_handback(true);
         // A shared-memory host has no per-region RAM — a region is compiled code only — so the
         // cache is sized for the working set: every eviction costs a synchronous module compile in
         // the worker, and that compile is what delays the next frame (and its audio pull).
         if let Some(backend) = jit.core.wasm_backend_mut() {
             backend.set_cache_limits(512, 256);
+            // The frame's credit is scarce: spend it only on entries that keep asking, not on
+            // every first-sighting. `set_wasm_demand(false, _)` still selects OnEntry for A/B.
+            backend.set_compile_policy(rynarmic::backend::wasm::CompilePolicy::Demand);
+            backend.set_demand_share(WASM_DEMAND_SHARE);
+            backend.set_demand_min_hits(WASM_DEMAND_MIN_HITS);
+            backend.set_max_region_blocks(WASM_REGION_BLOCKS);
         }
-        // The windows were just published into the layout; the next entry must not republish and
-        // throw away the regions for no reason.
-        jit.window_gen = mem.window_generation();
+        // Do NOT stamp `window_gen` with the generation at installation time here: this hook runs
+        // before `RT::load` maps the module image and the stack, and `Mem::map` deliberately does
+        // not advance `window_generation`. Publishing now froze a layout with neither the image
+        // (hot PC-relative literal loads) nor the stack (every push/pop) in a window, so nearly
+        // every compiled call side-exited after a few instructions. Leave `window_gen` at its
+        // sentinel; the first `Backend::run` (which happens after the load, at AEEMod_Load) sees
+        // the generation mismatch, republishes the complete layout and drops the empty early
+        // backend state before any region exists.
         jit.wasm = Some(WasmHost { state, layout });
         jit
     }
 
     /// Drive one slice through the WebAssembly backend, falling back to one interpreted instruction
-    /// per side exit. Returns the instructions the modules retired (the interpreted side-exit
-    /// instructions have already charged `cpu.steps` themselves) and a terminal stop, if any.
+    /// per side exit. Returns the instructions the modules retired this slice and a terminal stop,
+    /// if any. They are already on `cpu.steps`: the host charges virtual time from that total at
+    /// every host call, so a count that only arrived when the slice ended would make each call
+    /// inside it look like a whole slice of work (see the note where the module returns).
     ///
     /// The host is a shared-memory one: the emitted modules import the machine's own linear memory
     /// and the published windows point straight at `Mem`'s pages, so there is nothing to seed or
     /// flush — the guest's writes are the modules' writes.
     #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
     fn run_wasm_slice(&mut self, cpu: &mut Cpu, budget: u64) -> (u64, Option<Stop>) {
-        // `done` is what the modules retired (the caller adds it to `steps`); `spent` also counts
-        // the instructions interpreted on side exits, so a guest that lives on side exits cannot
-        // run past the slice and starve the cancel checkpoint.
+        // `done` is what the modules retired; `spent` also counts the instructions interpreted on
+        // side exits, so a guest that lives on side exits cannot run past the slice and starve the
+        // cancel checkpoint.
         let mut done = 0u64;
         let mut spent = 0u64;
+        // Poll finished background compiles once per slice: the inner loop below calls
+        // `run_wasm_unpolled` at every sample point, and polling the host runtime there crossed
+        // into JavaScript once per pending ticket per sample.
+        self.core.wasm_poll_pending();
+        // The region-entry filter lives on `self` (see `Jit::wasm_entries`), so a slice that
+        // interprets blocks does not rebuild the table unless the backend's entry set moved.
         while spent < budget {
             {
                 let core = &mut self.core;
@@ -422,7 +538,14 @@ impl Jit {
                 core.state.cpsr = Cpsr::from_bits(cpu.cpsr);
                 core.state.r[..REGS].copy_from_slice(&cpu.r);
             }
-            let run = self.core.run_wasm(budget - spent);
+            let run = self.core.run_wasm_unpolled(budget - spent);
+            // Charged before this function can leave, which is what the guest's own clock depends
+            // on: a module that raises `SVC` comes back here with the few instructions it ran, and
+            // the host asks `GetTimeMS` two instructions later — the answer has to count exactly
+            // those. Adding the slice's total once at the end made every host call inside the slice
+            // look like a slice's worth of execution, so a guest polling for its next frame saw
+            // time jump in 65k-instruction steps and waited several times as long as it meant to.
+            cpu.steps = cpu.steps.saturating_add(run.executed);
             {
                 let core = &self.core;
                 cpu.r.copy_from_slice(&core.state.r[..REGS]);
@@ -449,6 +572,46 @@ impl Jit {
                         other => return (done, Some(other)),
                     }
                 }
+                WasmStop::Fallback => {
+                    // No compiled region at this PC: serve blocks on this CPU's own interpreter
+                    // (roughly twice the crate fallback's speed) until the PC enters a cached
+                    // region entry, the next sample point comes round, or the slice budget ends.
+                    // Sampling matters: the backend only sees a PC when `run_wasm` is called, so
+                    // returning every `WASM_SAMPLE_STRIDE` instructions feeds the demand counts
+                    // that decide which single-block regions the frame then compiles.
+                    let version = self.core.wasm_region_version();
+                    if self
+                        .wasm_entries
+                        .as_ref()
+                        .is_none_or(|(seen, _)| *seen != version)
+                    {
+                        let list = self.core.wasm_region_entries();
+                        self.wasm_entries = Some((version, super::RegionEntries::new(&list)));
+                    }
+                    let filter = &self.wasm_entries.as_ref().expect("just filled").1;
+                    let slice = if WASM_SAMPLING {
+                        (budget - spent).min(WASM_SAMPLE_STRIDE)
+                    } else {
+                        budget - spent
+                    };
+                    let before = cpu.steps;
+                    let stop = if filter.is_empty() {
+                        cpu.run_interpreter(slice)
+                    } else {
+                        cpu.run_interpreter_until(slice, filter)
+                    };
+                    let took = cpu.steps.saturating_sub(before);
+                    done = done.saturating_add(took);
+                    spent = spent.saturating_add(took);
+                    match stop {
+                        Stop::Budget { .. } => {
+                            if took == 0 {
+                                break;
+                            }
+                        }
+                        other => return (done, Some(other)),
+                    }
+                }
                 WasmStop::Raised(kind) => return (done, Some(stop_from_exception(cpu, kind))),
                 WasmStop::Exception => {
                     return (done, run.exception.map(|kind| stop_from_exception(cpu, kind)));
@@ -459,6 +622,7 @@ impl Jit {
                     let layout = self.wasm.as_ref().map_or_else(WasmLayout::default, |h| h.layout);
                     self.core.set_wasm_runtime(None, layout);
                     self.wasm = None;
+                    self.wasm_entries = None;
                     let stop = cpu.run_interpreter(budget - spent);
                     return match stop {
                         Stop::Budget { .. } => (done, None),
@@ -524,10 +688,218 @@ impl Jit {
     /// Written only when the word is wrong: the load path can map this page again
     /// (`load_library`), so every entry into the backend confirms it, at the price of one read and
     /// a compare.
-    fn install_halt_trap(&self, cpu: &mut Cpu) {
+    fn install_halt_trap(&mut self, cpu: &mut Cpu) {
+        let gen = cpu.mem.map_generation();
+        if gen == self.halt_gen {
+            return;
+        }
+        self.halt_gen = gen;
         let halt = crate::layout::HALT;
         if cpu.mem.read_u32(halt).ok() != Some(HALT_TRAP) {
             let _ = cpu.mem.write_u32(halt, HALT_TRAP);
+        }
+    }
+}
+
+#[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+impl Jit {
+    /// Refresh the fallback interpreter's region-entry filter when the backend's entry set moved.
+    fn refresh_wasm_entries(&mut self) {
+        let version = self.core.wasm_region_version();
+        let stale = match &self.wasm_entries {
+            Some((seen, _)) => *seen != version,
+            None => true,
+        };
+        if stale {
+            let list = self.core.wasm_region_entries();
+            self.wasm_entries = Some((version, super::RegionEntries::new(&list)));
+        }
+    }
+
+    /// One host-driven segment of the browser JIT.
+    ///
+    /// The fallback interpreter runs directly on `cpu`'s live state. When an inline HLE dispatch
+    /// returns to the guest, the entry PC is fed to the backend's demand table directly
+    /// (`wasm_observe`) instead of mirroring registers; the state is copied into the backend only
+    /// for a full probe or a compiled-region call. A `Stop::Hle` returns to the host with the same
+    /// register/branch state the old exit through [`Backend::run`] produced, so the host can call
+    /// `Runtime::dispatch` and resume this loop without repeating the backend entry checks.
+    ///
+    /// The demand probe starts a fresh sampling window at every HLE boundary, matching the window
+    /// the old per-call `run_wasm_slice` reset after its own probe there.
+    fn run_wasm_segment_inner(
+        &mut self,
+        cpu: &mut Cpu,
+        budget: u64,
+        seg: &mut super::WasmSegment,
+    ) -> Stop {
+        if self.wasm.is_none() || !WASM_INLINE_HLE.load(Ordering::Relaxed) {
+            return Backend::run(self, cpu, budget);
+        }
+        let limit = cpu.steps.saturating_add(budget);
+        // The halt trap: confirmed on every entry (loading remaps pages), one read and a compare.
+        self.install_halt_trap(cpu);
+        // Same frame-credit rule as `Backend::run`: only the first entry into the backend in a
+        // frame opens the credit; a later one must keep what remains of the frame's quota.
+        if self.wasm_credit_open {
+            self.wasm_credit_open = false;
+            self.core.set_compile_budget(Some(WASM_REGIONS_PER_TURN));
+        } else if self.core.compile_budget().is_none() {
+            self.core.set_compile_budget(Some(0));
+        }
+        // The window set is republished only when the invalidation generation changes.
+        let gen = cpu.mem.window_generation();
+        if gen != self.window_gen {
+            self.core.invalidate_code_cache();
+            let published = publish_windows(&cpu.mem);
+            self.windows = published.iter().filter(|w| w.is_some()).count();
+            self.core.memory.windows = published;
+            self.window_gen = gen;
+            if let Some(host) = self.wasm.as_mut() {
+                let layout = publish_wasm_layout(&cpu.mem, host.state.0.as_ptr() as u32);
+                host.layout = layout;
+                if let Some(backend) = self.core.wasm_backend_mut() {
+                    backend.set_layout(layout);
+                }
+            }
+        }
+        {
+            let mem_ptr: *mut Mem = &mut cpu.mem;
+            self.core.memory.mem = mem_ptr;
+        }
+        let mut observe_entry = seg.interp_left > 0;
+        loop {
+            if cpu.pc == crate::layout::HALT {
+                return Stop::Halted { addr: cpu.pc };
+            }
+            if cpu.steps >= limit {
+                return Stop::Budget { steps: cpu.steps };
+            }
+            cpu.checkpoint_progress();
+            if cpu.steps >= cpu.cancel_at {
+                match &cpu.cancel {
+                    Some(flag) if flag.load(Ordering::Relaxed) => {
+                        return Stop::Cancelled { pc: cpu.pc }
+                    }
+                    Some(_) => cpu.cancel_at = cpu.steps.saturating_add(CANCEL_LOOK),
+                    None => cpu.cancel_at = u64::MAX,
+                }
+            }
+            if observe_entry {
+                observe_entry = false;
+                // A dispatch returned the guest while the interpreter still had sample budget
+                // left. Count the demand for the return PC without mirroring state; a compiled
+                // region there forces a full probe, otherwise the old per-HLE probe's fresh
+                // sampling window starts over from here.
+                if self.core.wasm_observe(cpu.pc, cpu.thumb()) {
+                    seg.interp_left = 0;
+                } else {
+                    let left = limit.saturating_sub(cpu.steps);
+                    seg.interp_left = if WASM_SAMPLING {
+                        left.min(WASM_SAMPLE_STRIDE)
+                    } else {
+                        left
+                    };
+                }
+            }
+            if seg.interp_left == 0 {
+                // Poll finished background compiles on the slice cadence, not once per HLE.
+                if cpu.steps >= self.wasm_poll_at {
+                    self.core.wasm_poll_pending();
+                    self.wasm_poll_at = cpu.steps.saturating_add(CANCEL_LOOK);
+                }
+                {
+                    let core = &mut self.core;
+                    core.state.set_pc(cpu.pc);
+                    core.state.cpsr = Cpsr::from_bits(cpu.cpsr);
+                    core.state.r[..REGS].copy_from_slice(&cpu.r);
+                }
+                // Cap one backend call at the same slice length the turn-at-a-time path used, so
+                // polling, cancel/progress checkpoints and JS responsiveness keep their cadence
+                // even when the guest chains compiled regions across the whole turn budget.
+                let mut slice = limit.saturating_sub(cpu.steps).min(CANCEL_LOOK);
+                if let Some(n) = slice_cap() {
+                    slice = slice.min(n);
+                }
+                let run = self.core.run_wasm_unpolled(slice);
+                cpu.steps = cpu.steps.saturating_add(run.executed);
+                {
+                    let core = &self.core;
+                    cpu.r.copy_from_slice(&core.state.r[..REGS]);
+                    cpu.pc = core.state.pc();
+                    cpu.cpsr = core.state.cpsr.bits();
+                }
+                self.last_pc = cpu.pc;
+                match run.stop {
+                    WasmStop::Budget | WasmStop::CompileBudget => {
+                        if run.executed == 0 {
+                            return Stop::Budget { steps: cpu.steps };
+                        }
+                    }
+                    WasmStop::SideExit(_) => match cpu.run_interpreter(1) {
+                        Stop::Budget { .. } => {}
+                        other => return other,
+                    },
+                    WasmStop::Fallback => {
+                        let left = limit.saturating_sub(cpu.steps);
+                        seg.interp_left = if WASM_SAMPLING {
+                            left.min(WASM_SAMPLE_STRIDE)
+                        } else {
+                            left
+                        };
+                    }
+                    WasmStop::Raised(kind) => return stop_from_exception(cpu, kind),
+                    WasmStop::Exception => {
+                        if let Some(kind) = run.exception {
+                            return stop_from_exception(cpu, kind);
+                        }
+                        if run.executed == 0 {
+                            return Stop::Budget { steps: cpu.steps };
+                        }
+                    }
+                    WasmStop::EngineTrap | WasmStop::NotInstalled => {
+                        let layout = self
+                            .wasm
+                            .as_ref()
+                            .map_or_else(WasmLayout::default, |h| h.layout);
+                        self.core.set_wasm_runtime(None, layout);
+                        self.wasm = None;
+                        self.wasm_entries = None;
+                        let stop = cpu.run_interpreter(limit - cpu.steps);
+                        return match stop {
+                            Stop::Budget { .. } => Stop::Budget { steps: cpu.steps },
+                            other => other,
+                        };
+                    }
+                }
+                continue;
+            }
+            // Fallback interpreter: operates on `cpu` directly, with no state mirror.
+            self.refresh_wasm_entries();
+            let left = limit.saturating_sub(cpu.steps);
+            let slice = seg.interp_left.min(left);
+            let filter = &self.wasm_entries.as_ref().expect("just filled").1;
+            let before = cpu.steps;
+            let stop = if filter.is_empty() {
+                cpu.run_interpreter(slice)
+            } else {
+                cpu.run_interpreter_until(slice, filter)
+            };
+            let took = cpu.steps.saturating_sub(before);
+            seg.interp_left = seg.interp_left.saturating_sub(took);
+            match stop {
+                Stop::Budget { .. } => {
+                    if took == 0 {
+                        return Stop::Budget { steps: cpu.steps };
+                    }
+                    if took < slice {
+                        // Stopped at a compiled region entry before the sample window ended: let
+                        // the next iteration hand control to the backend.
+                        seg.interp_left = 0;
+                    }
+                }
+                other => return other,
+            }
         }
     }
 }
@@ -630,7 +1002,27 @@ impl Backend for Jit {
         // one. The desktop quota (`COMPILE_BUDGET_PER_TURN`) is unrelated to this backend.
         #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
         if self.wasm.is_some() {
-            self.core.set_compile_budget(Some(WASM_REGIONS_PER_TURN));
+            // One frame pays for one turn's compiles, and the frame is the only place a browser can
+            // land them (see `Backend::begin_frame`): the first slice of a frame opens the credit,
+            // every later slice in the same frame interprets. The load phase never opens it, so a
+            // module's own start-up code — which runs once, and runs inside a call that cannot
+            // yield, so nothing it compiles can arrive until it is over — is interpreted instead of
+            // compiled. That is what turns an eleven-second boot into an interpreted one, and it
+            // costs nothing later: the applet's hot code is compiled from its first frame on.
+            //
+            // `self.wasm` is entered once per run, not once per frame: a pump answers several
+            // guest jobs and each one calls back in. Only the first entry of the frame may open
+            // the credit; later entries must keep the remainder of the frame's quota instead of
+            // overwriting it with zero (that wiped it after the first run's handful of entries,
+            // so a frame effectively compiled only those and left every other entry deferred).
+            // Outside a frame (the load phase) the budget is `None`; pin it to zero so start-up
+            // code is interpreted, matching the rule above.
+            if self.wasm_credit_open {
+                self.wasm_credit_open = false;
+                self.core.set_compile_budget(Some(WASM_REGIONS_PER_TURN));
+            } else if self.core.compile_budget().is_none() {
+                self.core.set_compile_budget(Some(0));
+            }
         }
 
         // The window set is republished only when the invalidation generation changes; mapping the
@@ -704,7 +1096,8 @@ impl Backend for Jit {
             #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
             if self.wasm.is_some() {
                 let (executed, stop) = self.run_wasm_slice(cpu, slice);
-                cpu.steps = cpu.steps.saturating_add(executed);
+                // The slice charged its own instructions as each module came back: the host's clock
+                // reads `cpu.steps` at every host call, including the ones inside a slice.
                 if let Some(stop) = stop {
                     return stop;
                 }
@@ -753,6 +1146,21 @@ impl Backend for Jit {
         }
     }
 
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    fn wasm_segment_mode(&self) -> bool {
+        self.wasm.is_some() && WASM_INLINE_HLE.load(Ordering::Relaxed)
+    }
+
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    fn run_wasm_segment(
+        &mut self,
+        cpu: &mut Cpu,
+        budget: u64,
+        seg: &mut super::WasmSegment,
+    ) -> Stop {
+        self.run_wasm_segment_inner(cpu, budget, seg)
+    }
+
     fn name(&self) -> &'static str {
         "rynarmic"
     }
@@ -767,6 +1175,77 @@ impl Backend for Jit {
 
     fn set_compile_budget(&mut self, budget: Option<u32>) {
         self.core.set_compile_budget(budget);
+    }
+
+    /// Opens the frame's compile credit for the browser backend.
+    ///
+    /// A pump is the one moment a browser gets its thread back, and therefore the only moment a
+    /// background compile can land. So the frame, not the slice, is the period this backend
+    /// budgets for: one frame builds one turn's worth of regions and interprets the rest, which
+    /// keeps every single frame inside the interpreter's own cost instead of paying for a compile
+    /// it cannot use yet.
+    fn begin_frame(&mut self) {
+        #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+        if self.wasm.is_some() {
+            self.wasm_credit_open = true;
+        }
+    }
+
+    fn wasm_counters(&self) -> Option<[u32; 6]> {
+        #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+        if let Some(counters) = self.core.wasm_backend().map(|backend| backend.counters()) {
+            return Some([
+                counters.regions_compiled as u32,
+                counters.regions_queued as u32,
+                counters.regions_async_ready as u32,
+                counters.regions_evicted as u32,
+                counters.regions_deferred as u32,
+                counters.blocks_compiled as u32,
+            ]);
+        }
+        None
+    }
+
+    fn set_wasm_demand(&mut self, demand: bool, share: usize) {
+        #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+        if let Some(backend) = self.core.wasm_backend_mut() {
+            backend.set_compile_policy(if demand {
+                rynarmic::backend::wasm::CompilePolicy::Demand
+            } else {
+                rynarmic::backend::wasm::CompilePolicy::OnEntry
+            });
+            if demand {
+                backend.set_demand_share(share);
+                backend.set_demand_min_hits(WASM_DEMAND_MIN_HITS);
+            }
+        }
+    }
+
+    fn wasm_churn(&self) -> Option<[u32; 6]> {
+        #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+        if let Some(counters) = self.core.wasm_backend().map(|backend| backend.counters()) {
+            return Some([
+                counters.instructions_compiled.min(u32::MAX as u64) as u32,
+                counters.region_calls as u32,
+                counters.side_exits as u32,
+                counters.side_exit_sites as u32,
+                counters.regions_evicted as u32,
+                counters.regions_deferred as u32,
+            ]);
+        }
+        None
+    }
+
+    fn wasm_side_exits(&self) -> Vec<u32> {
+        #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+        if let Some(backend) = self.core.wasm_backend() {
+            let mut flat = Vec::new();
+            for (pc, page, count) in backend.side_exit_sites().into_iter().take(24) {
+                flat.extend_from_slice(&[pc, page, count]);
+            }
+            return flat;
+        }
+        Vec::new()
     }
 
     fn default_compile_budget(&self) -> Option<u32> {

@@ -233,7 +233,7 @@ fn a_long_run_keeps_counting_after_the_history_stops_growing() {
             id,
             label: "IShell::CreateInstance",
             this: 0,
-            args: Vec::new(),
+            args: crate::hle::Args::new(),
             text: Vec::new(),
             retval: 0,
             steps: 0,

@@ -35,6 +35,7 @@ pub mod device_file;
 pub mod disasm;
 pub mod display;
 pub mod encoding;
+mod fasthash;
 pub mod file;
 pub mod firmware;
 pub mod font;
@@ -88,6 +89,11 @@ pub mod tls;
 #[path = "test/comments.rs"]
 mod comments;
 
+/// What the version string the ABI carries has to hold. See [`test/version.rs`].
+#[cfg(test)]
+#[path = "test/version.rs"]
+mod version_string;
+
 pub mod virtual_lib;
 pub mod web;
 pub mod widget;
@@ -99,6 +105,38 @@ pub use mem::Mem;
 /// deliberately neither of the two words the platform it emulates was sold under — those are marks, and
 /// a title bar is the least defensible place to borrow one.
 pub const APP_NAME: &str = "QuoinHLE";
+
+/// The version this build answers with, read from the manifest rather than written here, so a
+/// report, a window and `VERSION` at the root cannot disagree.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// [`VERSION`]'s bytes plus the terminator: the length of [`QUOIN_VERSION`].
+pub const VERSION_LEN: usize = VERSION.len() + 1;
+
+/// [`VERSION`] at one fixed symbol, NUL-terminated, for a host that reaches this crate across an
+/// ABI instead of by path — `extern const unsigned char QUOIN_VERSION[];` on the other side.
+///
+/// A front end compares what it finds here with the version it was built against. Rebuilding the
+/// core under a front end that was not rebuilt leaves the two agreeing on every type and every
+/// call, so nothing else reports that difference until a slot changes meaning — this string is
+/// what can be checked before that happens.
+///
+/// A `static`, never a `static mut`: a version is read.
+#[used]
+#[no_mangle]
+pub static QUOIN_VERSION: [u8; VERSION_LEN] = cstr(VERSION);
+
+/// `text` as a NUL-terminated array of `N` bytes, resolved at compile time.
+const fn cstr<const N: usize>(text: &str) -> [u8; N] {
+    let bytes = text.as_bytes();
+    let mut out = [0u8; N];
+    let mut at = 0;
+    while at < bytes.len() && at + 1 < N {
+        out[at] = bytes[at];
+        at += 1;
+    }
+    out
+}
 
 /// Guest address map. One flat blob per module, PIC everywhere, page 0 left unmapped so a null
 /// `PSHELL` faults instead of reading zeros.

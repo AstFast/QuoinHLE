@@ -15,7 +15,7 @@
 //! return *void*, so a request this host cannot honour has nowhere to complain to. Those go into
 //! [`Display::quiet`] instead of being silently dropped.
 
-use std::collections::HashMap;
+use crate::fasthash::FxHashMap;
 use std::sync::Arc;
 
 use crate::abi::{self, generated as g};
@@ -671,21 +671,21 @@ pub struct Display {
     text_bytes: bool,
     /// The `IDisplay*` applets are handed when the runtime starts one, so `IShell::Clone` and a
     /// second `CreateInstance` do not fight over who owns which state.
-    displays: HashMap<u32, DisplayState>,
+    displays: FxHashMap<u32, DisplayState>,
     /// The display BREW itself holds a reference on, i.e. the one `AEECLSID_DISPLAY` answered for.
     /// `IDisplay_MakeDefault` moves this reference, and it is why a display outlives its applet.
     default: u32,
-    bitmaps: HashMap<u32, Bitmap>,
+    bitmaps: FxHashMap<u32, Bitmap>,
     /// Pixel start → object, for the OEM `CONVERTBMP` answer that is the pixel run itself.
-    pixel_owner: HashMap<u32, u32>,
+    pixel_owner: FxHashMap<u32, u32>,
     /// The transparency a decoded picture named, by the bitmap object it was laid out into. Absent
     /// is the normal case and the fast one: every BMP and every PNG that says nothing about
     /// transparency, and those pictures keep the batched row path.
-    alphas: HashMap<u32, Arc<AlphaMap>>,
+    alphas: FxHashMap<u32, Arc<AlphaMap>>,
     /// Faces installed under an `AEEFont` designator, replacing the built-in table for that
     /// number. A decoded BBF face lives here; the built-in grids stay in [`crate::font::Font::of`].
     /// Kept outside [`DisplayState`] because a face belongs to the host, not to one `IDisplay`.
-    faces: HashMap<u32, Face>,
+    faces: FxHashMap<u32, Face>,
     /// How many times [`Self::install_face`] has run.
     ///
     /// A page height is cached against the parse and the column width, and a face installed after
@@ -795,9 +795,9 @@ impl Display {
         };
         let (obj, px) = new_bitmap_object(mem, hle, &seed, pixel_offset, true)?;
         let device = Bitmap { obj, px, ..seed };
-        let mut bitmaps = HashMap::new();
+        let mut bitmaps = FxHashMap::default();
         bitmaps.insert(obj, device);
-        let mut pixel_owner = HashMap::new();
+        let mut pixel_owner = FxHashMap::default();
         pixel_owner.insert(px, obj);
         Ok(Display {
             device,
@@ -805,12 +805,12 @@ impl Display {
             dib_depth: dib_depth.max(depth),
             encoding: TextEncoding::Unicode,
             text_bytes: false,
-            displays: HashMap::new(),
+            displays: FxHashMap::default(),
             default: 0,
             bitmaps,
             pixel_owner,
-            alphas: HashMap::new(),
-            faces: HashMap::new(),
+            alphas: FxHashMap::default(),
+            faces: FxHashMap::default(),
             face_epoch: 0,
             runs: Vec::new(),
             runs_seen: 0,
@@ -3294,22 +3294,35 @@ impl Display {
                 // once and merged into the source row — which is the same answer the pixel loop
                 // gives by not writing it, and one pass instead of one read per pixel.
                 mem.read_into(d, &mut keep)?;
-                for i in 0..width {
-                    // A stored word against a stored word: the two spaces coincide at 16 bpp, and
-                    // at 32 bpp `trans` was kept as the full `0x00RRGGBB` word by `sync_bitmap`.
-                    let pixel = if bytes == 4 {
-                        u32::from_le_bytes([
-                            row[4 * i],
-                            row[4 * i + 1],
-                            row[4 * i + 2],
-                            row[4 * i + 3],
-                        ])
-                    } else {
-                        u32::from(u16::from_le_bytes([row[2 * i], row[2 * i + 1]]))
-                    };
-                    if pixel == src.trans {
-                        row[bytes * i..bytes * (i + 1)]
-                            .copy_from_slice(&keep[bytes * i..bytes * (i + 1)]);
+                // A stored word against a stored word: the two spaces coincide at 16 bpp, and
+                // at 32 bpp `trans` was kept as the full `0x00RRGGBB` word by `sync_bitmap`.
+                // Split the two pixel widths out of the loop and copy a kept pixel with direct
+                // byte stores: the old shared loop called `copy_from_slice` with a runtime
+                // length, which wasm32 turned into a memcpy call for every transparent pixel.
+                if bytes == 4 {
+                    for i in 0..width {
+                        let at = 4 * i;
+                        let pixel = u32::from_le_bytes([
+                            row[at],
+                            row[at + 1],
+                            row[at + 2],
+                            row[at + 3],
+                        ]);
+                        if pixel == src.trans {
+                            row[at] = keep[at];
+                            row[at + 1] = keep[at + 1];
+                            row[at + 2] = keep[at + 2];
+                            row[at + 3] = keep[at + 3];
+                        }
+                    }
+                } else {
+                    for i in 0..width {
+                        let at = 2 * i;
+                        let pixel = u32::from(u16::from_le_bytes([row[at], row[at + 1]]));
+                        if pixel == src.trans {
+                            row[at] = keep[at];
+                            row[at + 1] = keep[at + 1];
+                        }
                     }
                 }
             }
@@ -5043,19 +5056,22 @@ impl Display {
         let dib_depth = st.u32()? as u16;
         let default = st.u32()?;
         let count = st.small()?;
-        let mut displays = HashMap::with_capacity(count);
+        let mut displays: FxHashMap<u32, DisplayState> = FxHashMap::default();
+        displays.reserve(count);
         for _ in 0..count {
             let addr = st.u32()?;
             displays.insert(addr, get_display_state(st)?);
         }
         let count = st.small()?;
-        let mut bitmaps = HashMap::with_capacity(count);
+        let mut bitmaps: FxHashMap<u32, Bitmap> = FxHashMap::default();
+        bitmaps.reserve(count);
         for _ in 0..count {
             let addr = st.u32()?;
             bitmaps.insert(addr, get_bitmap(st)?);
         }
         let count = st.small()?;
-        let mut alphas = HashMap::with_capacity(count);
+        let mut alphas: FxHashMap<u32, Arc<AlphaMap>> = FxHashMap::default();
+        alphas.reserve(count);
         for _ in 0..count {
             let addr = st.u32()?;
             if let Some(map) = get_alpha(st)? {
@@ -5102,12 +5118,12 @@ impl Display {
             dib_depth: NATIVE_DEPTH,
             encoding: TextEncoding::Unicode,
             text_bytes: false,
-            displays: HashMap::new(),
+            displays: FxHashMap::default(),
             default: 0,
-            bitmaps: HashMap::new(),
-            pixel_owner: HashMap::new(),
-            alphas: HashMap::new(),
-            faces: HashMap::new(),
+            bitmaps: FxHashMap::default(),
+            pixel_owner: FxHashMap::default(),
+            alphas: FxHashMap::default(),
+            faces: FxHashMap::default(),
             face_epoch: 0,
             runs: Vec::new(),
             runs_seen: 0,

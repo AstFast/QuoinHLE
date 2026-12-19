@@ -57,6 +57,7 @@ pub(crate) use crate::loader::{self, Loaded};
 pub(crate) use crate::mem::{Fault, Mem, WatchCall};
 pub(crate) use crate::net;
 pub(crate) use crate::profile;
+pub(crate) use crate::fasthash::FxHashMap;
 pub(crate) use crate::randomsource;
 pub(crate) use crate::resource;
 pub(crate) use crate::rsa;
@@ -537,6 +538,208 @@ pub struct Crash {
     pub steps: u64,
 }
 
+/// How much guest work each callback did, for measurement rather than for the machine.
+///
+/// A pump's work is the sum over the callbacks it delivered, and a callback's work is the guest's
+/// own business — except that the clock is charged per instruction at every host call, so a
+/// callback that runs longer also moves time further. Two backends can therefore report the same
+/// requested milliseconds while one of them ran eight times the guest code, and this is what tells
+/// them apart: one record per callback, with where it started, where it stopped, and how often it
+/// reached the host.
+#[derive(Clone, Debug, Default)]
+pub struct CallStats {
+    /// Callbacks run.
+    pub runs: u64,
+    /// Guest instructions they retired, in total.
+    pub steps: u64,
+    /// The heaviest one seen.
+    pub max_steps: u64,
+    /// Host calls made, i.e. the points at which the clock was charged.
+    pub safe_points: u64,
+    /// The heaviest callbacks, at most [`HEAVY_RUNS`], heaviest first.
+    heaviest: Vec<HeavyRun>,
+}
+
+/// How many callbacks are kept for inspection; past a handful the tail says nothing new.
+pub const HEAVY_RUNS: usize = 8;
+
+/// One callback, as [`CallStats`] remembers it.
+#[derive(Clone, Copy, Debug)]
+pub struct HeavyRun {
+    pub steps: u64,
+    pub entry_pc: u32,
+    pub exit_pc: u32,
+    pub safe_points: u64,
+}
+
+impl CallStats {
+    /// Records one callback and keeps it if it is one of the heaviest so far.
+    pub fn record(&mut self, steps: u64, entry_pc: u32, exit_pc: u32, safe_points: u64) {
+        self.runs += 1;
+        self.steps = self.steps.saturating_add(steps);
+        self.max_steps = self.max_steps.max(steps);
+        if self.heaviest.len() < HEAVY_RUNS || steps > self.heaviest.last().map_or(0, |r| r.steps) {
+            let run = HeavyRun {
+                steps,
+                entry_pc,
+                exit_pc,
+                safe_points,
+            };
+            self.heaviest.push(run);
+            self.heaviest.sort_by(|a, b| b.steps.cmp(&a.steps));
+            self.heaviest.truncate(HEAVY_RUNS);
+        }
+    }
+
+    /// The heaviest callbacks seen, heaviest first.
+    pub fn heaviest(&self) -> &[HeavyRun] {
+        &self.heaviest
+    }
+}
+
+/// One sample of a traced callback: guest instructions retired since it was entered, and the
+/// virtual clock at that safe point.
+pub type TraceSample = [u32; 2];
+
+/// The trace of one callback, sample by sample, taken at the points where the clock is charged.
+///
+/// A single number cannot tell "the same callback ran three times the instructions" from "the clock
+/// stopped advancing while it did", and both look like a slow backend from outside. Sampling at
+/// every safe point separates them: if the clock climbs while the steps do, the guest really ran
+/// that far; if it stands still for thousands of instructions, the charge is what is wrong.
+///
+/// Kept for the heaviest callback seen while armed, so one arm of a measurement is enough.
+#[derive(Clone, Debug, Default)]
+pub struct CallTrace {
+    /// Whether the next callbacks are being sampled.
+    armed: bool,
+    /// How many samples one callback may keep.
+    limit: usize,
+    /// The callbacks in flight, outermost last. A host method called from a handler may call back
+    /// into the guest, so the runs being sampled form a stack rather than one buffer.
+    frames: Vec<TraceFrame>,
+    /// The heaviest traced callback: its samples, entry, exit and total steps.
+    samples: Vec<TraceSample>,
+    /// Which host call each sample was taken at, in the same order as [`Self::samples`].
+    ids: Vec<u32>,
+    entry_pc: u32,
+    exit_pc: u32,
+    steps: u64,
+}
+
+/// One callback in flight, as the trace samples it.
+#[derive(Clone, Debug, Default)]
+struct TraceFrame {
+    /// The machine's step count when this callback was entered.
+    base: u64,
+    samples: Vec<TraceSample>,
+    ids: Vec<u32>,
+}
+
+impl CallTrace {
+    /// Starts sampling, keeping at most `limit` safe points of the heaviest callback.
+    ///
+    /// Only the heaviest is kept: a pump delivers one callback in the packs measured so far, so the
+    /// cost of tracing is bounded and the interesting run is the one that ran longest anyway.
+    pub fn arm(&mut self, limit: usize) {
+        self.armed = true;
+        self.limit = limit.max(1);
+        self.samples.clear();
+        self.ids.clear();
+        self.frames.clear();
+        self.entry_pc = 0;
+        self.exit_pc = 0;
+        self.steps = 0;
+    }
+
+    /// Stops sampling, keeping whatever the last armed run recorded.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    pub fn is_armed(&self) -> bool {
+        self.armed
+    }
+
+    /// The traced callback's samples, oldest first.
+    pub fn samples(&self) -> &[TraceSample] {
+        &self.samples
+    }
+
+    /// The host call each sample was taken at, in the same order.
+    ///
+    /// The identity is what tells "the guest took a different path" from "the same path was
+    /// reported differently": a callback entered at the same address cannot make a different first
+    /// host call unless something it read differs, and this says whether it did.
+    pub fn ids(&self) -> &[u32] {
+        &self.ids
+    }
+
+    /// The traced callback: `(entry pc, exit pc, steps, sample count)`.
+    pub fn summary(&self) -> (u32, u32, u64, usize) {
+        (
+            self.entry_pc,
+            self.exit_pc,
+            self.steps,
+            self.samples.len(),
+        )
+    }
+
+    /// Starts a callback: the sample count restarts from this entry.
+    fn begin(&mut self, entry_steps: u64) {
+        if self.armed {
+            self.frames.push(TraceFrame {
+                base: entry_steps,
+                ..TraceFrame::default()
+            });
+        }
+    }
+
+    /// Records one safe point, if it is inside the traced callback.
+    fn sample(&mut self, steps: u64, clock_ms: u32) {
+        if !self.armed {
+            return;
+        }
+        let Some(frame) = self.frames.last_mut() else {
+            return;
+        };
+        if frame.samples.len() >= self.limit {
+            return;
+        }
+        let since = steps.saturating_sub(frame.base).min(u32::MAX as u64) as u32;
+        frame.samples.push([since, clock_ms]);
+    }
+
+    /// Records which host call this safe point was, in step with [`Self::sample`].
+    fn sample_id(&mut self, id: u32) {
+        if !self.armed {
+            return;
+        }
+        if let Some(frame) = self.frames.last_mut() {
+            if frame.ids.len() < self.limit {
+                frame.ids.push(id);
+            }
+        }
+    }
+
+    /// Ends a callback, keeping it if it is the heaviest traced so far.
+    fn finish(&mut self, entry_pc: u32, exit_pc: u32, steps: u64) {
+        if !self.armed {
+            return;
+        }
+        let Some(frame) = self.frames.pop() else {
+            return;
+        };
+        if frame.samples.len() > self.samples.len() {
+            self.entry_pc = entry_pc;
+            self.exit_pc = exit_pc;
+            self.steps = steps;
+            self.samples = frame.samples;
+            self.ids = frame.ids;
+        }
+    }
+}
+
 /// What one pump of the dispatch loop did.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct Dispatched {
@@ -558,8 +761,7 @@ pub struct Dispatched {
     pub idle: bool,
 }
 
-impl Dispatched {
-    /// Fold another pump's work into this one, for a session that pumps continuously — a window, a
+impl Dispatched {    /// Fold another pump's work into this one, for a session that pumps continuously — a window, a
     /// long scripted run — and has to report one total rather than only its last turn.
     ///
     /// `idle` is the later answer rather than an AND of the two: a loop that has nothing left to run
@@ -4806,7 +5008,7 @@ impl Dispatcher {
     }
 
     /// Arming the same `AEECallback` again re-times it rather than queueing it twice: the struct is the
-    /// storage the callback is queued **in** (), so an app that arms one twice is moving it, not
+    /// storage the callback is queued **in**, so an app that arms one twice is moving it, not
     /// adding a second.
     fn arm_from(&mut self, pcb: u32, when: u32, owner: u32) {
         self.waiting.retain(|(queued, _)| *queued != pcb);
@@ -4816,8 +5018,8 @@ impl Dispatcher {
 
     /// Move whatever has come due to the back of the ready queue, in the order it was armed.
     ///
-    /// The comparison is a signed delta and not `when <= now`: absolute times wrap the 32-bit space, and
-    /// The header spells out what that means () — "a time value of 1 is therefore treated as
+    /// The comparison is a signed delta and not `when <= now`: absolute times wrap the 32-bit space.
+    /// The header spells out what that means — "a time value of 1 is therefore treated as
     /// 2 milliseconds after a time value of `0xFFFFFFFF`". A host that compared the words would hold
     /// that callback for another 4 294 967 294 ms.
     fn due(&mut self, now: u32) {
@@ -5155,7 +5357,7 @@ pub struct Runtime {
     /// Live `IBTSIOPort` objects from the 2.x/3.1.2 API.
     pub old_spp: HashMap<u32, wifi::OldSpp>,
     /// Dispatch id → the host function a stub in that slot runs. See [`HostFn`].
-    pub host_fns: HashMap<u32, HostFn>,
+    pub host_fns: FxHashMap<u32, HostFn>,
     /// The address already minted for each host function, so a block rewritten twice keeps one.
     pub(crate) host_fn_addr: HashMap<HostFn, u32>,
     /// The `IDialog*` the shell currently considers active, or 0.
@@ -5290,7 +5492,7 @@ pub struct Runtime {
     pub alarms: AlarmMgr,
     /// The one `IResourceCtl` object this host hands out, or 0 — `ISound::GetResourceCtl` returns the same
     /// object every time and increments its reference count, because there is one sound resource here to
-    /// control ().
+    /// control.
     pub resource_ctl: u32,
     /// What that object stands for.
     pub res_ctl: ResourceCtl,
@@ -5923,6 +6125,11 @@ pub struct Runtime {
     /// `u64::MAX` leaves it off, which is what a probe run wants: this exists to end a measurement,
     /// not to decide what a guest pack is allowed to spend.
     pub session_ceiling: u64,
+    /// Per-callback measurements: how much guest work each one did and how often it reached the
+    /// host. Never read by the machine itself; see [`CallStats`].
+    pub call_stats: CallStats,
+    /// The armed single-callback trace, if any; see [`CallTrace`].
+    trace: CallTrace,
     /// A reporting choice, set from the command line: the label substrings whose calls should also have
     /// their argument words printed. A method that never lands a pixel is otherwise indistinguishable
     /// from one called with a zero width, and the registers are gone by the time anything can look at
@@ -6363,6 +6570,45 @@ pub(crate) fn pointer_payload(clock_ms: u32, x: i32, y: i32) -> String {
     )
 }
 
+/// Drives one guest turn on the browser JIT's segmented path when it is available, so an `SVC`
+/// can be dispatched and the fallback interpreter resumed without re-entering the backend.
+///
+/// Every other platform and backend runs [`Cpu::run`] exactly as before; `seg` only exists on the
+/// browser target and is kept across the turn so the interpreter's sampling window survives HLE
+/// boundaries.
+struct SegmentDrive {
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    seg: crate::cpu::WasmSegment,
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    segmented: bool,
+}
+
+impl SegmentDrive {
+    fn new(cpu: &Cpu) -> Self {
+        #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+        {
+            return Self {
+                seg: crate::cpu::WasmSegment::default(),
+                segmented: cpu.wasm_segment_ready(),
+            };
+        }
+        #[cfg(not(all(feature = "jit-wasm", target_arch = "wasm32")))]
+        {
+            let _ = cpu;
+            Self {}
+        }
+    }
+
+    #[inline]
+    fn run(&mut self, cpu: &mut Cpu, budget: u64) -> Stop {
+        #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+        if self.segmented {
+            return cpu.run_wasm_segment(budget, &mut self.seg);
+        }
+        cpu.run(budget)
+    }
+}
+
 impl Runtime {
     /// Build the guest address space and hand out the one object a module is guaranteed to see
     /// before it runs a single instruction: `IShell`.
@@ -6505,7 +6751,7 @@ impl Runtime {
             spp: HashMap::new(),
             devdb_cursor: HashMap::new(),
             old_spp: HashMap::new(),
-            host_fns: HashMap::new(),
+            host_fns: FxHashMap::default(),
             host_fn_addr: HashMap::new(),
             active_dialog: 0,
             copyright: None,
@@ -6689,6 +6935,8 @@ impl Runtime {
             step_limit: DEFAULT_STEP_LIMIT,
             step_ceiling: u64::MAX,
             session_ceiling: u64::MAX,
+            call_stats: CallStats::default(),
+            trace: CallTrace::default(),
             log_args: Vec::new(),
             guest_depth: 0,
             downcall_chain: [0; MAX_DOWNCALL_DEPTH as usize + 1],
@@ -7197,6 +7445,21 @@ impl Runtime {
     /// pump owns and nothing inside a guest function can perform it. An ordinary queued callback is
     /// deliberately *not* a reason to yield — a handset does not preempt a callback, so a host that
     /// did would turn every pack's ordering into whatever the smallest gap happened to be.
+    /// Starts sampling one callback's safe points; see [`CallTrace`].
+    pub fn arm_trace(&mut self, limit: usize) {
+        self.trace.arm(limit);
+    }
+
+    /// Stops sampling and keeps the heaviest traced callback.
+    pub fn disarm_trace(&mut self) {
+        self.trace.disarm();
+    }
+
+    /// The traced callback, as `(entry, exit, steps)` samples of `(steps, clock)`.
+    pub fn trace(&self) -> &CallTrace {
+        &self.trace
+    }
+
     fn a_thread_is_waiting(&self) -> bool {
         self.queue.iter().any(|job| match job {
             Job::Callback { pcb } => self
@@ -7208,6 +7471,27 @@ impl Runtime {
     }
 
     fn run_bounded(&mut self, budget: u64) -> Result<Outcome, Error> {
+        // Measurements, not state: how much guest work one callback did, where it started and where
+        // it stopped, and how many times it reached the host. A backend that changes any of those
+        // changes how much a virtual millisecond contains, which is invisible in a frame rate.
+        let entry_pc = self.cpu.pc;
+        let entry_steps = self.cpu.steps;
+        let entry_safe = self.call_stats.safe_points;
+        if self.trace.armed {
+            self.trace.begin(entry_steps);
+        }
+        let out = self.run_bounded_inner(budget);
+        let steps = self.cpu.steps.saturating_sub(entry_steps);
+        let safe = self.call_stats.safe_points.saturating_sub(entry_safe);
+        let exit_pc = self.cpu.pc;
+        self.call_stats.record(steps, entry_pc, exit_pc, safe);
+        if self.trace.armed {
+            self.trace.finish(entry_pc, exit_pc, steps);
+        }
+        out
+    }
+
+    fn run_bounded_inner(&mut self, budget: u64) -> Result<Outcome, Error> {
         let mut hard = self
             .cpu
             .steps
@@ -7221,6 +7505,7 @@ impl Runtime {
         // nothing still ends at the first one.
         let mut presented = self.display.presentations;
         let mut limit = self.cpu.steps.saturating_add(budget);
+        let mut drive = SegmentDrive::new(&self.cpu);
         loop {
             let remaining = limit.min(hard).saturating_sub(self.cpu.steps);
             if remaining == 0 {
@@ -7229,7 +7514,7 @@ impl Runtime {
                     spun: self.cpu.steps >= hard,
                 });
             }
-            match self.cpu.run(remaining) {
+            match drive.run(&mut self.cpu, remaining) {
                 Stop::Halted { .. } => {
                     return Ok(Outcome::Halted {
                         retval: self.cpu.r[0],
@@ -7322,7 +7607,10 @@ impl Runtime {
     /// The instructions are counted from the CPU's own retired total, so nested downcalls are
     /// charged once, in the order they ran, and a restore resets the baseline instead of charging
     /// the pre-save work again.
-    fn advance_clock_for_execution(&mut self, steps: u64) -> Result<(), Error> {
+    fn advance_clock_for_execution(&mut self, steps: u64, id: u32) -> Result<(), Error> {
+        // Every host call is one safe point, and a safe point is where the clock is charged. A
+        // backend that reaches the host more or less often changes the granularity the guest sees.
+        self.call_stats.safe_points = self.call_stats.safe_points.saturating_add(1);
         let delta = steps.saturating_sub(self.exec_steps);
         self.exec_steps = steps;
         if delta == 0 {
@@ -7332,11 +7620,17 @@ impl Runtime {
         let ms = acc / INSTR_PER_MS;
         self.exec_frac = acc % INSTR_PER_MS;
         if ms == 0 {
+            // Not enough instructions to buy a millisecond: the sample still records the safe point,
+            // because "the clock stood still here" is exactly what a trace has to show.
+            self.trace.sample(steps, self.clock_ms);
+            self.trace.sample_id(id);
             return Ok(());
         }
         self.clock_ms = self
             .clock_ms
             .saturating_add(u32::try_from(ms).unwrap_or(u32::MAX));
+        self.trace.sample(steps, self.clock_ms);
+        self.trace.sample_id(id);
         self.service_due_shell_timers()
     }
 
@@ -7408,6 +7702,7 @@ impl Runtime {
             .saturating_add(self.step_ceiling)
             .min(self.session_ceiling);
         let deadline = self.cpu.steps.saturating_add(slice);
+        let mut drive = SegmentDrive::new(&self.cpu);
         loop {
             let stop_at = deadline.min(hard);
             let remaining = stop_at.saturating_sub(self.cpu.steps);
@@ -7417,7 +7712,7 @@ impl Runtime {
                     spun: self.cpu.steps >= hard,
                 });
             }
-            match self.cpu.run(remaining) {
+            match drive.run(&mut self.cpu, remaining) {
                 Stop::Halted { .. } => {
                     return Ok(Outcome::Halted {
                         retval: self.cpu.r[0],
@@ -7708,7 +8003,7 @@ impl Runtime {
         if out.is_ok() {
             // A host call is the safe point where executed time is charged and a schedule that came
             // due is delivered; see `advance_clock_for_execution`.
-            self.advance_clock_for_execution(done)?;
+            self.advance_clock_for_execution(done, id)?;
         }
         out
     }
@@ -7777,12 +8072,14 @@ impl Runtime {
         // leaves the caller's own register there, but `ISSL_Socket_SockCloser` ends on a *tail* call
         // and hands its callee's word out, and a caller that never got the number back would read a
         // stale argument as an answer.
-        if let Some(kind) = self.host_fns.get(&id).copied() {
-            self.last_call = label;
-            self.last_call_refused = false;
-            let answer = self.run_host_fn(kind)?;
-            self.cpu.r[0] = answer;
-            return Ok(answer);
+        if !self.host_fns.is_empty() {
+            if let Some(kind) = self.host_fns.get(&id).copied() {
+                self.last_call = label;
+                self.last_call_refused = false;
+                let answer = self.run_host_fn(kind)?;
+                self.cpu.r[0] = answer;
+                return Ok(answer);
+            }
         }
         // Interfaces the host serves out of its own table. One lookup replaces one comparison per
         // interface: `HOST_BY_INDEX` is indexed by interface index, and the door below is chosen by
@@ -7871,7 +8168,7 @@ impl Runtime {
             Some(m) if !helper => m.params.len().max(1),
             _ => 4,
         };
-        let mut args = Vec::with_capacity(argc.min(16));
+        let mut args = crate::hle::Args::with_capacity(argc.min(16));
         // Only the calls `--args` asked about carry their text, and only here, where the bytes the
         // pointers aim at are still the ones the caller wrote.
         let named = self.log_args.iter().any(|pat| label.contains(pat.as_str()));
@@ -7899,7 +8196,7 @@ impl Runtime {
             self.cpu.mem.watch_steps.set(self.cpu.steps);
             self.cpu.mem.watch_call.replace(Some(WatchCall {
                 label,
-                args: args.clone(),
+                args: args.to_vec(),
             }))
         } else {
             None
@@ -14762,6 +15059,7 @@ impl Runtime {
         // change from arriving as a single multi-hundred-millisecond freeze. Setting and clearing
         // it does not disturb the code cache (see `Cpu::set_jit_compile_budget`), so the hot path
         // compiled by earlier turns keeps running at full speed throughout.
+        self.cpu.begin_frame();
         self.cpu.set_jit_compile_budget(self.jit_compile_budget);
         let turn = self.pump_turn(ms);
         self.cpu.set_jit_compile_budget(None);

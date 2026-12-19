@@ -193,6 +193,88 @@ pub enum Stop {
     },
 }
 
+/// Entry set of the currently cached WebAssembly regions, for
+/// [`Cpu::run_interpreter_until`].
+///
+/// A direct-mapped table, oversized eightfold; a collided entry is simply missed, which only
+/// means the host interpreter carries the block until the slice ends.
+#[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+pub(crate) struct RegionEntries {
+    slots: Vec<u64>,
+    mask: usize,
+    /// Direct byte prefilter: one byte per candidate address in a fixed 4096-slot table. A set byte
+    /// only means "maybe"; the exact table still decides. One load and a branch is cheaper per
+    /// interpreted instruction than decoding a bitset word, and `contains` runs on every one of
+    /// them while the fallback interpreter is serving a guest.
+    table: [u8; Self::TABLE_SIZE],
+}
+
+#[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+impl RegionEntries {
+    const TABLE_SIZE: usize = 4096;
+
+    pub(crate) fn new(entries: &[(u32, bool)]) -> Self {
+        if entries.is_empty() {
+            return Self {
+                slots: Vec::new(),
+                mask: 0,
+                table: [0u8; Self::TABLE_SIZE],
+            };
+        }
+        let want = (entries.len().saturating_mul(8)).next_power_of_two().max(64);
+        let mask = want - 1;
+        let mut slots = vec![0u64; want];
+        let mut table = [0u8; Self::TABLE_SIZE];
+        for &(pc, thumb) in entries {
+            let key = ((u64::from(pc) << 1) | u64::from(thumb)) + 1;
+            slots[Self::index(key, mask)] = key;
+            table[Self::table_index(pc)] = 1;
+        }
+        Self { slots, mask, table }
+    }
+
+    /// `entries` is known non-empty at the only call site (the fallback loop is entered only for a
+    /// non-empty set), so this is one byte load and a branch on the common "not an entry" answer.
+    #[inline(always)]
+    pub(crate) fn contains(&self, pc: u32, thumb: bool) -> bool {
+        if self.table[Self::table_index(pc)] == 0 {
+            return false;
+        }
+        let key = ((u64::from(pc) << 1) | u64::from(thumb)) + 1;
+        self.slots[Self::index(key, self.mask)] == key
+    }
+
+    /// True when no compiled region is cached at all: the caller can then run the plain quiet
+    /// loop instead of checking an (empty) table per instruction.
+    #[inline(always)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    #[inline(always)]
+    fn table_index(pc: u32) -> usize {
+        (((pc >> 2) ^ (pc >> 13)) as usize) & (Self::TABLE_SIZE - 1)
+    }
+
+    #[inline(always)]
+    fn index(key: u64, mask: usize) -> usize {
+        ((key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize) & mask
+    }
+}
+
+/// State the host carries across one segmented browser-JIT turn.
+///
+/// The fallback interpreter keeps running on the live [`Cpu`] state between HLE dispatches; this
+/// tracks how many of the current sampling window's instructions remain before the WebAssembly
+/// backend is probed again. It lives in the caller's loop, not on [`Jit`], so a nested downcall
+/// made by a dispatch cannot disturb the outer turn's sampling cadence.
+#[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+#[derive(Debug, Default)]
+pub(crate) struct WasmSegment {
+    /// Instructions the fallback interpreter may still retire before the next backend probe.
+    pub(crate) interp_left: u64,
+}
+
 /// Why a run stopped where it was asked to.
 ///
 /// Two ways in, one shape out. `--watch-stop` stops on a *data* access and `--break` stops on an
@@ -561,6 +643,49 @@ impl Cpu {
         if let Some(backend) = self.backend.as_mut() {
             backend.set_compile_budget(budget);
         }
+    }
+
+    /// Tell the backend a new frame is starting, before its first turn.
+    ///
+    /// The browser backend budgets its compiles per frame rather than per turn, because a frame is
+    /// the only period a host can land them in ([`Backend::begin_frame`]); the call is a no-op for
+    /// every other backend.
+    pub fn begin_frame(&mut self) {
+        if let Some(backend) = self.backend.as_mut() {
+            backend.begin_frame();
+        }
+    }
+
+    /// The WebAssembly backend's counters, in its own order; `None` when it is not installed.
+    ///
+    /// Diagnostic: `[compiled, queued, async_ready, evicted, deferred, blocks]`.
+    pub fn wasm_counters(&self) -> Option<[u32; 6]> {
+        self.backend.as_ref().and_then(|b| b.wasm_counters())
+    }
+
+    /// Let the browser backend compile the entries the guest returns to rather than every entry it
+    /// meets; `share` is the denominator of the top slice (one entry in `share`).
+    ///
+    /// Diagnostic and experimental: a host turns it on to compare the two policies on its own
+    /// pack, and off to get the previous behaviour back.
+    pub fn set_wasm_demand(&mut self, demand: bool, share: usize) {
+        if let Some(backend) = self.backend.as_mut() {
+            backend.set_wasm_demand(demand, share);
+        }
+    }
+
+    /// The browser backend's work split: `[compiled instructions, region calls, side exits, sites,
+    /// evicted, deferred]`; `None` when it is not installed.
+    pub fn wasm_churn(&self) -> Option<[u32; 6]> {
+        self.backend.as_ref().and_then(|b| b.wasm_churn())
+    }
+
+    /// The sites the compiled code hands control back from, as flat `(pc, page, count)` triples.
+    pub fn wasm_side_exits(&self) -> Vec<u32> {
+        self.backend
+            .as_ref()
+            .map(|b| b.wasm_side_exits())
+            .unwrap_or_default()
     }
 
     /// Size the compiled-code ceiling from a parsed `--jit-arena` / `QUOIN_JIT_ARENA` choice, and
@@ -953,6 +1078,108 @@ impl Cpu {
                 Err(stop) => return stop,
             }
         }
+    }
+
+    /// [`Self::run_quiet`] with a stop set: return when `pc` is an entry of a compiled region so
+    /// the caller can hand control back to the WebAssembly backend.
+    ///
+    /// Used only by the browser JIT's fallback path: blocks without a compiled region run on this
+    /// interpreter (the faster one) while the caller watches for the next region entry. The check
+    /// is one hash and one slot load per instruction; the table is oversized (8x) so a collision
+    /// at most makes the interpreter run a little longer until the slice ends.
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    pub(crate) fn run_interpreter_until(
+        &mut self,
+        budget: u64,
+        entries: &RegionEntries,
+    ) -> Stop {
+        if self.per_instruction() {
+            return self.run_interpreter(budget);
+        }
+        let limit = self.steps.saturating_add(budget);
+        let mut deadline = limit.min(self.cancel_at).min(self.progress_at);
+        loop {
+            if self.steps >= deadline {
+                if self.steps >= limit {
+                    return Stop::Budget { steps: self.steps };
+                }
+                self.checkpoint_progress();
+                if self.steps >= self.cancel_at {
+                    match &self.cancel {
+                        Some(flag) if flag.load(Ordering::Relaxed) => {
+                            return Stop::Cancelled { pc: self.pc }
+                        }
+                        Some(_) => self.cancel_at = self.steps.saturating_add(CANCEL_LOOK),
+                        None => self.cancel_at = u64::MAX,
+                    }
+                }
+                // Those two refreshes are the only writers of `progress_at` / `cancel_at` while
+                // this loop runs, so the next deadline can be folded once here instead of taking
+                // three loads and two minimums on every interpreted instruction.
+                deadline = limit.min(self.cancel_at).min(self.progress_at);
+            }
+            let pc = self.pc;
+            if pc == crate::layout::HALT {
+                return Stop::Halted { addr: pc };
+            }
+            let thumb = self.thumb();
+            if entries.contains(pc, thumb) {
+                return Stop::Budget { steps: self.steps };
+            }
+            let word = match if thumb {
+                self.mem.fetch_u16(pc)
+            } else {
+                self.mem.fetch_u32(pc)
+            } {
+                Ok(w) => w,
+                Err(_) => {
+                    return Stop::Fault(CpuFault {
+                        pc,
+                        thumb,
+                        kind: FaultKind::UnmappedFetch { addr: pc },
+                    })
+                }
+            };
+            self.pc = pc + if thumb { 2 } else { 4 };
+            let stop = if thumb {
+                self.step_thumb(pc, word)
+            } else {
+                self.step_arm(pc, word)
+            };
+            self.steps += 1;
+            match stop {
+                Ok(()) => {}
+                Err(stop) => return stop,
+            }
+        }
+    }
+
+    /// Whether the installed backend can run the browser JIT in segmented mode, where the host
+    /// drives one segment per call and dispatches an HLE without re-entering the backend's entry
+    /// checks.
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    pub(crate) fn wasm_segment_ready(&self) -> bool {
+        !self.per_instruction()
+            && self
+                .backend
+                .as_ref()
+                .is_some_and(|backend| backend.wasm_segment_mode())
+    }
+
+    /// Run one segment of the browser JIT on `seg`'s accumulated state.
+    ///
+    /// The backend is taken out of its box for the call exactly as [`Cpu::run`] does, so a backend
+    /// panic still leaves the machine usable; the state survives the handler's own dispatch and is
+    /// handed back on the next [`Self::run_wasm_segment`] call.
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    pub(crate) fn run_wasm_segment(&mut self, budget: u64, seg: &mut WasmSegment) -> Stop {
+        let Some(mut backend) = self.backend.take() else {
+            debug_assert!(false, "a Cpu always carries a backend");
+            return self.run_interpreter(budget);
+        };
+        let stop = backend.run_wasm_segment(self, budget, seg);
+        self.backend = Some(backend);
+        stop
     }
 
     /// One traced instruction, one line. Out of line: `run` reaches this only while `--trace` is armed,

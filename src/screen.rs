@@ -250,7 +250,7 @@ impl Screen {
         for y in 0..high {
             mem.read_into(display.device.row_start(y), &mut row[..row_len])?;
             let at = (y as usize) * row_len;
-            if have_shadow && shadow[at..at + row_len] == row[..row_len] {
+            if have_shadow && crate::mem::bytes_equal(&shadow[at..at + row_len], &row[..row_len]) {
                 continue;
             }
             shadow[at..at + row_len].copy_from_slice(&row[..row_len]);

@@ -121,6 +121,26 @@ pub trait Backend: Send + std::fmt::Debug + 'static {
     /// instructions; `Stop::Halted` means `pc` reached [`crate::layout::HALT`].
     fn run(&mut self, cpu: &mut Cpu, budget: u64) -> Stop;
 
+    /// Whether this backend can execute in host-driven segments on the browser target: one call
+    /// runs one interpreter sample window (until the next SVC, region entry or probe), and the host
+    /// dispatches an HLE between segments instead of re-entering [`Self::run`].
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    fn wasm_segment_mode(&self) -> bool {
+        false
+    }
+
+    /// Run one segment when [`Self::wasm_segment_mode`] is true. The default forwards to
+    /// [`Self::run`], so a backend that does not opt in stays correct if a host asks anyway.
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    fn run_wasm_segment(
+        &mut self,
+        cpu: &mut Cpu,
+        budget: u64,
+        _seg: &mut super::WasmSegment,
+    ) -> Stop {
+        self.run(cpu, budget)
+    }
+
     /// The name a report or an embedder's own diagnostics should print.
     fn name(&self) -> &'static str;
 
@@ -142,6 +162,48 @@ pub trait Backend: Send + std::fmt::Debug + 'static {
 
     /// How many new blocks this turn may compile; `None` means no limit.
     fn set_compile_budget(&mut self, _budget: Option<u32>) {}
+
+    /// A new frame is starting, before its first turn.
+    ///
+    /// A frame is everything one pump does, and for a backend that compiles off-thread it is also
+    /// the only period in which those compiles can land: the host returns from the pump between
+    /// frames, and never inside one. Such a backend therefore takes the frame as its budgeting
+    /// period — one frame pays for one turn's worth of work, and the guest is interpreted for the
+    /// rest of it — instead of letting every turn inside the frame start its own batch.
+    fn begin_frame(&mut self) {}
+
+    /// The WebAssembly backend's own counters, when this backend is that one.
+    ///
+    /// Diagnostic only, and only meaningful in a browser build: `[compiled, queued, async_ready,
+    /// evicted, deferred, blocks]`. `compiled` counts every installed region and `async_ready` the
+    /// ones that arrived from the host, so the difference is what was built on this thread — the
+    /// number a host has to keep at zero.
+    fn wasm_counters(&self) -> Option<[u32; 6]> {
+        None
+    }
+
+    /// Let the browser backend compile the entries the guest returns to, instead of each entry the
+    /// first time it is met. `share` is the denominator of the top slice: one entry in `share`.
+    ///
+    /// A browser's compile capacity is measured in regions per frame and a pack's code in thousands
+    /// of entries, so which entries get the slots decides whether translation is worth anything at
+    /// all. Off by default: every other backend compiles as it always did.
+    fn set_wasm_demand(&mut self, _demand: bool, _share: usize) {}
+
+    /// What the browser backend's work split looks like, when this backend is that one.
+    ///
+    /// `[instructions_compiled, region_calls, side_exits, side_exit_sites, evicted, deferred]`.
+    /// `instructions_compiled` against `Cpu::steps` is the share of the guest that ran compiled;
+    /// `side_exits` against `region_calls` is how often a module handed control back.
+    fn wasm_churn(&self) -> Option<[u32; 6]> {
+        None
+    }
+
+    /// The sites the compiled code hands control back from, as flat `(pc, page, count)` triples,
+    /// hottest first. Empty when there is no browser backend or nothing to report.
+    fn wasm_side_exits(&self) -> Vec<u32> {
+        Vec::new()
+    }
 
     /// What this backend wants `set_compile_budget` to be when a caller has no opinion.
     ///

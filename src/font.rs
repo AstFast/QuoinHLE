@@ -20,6 +20,7 @@
 //! The shapes are hand-authored from the grid, not taken from any handset's font resource.
 
 use crate::abi::generated as g;
+use crate::fasthash::FxHashMap;
 use crate::bbf;
 use crate::encoding::TextEncoding;
 use crate::makebbf::{self, Cell};
@@ -646,7 +647,7 @@ impl Face {
 /// page out; the built-in table needs no storage at all.
 #[derive(Clone, Copy, Default)]
 pub struct Faces<'a> {
-    installed: Option<&'a std::collections::HashMap<u32, Face>>,
+    installed: Option<&'a FxHashMap<u32, Face>>,
 }
 
 impl<'a> Faces<'a> {
@@ -656,7 +657,7 @@ impl<'a> Faces<'a> {
     }
 
     /// A display's installed faces, with the built-in table behind them.
-    pub const fn over(installed: &'a std::collections::HashMap<u32, Face>) -> Self {
+    pub const fn over(installed: &'a FxHashMap<u32, Face>) -> Self {
         Faces {
             installed: Some(installed),
         }

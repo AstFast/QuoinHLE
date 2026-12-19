@@ -19,7 +19,7 @@
 //! where a curve is drawn by a method rather than by a handset's exact rasteriser, the method's own
 //! comment says how.
 
-use std::collections::HashMap;
+use crate::fasthash::FxHashMap;
 
 use crate::abi::generated as g;
 use crate::display::{rgb_to_native, Display, IndexMemo, Rect};
@@ -192,7 +192,7 @@ impl Wedge {
 
 #[derive(Default)]
 pub struct Graphics {
-    objects: HashMap<u32, State>,
+    objects: FxHashMap<u32, State>,
 }
 
 impl Graphics {
@@ -1248,7 +1248,8 @@ impl Graphics {
     #[allow(dead_code)]
     pub(crate) fn read_state(&mut self, st: &mut crate::mem::State) -> Result<(), String> {
         let count = st.small()?;
-        let mut objects = HashMap::with_capacity(count);
+        let mut objects: FxHashMap<u32, State> = FxHashMap::default();
+        objects.reserve(count);
         for _ in 0..count {
             let addr = st.u32()?;
             let fg = get_rgba(st)?;

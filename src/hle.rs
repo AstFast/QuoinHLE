@@ -25,12 +25,15 @@
 //! such a downcall is an address like any other, so [`crate::runtime`] branches to it the same way
 //! and logs a [`Downcall`] for it.
 
-use std::collections::HashMap;
 use std::fmt;
 
 use crate::abi::{
     self, helper_field, helper_id, iface_at, iface_index, is_helper_id, HELPER_STRUCT,
 };
+use std::collections::VecDeque;
+use std::hash::{Hash, Hasher};
+
+use crate::fasthash::FxHashMap;
 use crate::gl::qegl;
 use crate::layout;
 use crate::mem::{Fault, MResult, Mem};
@@ -354,6 +357,149 @@ impl ArgText {
     }
 }
 
+/// The argument words of one dispatch, held inline for the common case.
+///
+/// Every trap builds its argument list before the handler runs and keeps it in the bounded call
+/// history. As a `Vec<u32>` that was one allocation and one free per dispatch, plus a drain that
+/// had to drop every record in the history's discarded half; nearly every BREW method takes at
+/// most eight words, so an inline buffer takes the allocator off the hot seam without changing
+/// what the history reports.
+#[derive(Debug, Clone)]
+pub struct Args(ArgsRepr);
+
+#[derive(Debug, Clone)]
+enum ArgsRepr {
+    Inline { len: u8, words: [u32; Args::INLINE] },
+    Spilled(Vec<u32>),
+}
+
+impl Args {
+    const INLINE: usize = 8;
+
+    pub fn new() -> Self {
+        Args(ArgsRepr::Inline {
+            len: 0,
+            words: [0; Self::INLINE],
+        })
+    }
+
+    pub fn with_capacity(capacity: usize) -> Self {
+        if capacity <= Self::INLINE {
+            Self::new()
+        } else {
+            Args(ArgsRepr::Spilled(Vec::with_capacity(capacity)))
+        }
+    }
+
+    pub fn push(&mut self, word: u32) {
+        match &mut self.0 {
+            ArgsRepr::Inline { len, words } => {
+                let at = *len as usize;
+                if at < Self::INLINE {
+                    words[at] = word;
+                    *len += 1;
+                } else {
+                    let mut spilled = Vec::with_capacity(Self::INLINE * 2);
+                    spilled.extend_from_slice(words);
+                    spilled.push(word);
+                    self.0 = ArgsRepr::Spilled(spilled);
+                }
+            }
+            ArgsRepr::Spilled(words) => words.push(word),
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u32] {
+        match &self.0 {
+            ArgsRepr::Inline { len, words } => &words[..*len as usize],
+            ArgsRepr::Spilled(words) => words,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    pub fn to_vec(&self) -> Vec<u32> {
+        self.as_slice().to_vec()
+    }
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::ops::Deref for Args {
+    type Target = [u32];
+
+    #[inline]
+    fn deref(&self) -> &[u32] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for Args {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for Args {}
+
+impl PartialEq<Vec<u32>> for Args {
+    fn eq(&self, other: &Vec<u32>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<&[u32]> for Args {
+    fn eq(&self, other: &&[u32]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl<'a> IntoIterator for &'a Args {
+    type Item = &'a u32;
+    type IntoIter = std::slice::Iter<'a, u32>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+/// A label key compared by pointer identity.
+///
+/// `abi::label` interns each name once and hands the same `'static str` slice to every trap, so
+/// two labels are the same name exactly when their slices are the same allocation. Comparing the
+/// slice pointers turns the tally lookup into an integer compare instead of a byte-wise string
+/// compare on every dispatch.
+#[derive(Debug, Clone, Copy)]
+struct LabelKey(&'static str);
+
+impl PartialEq for LabelKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        core::ptr::eq(self.0.as_ptr(), other.0.as_ptr()) && self.0.len() == other.0.len()
+    }
+}
+
+impl Eq for LabelKey {}
+
+impl Hash for LabelKey {
+    #[inline]
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_usize(self.0.as_ptr() as usize);
+        state.write_usize(self.0.len());
+    }
+}
+
 /// One taken trap, kept so a test can assert the guest really reached the seam.
 #[derive(Debug, Clone)]
 pub struct Call {
@@ -367,7 +513,7 @@ pub struct Call {
     /// Every argument word as it stood when the trap was taken, `this` first, including the words
     /// AAPCS puts on the stack past the fourth. Only `--args` asks for them, but recording them is
     /// what lets a run say *how* a method was called rather than only that it was.
-    pub args: Vec<u32>,
+    pub args: Args,
     /// The same words read as text, for the calls `--args` names and nothing else.
     ///
     /// A pointer argument is only meaningful while the bytes it aims at still exist. Names a caller
@@ -430,10 +576,10 @@ pub enum Payload {
 #[derive(Debug)]
 pub struct Hle {
     /// iface index -> synthesized vtable address
-    vtables: HashMap<usize, u32>,
+    vtables: FxHashMap<usize, u32>,
     vtable_cursor: u32,
     helper_table: u32,
-    objects: HashMap<u32, Object>,
+    objects: FxHashMap<u32, Object>,
     /// What an object carries beyond its two header words, keyed by the same address as `objects`
     /// and dropped by the same call.
     ///
@@ -447,7 +593,7 @@ pub struct Hle {
     /// An enum rather than `Box<dyn Any>`: downcasting would move "which subsystem owns this
     /// state" out of the type system, and the exhaustive `match` in [`Hle::forget`] is what tells
     /// the next person who adds a subsystem that they have one more place to look.
-    payloads: HashMap<u32, Payload>,
+    payloads: FxHashMap<u32, Payload>,
     object_cursor: u32,
     /// Object blocks `forget` handed back, as `(addr, len)`, reused before the cursor moves. A pack
     /// that makes and drops a surface every frame (UnlimitedWar) would otherwise walk the object
@@ -465,23 +611,23 @@ pub struct Hle {
     heap_next: u32,
     /// Bytes handed out per block, by address: what `IHeap::Realloc` needs to copy a block it cannot
     /// grow in place. A bump arena can only move a block, so the copy is the whole of `realloc` here.
-    sizes: HashMap<u32, u32>,
-    calls: Vec<Call>,
+    sizes: FxHashMap<u32, u32>,
+    calls: VecDeque<Call>,
     downcalls: Vec<Downcall>,
     /// Dispatches taken, per stub id, folded as they happen. The history below is capped, and this is
     /// what keeps `--coverage` and the per-method counts exact once it has started dropping: a game
     /// blits the same rectangle more often than anyone reads a log, and a report that quietly went
     /// short is worse than one that says where it stopped.
-    counts: HashMap<u32, u64>,
+    counts: FxHashMap<u32, u64>,
     /// Downcalls per entry address, for the same reason. `Runtime` asks "how many times has this
     /// vtable slot run" once per frame, which on a scanned history is a quadratic way to count.
-    down_counts: HashMap<u32, u64>,
+    down_counts: FxHashMap<u32, u64>,
     /// Dispatches taken, per *label* — `IShell::CreateInstance`, `AEEHelperFuncs::malloc`. This is
     /// what `--coverage` folds, and it is kept apart from the counts above because the fold groups by
     /// name and because a capped history would otherwise make the one number in that report that
     /// someone actually relies on go quietly short. Interned labels make the key a pointer, so
     /// counting a trap no longer clones a string just to hash it.
-    tally: HashMap<&'static str, u64>,
+    tally: FxHashMap<LabelKey, u64>,
     /// Every call into the module, folded by what it was handed: `(addr, a1, a2)` → how many times.
     ///
     /// This exists because [`Hle::downcalls`] cannot answer the one question a person at a keyboard
@@ -497,7 +643,7 @@ pub struct Hle {
     /// `(evt, wp)` is exactly "which key"). A callee handed a pointer folds one row per address, which
     /// is noisy but bounded by [`Hle::FOLDED`] — and hitting that ceiling is recorded rather than
     /// hidden.
-    folded_down: HashMap<(u32, u32, u32), u64>,
+    folded_down: FxHashMap<(u32, u32, u32), u64>,
     /// Whether the folded table ever refused a key. Non-zero means a report of it is a floor.
     folded_full: bool,
     /// How many records the two histories have dropped, oldest first.
@@ -515,22 +661,22 @@ pub enum SpanGap {
 impl Hle {
     pub fn new() -> Self {
         Hle {
-            vtables: HashMap::new(),
+            vtables: FxHashMap::default(),
             vtable_cursor: layout::VTABLE_BASE,
             helper_table: 0,
-            objects: HashMap::new(),
-            payloads: HashMap::new(),
+            objects: FxHashMap::default(),
+            payloads: FxHashMap::default(),
             object_cursor: layout::OBJECT_BASE,
             freed_objects: Vec::new(),
             reserved: Vec::new(),
             heap_next: 0,
-            sizes: HashMap::new(),
-            calls: Vec::new(),
+            sizes: FxHashMap::default(),
+            calls: VecDeque::new(),
             downcalls: Vec::new(),
-            counts: HashMap::new(),
-            down_counts: HashMap::new(),
-            tally: HashMap::new(),
-            folded_down: HashMap::new(),
+            counts: FxHashMap::default(),
+            down_counts: FxHashMap::default(),
+            tally: FxHashMap::default(),
+            folded_down: FxHashMap::default(),
             folded_full: false,
             dropped: (0, 0),
         }
@@ -994,18 +1140,22 @@ impl Hle {
 
     pub fn record(&mut self, call: Call) {
         *self.counts.entry(call.id).or_insert(0) += 1;
-        *self.tally.entry(call.label).or_insert(0) += 1;
+        *self.tally.entry(LabelKey(call.label)).or_insert(0) += 1;
         if self.calls.len() >= Self::HISTORY {
+            // Drop the oldest half from the front of the ring: a `Vec::drain` had to memmove
+            // every surviving `Call` (several hundred kilobytes) on each discard.
             let drop = self.calls.len() - Self::HISTORY / 2;
-            self.calls.drain(..drop);
+            for _ in 0..drop {
+                self.calls.pop_front();
+            }
             self.dropped.0 += drop as u64;
         }
-        self.calls.push(call);
+        self.calls.push_back(call);
     }
 
     /// The dispatches still held, oldest first. [`Hle::call_total`] is how many there were.
-    pub fn calls(&self) -> &[Call] {
-        &self.calls
+    pub fn calls(&self) -> Vec<&Call> {
+        self.calls.iter().collect()
     }
 
     /// Every dispatch the run took, including the ones the history has dropped.
@@ -1018,7 +1168,7 @@ impl Hle {
     pub fn tally(&self) -> Vec<(String, usize)> {
         self.tally
             .iter()
-            .map(|(label, n)| ((*label).to_string(), *n as usize))
+            .map(|(label, n)| (label.0.to_string(), *n as usize))
             .collect()
     }
 
@@ -1159,7 +1309,8 @@ impl Hle {
     #[allow(dead_code)]
     pub(crate) fn read_state(&mut self, st: &mut crate::mem::State) -> Result<(), String> {
         let count = st.small()?;
-        let mut vtables = HashMap::with_capacity(count);
+        let mut vtables: FxHashMap<usize, u32> = FxHashMap::default();
+        vtables.reserve(count);
         for _ in 0..count {
             let index = st.u32()? as usize;
             let addr = st.u32()?;
@@ -1168,7 +1319,8 @@ impl Hle {
         let vtable_cursor = st.u32()?;
         let helper_table = st.u32()?;
         let count = st.small()?;
-        let mut objects = HashMap::with_capacity(count);
+        let mut objects: FxHashMap<u32, Object> = FxHashMap::default();
+        objects.reserve(count);
         for _ in 0..count {
             let addr = st.u32()?;
             let name = st.string()?;
@@ -1196,7 +1348,8 @@ impl Hle {
         let object_cursor = st.u32()?;
         let heap_next = st.u32()?;
         let count = st.small()?;
-        let mut sizes = HashMap::with_capacity(count);
+        let mut sizes: FxHashMap<u32, u32> = FxHashMap::default();
+        sizes.reserve(count);
         for _ in 0..count {
             let addr = st.u32()?;
             let size = st.u32()?;

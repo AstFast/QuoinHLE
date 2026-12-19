@@ -880,7 +880,11 @@ pub fn boot_at_with_spec(
     // the same engine a CLI run gets by default when the binary was built with the backend.
     // A build without the feature keeps the interpreter unchanged. This has to happen before
     // `load` / `run`, so the module's own startup code runs through the backend too.
-    #[cfg(feature = "jit")]
+    //
+    // Not on wasm32: this is the desktop translator, and a browser build has no runtime for it to
+    // emit into — arming it there is a backend that reports `translating() == true` and compiles
+    // nothing. The browser installs its own (`Cpu::enable_wasm_jit`) or runs the interpreter.
+    #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
     rt.cpu.enable_jit();
     // The wide face comes from the machine's own font (the manager's choice first), rasterized
     // into a BBF once and cached under `data/fonts/`. A pack whose menus are Chinese carries no
@@ -1031,7 +1035,7 @@ pub fn boot_from_memory_with(
     )?;
     let profile = resolved.apply_to(profile);
     let mut rt = Runtime::with_device(profile);
-    #[cfg(feature = "jit")]
+    #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
     rt.cpu.enable_jit();
     before_run(&mut rt);
     rt.step_limit = crate::runtime::GAME_STEP_LIMIT;
@@ -1064,6 +1068,16 @@ pub fn boot_from_memory_with(
             "StartApplet({:#010x}) left no applet running",
             started.cls
         ));
+    }
+    // The wasm JIT froze its windows when `before_run` installed it, before `rt.load` mapped the
+    // image and stack and before `AEEMod_Load` allocated heap, objects and HLE tables. Boot has now
+    // finished, so ask the next JIT entry to republish once with the complete map. No regions can
+    // exist yet (the load phase has no frame credit), so the drop that comes with republishing is
+    // free.
+    #[cfg(all(feature = "jit-wasm", target_arch = "wasm32"))]
+    {
+        rt.cpu.mem.premap_heap();
+        rt.cpu.mem.refresh_windows();
     }
     Ok(rt)
 }

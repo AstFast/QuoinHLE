@@ -9229,9 +9229,8 @@ fn args_are_read_at_the_trap_so_a_stack_rectangle_survives_the_run() {
     let fm = new_service(&mut rt, g::AEECLSID_FILEMGR);
     let name = put_cstr(&mut rt, "s0.save");
     call_many(&mut rt, open, fm, &[name, 1]).unwrap();
-    let call = rt
-        .hle
-        .calls()
+    let calls = rt.hle.calls();
+    let call = calls
         .iter()
         .rev()
         .find(|c| c.label.ends_with("OpenFile"))

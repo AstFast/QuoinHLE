@@ -437,6 +437,108 @@ impl Default for Mem {
     }
 }
 
+
+/// Byte-wise equality with word-width steps.
+///
+/// `slice == slice` lowers to `memcmp`, whose wasm loop compares a byte at a time on some
+/// toolchains. The framebuffer mirror compares a full row every tick, so scanning eight bytes per
+/// step in two unaligned loads is worth the small helper. Endianness does not matter: two
+/// machine words are equal exactly when their eight bytes are, byte for byte.
+#[inline]
+pub(crate) fn bytes_equal(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let len = a.len();
+    let pa = a.as_ptr();
+    let pb = b.as_ptr();
+    let mut i = 0;
+    // SAFETY: every read below lies inside `a`/`b` (the loop bounds guarantee `i + width <= len`);
+    // `read_unaligned` handles any pointer alignment.
+    unsafe {
+        while i + 8 <= len {
+            let x = (pa.add(i) as *const u64).read_unaligned();
+            let y = (pb.add(i) as *const u64).read_unaligned();
+            if x != y {
+                return false;
+            }
+            i += 8;
+        }
+        if i + 4 <= len {
+            let x = (pa.add(i) as *const u32).read_unaligned();
+            let y = (pb.add(i) as *const u32).read_unaligned();
+            if x != y {
+                return false;
+            }
+            i += 4;
+        }
+        while i < len {
+            if *pa.add(i) != *pb.add(i) {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    true
+}
+
+/// Unaligned little-endian loads/stores inside one page. Callers have already checked
+/// `one_page`, so the range lies inside the page; the pointer can still be byte-aligned, which is
+/// why this uses `read_unaligned`/`write_unaligned` rather than a sliced `copy_from_slice`.
+/// On a little-endian target the stored bytes *are* the value, so one machine access replaces the
+/// four-byte temporary and memcpy call the slice form compiled to on wasm32.
+#[cfg(target_endian = "little")]
+#[inline(always)]
+fn load_u16_at(page: &[u8; PAGE_SIZE], at: usize) -> u16 {
+    // SAFETY: `at + 2 <= PAGE_SIZE` follows from the caller's `one_page` check.
+    unsafe { (page.as_ptr().add(at) as *const u16).read_unaligned() }
+}
+
+#[cfg(not(target_endian = "little"))]
+#[inline(always)]
+fn load_u16_at(page: &[u8; PAGE_SIZE], at: usize) -> u16 {
+    u16::from_le_bytes([page[at], page[at + 1]])
+}
+
+#[cfg(target_endian = "little")]
+#[inline(always)]
+fn load_u32_at(page: &[u8; PAGE_SIZE], at: usize) -> u32 {
+    // SAFETY: `at + 4 <= PAGE_SIZE` follows from the caller's `one_page` check.
+    unsafe { (page.as_ptr().add(at) as *const u32).read_unaligned() }
+}
+
+#[cfg(not(target_endian = "little"))]
+#[inline(always)]
+fn load_u32_at(page: &[u8; PAGE_SIZE], at: usize) -> u32 {
+    u32::from_le_bytes([page[at], page[at + 1], page[at + 2], page[at + 3]])
+}
+
+#[cfg(target_endian = "little")]
+#[inline(always)]
+fn store_u16_at(page: &mut [u8; PAGE_SIZE], at: usize, val: u16) {
+    // SAFETY: `at + 2 <= PAGE_SIZE` follows from the caller's `one_page` check.
+    unsafe { (page.as_mut_ptr().add(at) as *mut u16).write_unaligned(val) }
+}
+
+#[cfg(not(target_endian = "little"))]
+#[inline(always)]
+fn store_u16_at(page: &mut [u8; PAGE_SIZE], at: usize, val: u16) {
+    page[at..at + 2].copy_from_slice(&val.to_le_bytes());
+}
+
+#[cfg(target_endian = "little")]
+#[inline(always)]
+fn store_u32_at(page: &mut [u8; PAGE_SIZE], at: usize, val: u32) {
+    // SAFETY: `at + 4 <= PAGE_SIZE` follows from the caller's `one_page` check.
+    unsafe { (page.as_mut_ptr().add(at) as *mut u32).write_unaligned(val) }
+}
+
+#[cfg(not(target_endian = "little"))]
+#[inline(always)]
+fn store_u32_at(page: &mut [u8; PAGE_SIZE], at: usize, val: u32) {
+    page[at..at + 4].copy_from_slice(&val.to_le_bytes());
+}
+
 impl Mem {
     pub fn new() -> Self {
         Mem {
@@ -575,6 +677,26 @@ impl Mem {
     /// `read_state`, arming a watchpoint — advance it.
     pub fn window_generation(&self) -> u64 {
         self.window_generation
+    }
+
+    /// Requests a window re-publish on the next JIT entry without waiting for an unmap, watchpoint
+    /// or state load. Used by the wasm host after boot: the first guest run happens while
+    /// `AEEMod_Load` is still mapping the image, stack, heap and HLE tables, so the set frozen at
+    /// installation is stale by the time the first applet frame runs.
+    pub fn refresh_windows(&mut self) {
+        self.window_generation = self.window_generation.wrapping_add(1);
+    }
+
+    /// Brings the whole heap span in as RAM, for a JIT whose windows are frozen at publish time.
+    ///
+    /// A handset's heap span is continuous RAM; the lazy allocator mapping exists for host memory
+    /// economy, not semantics. A frozen window cannot grow when the heap later crosses a page,
+    /// so every access past the published prefix would side-exit. Mapping the span before the
+    /// publish makes the whole heap one stable window.
+    pub fn premap_heap(&mut self) {
+        if self.heap.limit > self.heap.base {
+            self.map(self.heap.base, self.heap.limit - self.heap.base);
+        }
     }
 
     pub fn is_mapped(&self, addr: u32) -> bool {
@@ -1017,7 +1139,7 @@ impl Mem {
         if self.one_page(addr, 2) {
             let page = self.at(addr)?;
             let at = (addr & PAGE_MASK) as usize;
-            return Ok(u16::from_le_bytes([page[at], page[at + 1]]) as u32);
+            return Ok(u32::from(load_u16_at(page, at)));
         }
         self.read_u16_slow(addr)
     }
@@ -1028,12 +1150,7 @@ impl Mem {
         if self.one_page(addr, 4) {
             let page = self.at(addr)?;
             let at = (addr & PAGE_MASK) as usize;
-            return Ok(u32::from_le_bytes([
-                page[at],
-                page[at + 1],
-                page[at + 2],
-                page[at + 3],
-            ]));
+            return Ok(load_u32_at(page, at));
         }
         self.read_u32_slow(addr)
     }
@@ -1047,7 +1164,7 @@ impl Mem {
         if self.one_page(addr, 2) && self.watch.is_empty() {
             let page = self.at(addr)?;
             let at = (addr & PAGE_MASK) as usize;
-            return Ok(u16::from_le_bytes([page[at], page[at + 1]]) as u32);
+            return Ok(u32::from(load_u16_at(page, at)));
         }
         self.read_u16_slow(addr)
     }
@@ -1071,12 +1188,7 @@ impl Mem {
         if self.one_page(addr, 4) && self.watch.is_empty() {
             let page = self.at(addr)?;
             let at = (addr & PAGE_MASK) as usize;
-            return Ok(u32::from_le_bytes([
-                page[at],
-                page[at + 1],
-                page[at + 2],
-                page[at + 3],
-            ]));
+            return Ok(load_u32_at(page, at));
         }
         self.read_u32_slow(addr)
     }
@@ -1094,11 +1206,19 @@ impl Mem {
     }
 
     pub fn write_u16(&mut self, addr: u32, val: u32) -> MResult<()> {
-        let b = (val as u16).to_le_bytes();
         if self.one_page(addr, 2) && self.watch.is_empty() {
-            return self.write_word(addr, &[b[0], b[1]]);
+            #[cfg(test)]
+            self.guard_header(addr, 2);
+            let page = self.at_mut(addr)?;
+            let at = (addr & PAGE_MASK) as usize;
+            store_u16_at(page, at, val as u16);
+            let high = addr.wrapping_add(1);
+            if high > self.touch_high {
+                self.touch_high = high;
+            }
+            return Ok(());
         }
-        self.write_u16_slow(addr, b)
+        self.write_u16_slow(addr, (val as u16).to_le_bytes())
     }
 
     #[cold]
@@ -1109,11 +1229,19 @@ impl Mem {
     }
 
     pub fn write_u32(&mut self, addr: u32, val: u32) -> MResult<()> {
-        let b = val.to_le_bytes();
         if self.one_page(addr, 4) && self.watch.is_empty() {
-            return self.write_word(addr, &b);
+            #[cfg(test)]
+            self.guard_header(addr, 4);
+            let page = self.at_mut(addr)?;
+            let at = (addr & PAGE_MASK) as usize;
+            store_u32_at(page, at, val);
+            let high = addr.wrapping_add(3);
+            if high > self.touch_high {
+                self.touch_high = high;
+            }
+            return Ok(());
         }
-        self.write_u32_slow(addr, b)
+        self.write_u32_slow(addr, val.to_le_bytes())
     }
 
     #[cold]
@@ -2098,7 +2226,9 @@ pub(crate) fn put_string(out: &mut Vec<u8>, s: &str) {
 /// snapshots of the same machine have to be the same bytes, or a baseline could never be compared
 /// with a run.
 #[allow(dead_code)]
-pub(crate) fn sorted_u32<V>(map: &std::collections::HashMap<u32, V>) -> Vec<(u32, &V)> {
+pub(crate) fn sorted_u32<V, S: std::hash::BuildHasher>(
+    map: &std::collections::HashMap<u32, V, S>,
+) -> Vec<(u32, &V)> {
     let mut rows: Vec<(u32, &V)> = map.iter().map(|(k, v)| (*k, v)).collect();
     rows.sort_by_key(|(k, _)| *k);
     rows

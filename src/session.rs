@@ -1656,6 +1656,12 @@ pub struct Driver {
     /// Remainder of `rate * ms` not yet turned into a frame. Without it 16 ms at 44.1 kHz would
     /// round 705.6 down on every turn and the mixer would drift a few frames behind the device.
     audio_carry: u64,
+    /// What every pump so far delivered to the guest, folded with [`Dispatched::accumulate`].
+    ///
+    /// Measurement, not state: a turn's guest work is set by how many deliveries it made, and the
+    /// virtual clock is charged at each of them, so two runs that quote the same milliseconds are
+    /// only comparable when these agree.
+    dispatched: Dispatched,
 }
 
 impl Driver {
@@ -1669,6 +1675,7 @@ impl Driver {
             playing: Playing::default(),
             audio_rate: 0,
             audio_carry: 0,
+            dispatched: Dispatched::default(),
         }
     }
 
@@ -1713,7 +1720,11 @@ impl Driver {
     /// Advance the machine by `ms` of virtual time, and publish a frame when the guest presented
     /// one. The published frame stays until [`Driver::take_frame`] takes it.
     pub fn pump(&mut self, ms: u32) -> Result<(), String> {
-        self.rt.pump(ms).map_err(|e| e.to_string())?;
+        let turn = self.rt.pump(ms).map_err(|e| e.to_string())?;
+        // Kept for measurement: a turn's worth of guest work is set by how many deliveries it made,
+        // and the clock is charged at each of them, so "same virtual milliseconds" only means "same
+        // work" when this count agrees.
+        self.dispatched.accumulate(turn);
         if self.painted != Some(self.rt.presentations()) {
             self.painted = Some(self.rt.presentations());
             self.rt
@@ -1736,6 +1747,71 @@ impl Driver {
     /// last call.
     pub fn take_frame(&mut self) -> Option<Frame> {
         self.frame.take()
+    }
+
+    /// The browser backend's counters, when one is installed; see [`crate::cpu::Cpu::wasm_counters`].
+    pub fn wasm_counters(&self) -> Option<[u32; 6]> {
+        self.rt.cpu.wasm_counters()
+    }
+
+    /// Switches the browser backend between compiling every entry and compiling the hot ones.
+    pub fn set_wasm_demand(&mut self, demand: bool, share: usize) {
+        self.rt.cpu.set_wasm_demand(demand, share);
+    }
+
+    /// The browser backend's work split; see [`crate::cpu::Cpu::wasm_churn`].
+    pub fn wasm_churn(&self) -> Option<[u32; 6]> {
+        self.rt.cpu.wasm_churn()
+    }
+
+    /// The sites the compiled code hands control back from; see [`crate::cpu::Cpu::wasm_side_exits`].
+    pub fn wasm_side_exits(&self) -> Vec<u32> {
+        self.rt.cpu.wasm_side_exits()
+    }
+
+    /// Guest instructions retired so far, as the machine counted them.
+    ///
+    /// The denominator for every rate a report quotes: the same virtual milliseconds can hold very
+    /// different amounts of work, and a backend that lets the guest run further per turn must be
+    /// told apart from one that runs the same work slower.
+    pub fn guest_steps(&self) -> f64 {
+        self.rt.cpu.steps as f64
+    }
+
+    /// Deliveries every pump so far made, as `[events, callbacks, unhandled, milliseconds]`.
+    ///
+    /// The third denominator: a turn's guest work follows from how many deliveries it made, and the
+    /// virtual clock is charged at each one, so a run whose count differs is not doing the same
+    /// thing however equal its requested milliseconds were.
+    pub fn dispatched(&self) -> [u32; 4] {
+        [
+            self.dispatched.events,
+            self.dispatched.callbacks,
+            self.dispatched.unhandled,
+            self.dispatched.ms,
+        ]
+    }
+
+    /// Per-callback measurements; see [`crate::runtime::CallStats`].
+    pub fn call_stats(&self) -> &crate::runtime::CallStats {
+        &self.rt.call_stats
+    }
+
+    /// Starts sampling one callback's safe points; see [`crate::runtime::CallTrace`].
+    pub fn arm_trace(&mut self, limit: usize) {
+        self.rt.arm_trace(limit);
+    }
+
+    /// The heaviest traced callback, as `(entry, exit, steps, samples)`.
+    pub fn trace(&self) -> (u32, u32, u64, Vec<[u32; 2]>) {
+        let trace = self.rt.trace();
+        let (entry, exit, steps, _) = trace.summary();
+        (entry, exit, steps, trace.samples().to_vec())
+    }
+
+    /// The host call each traced sample was taken at, in the same order.
+    pub fn trace_ids(&self) -> Vec<u32> {
+        self.rt.trace().ids().to_vec()
     }
 
     /// The picture without taking it, for a caller that copies out of `Frame::pixels` itself.
