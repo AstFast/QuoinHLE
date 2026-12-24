@@ -738,7 +738,7 @@ impl DeviceProfile {
             alt_width: 0,
             alt_height: 0,
             scroll_bar: 8,
-            encoding: 253,
+            encoding: crate::abi::generated::AEE_ENC_UNICODE as u16,
             text_bytes: false,
             font_normal: 16,
             font_large: 32,

@@ -5810,6 +5810,9 @@ pub struct Runtime {
     /// bitmap and the advance together ([`crate::bbf::Bbf::condensed`]), which is the only way to
     /// change a pack's line width without changing its cell height.
     pub font_advance_px: Option<u16>,
+    /// Optional front-end region override for the embedded system face. `None` follows the
+    /// device's BREW character encoding and leaves the device encoding itself untouched.
+    pub font_locale_override: Option<crate::systemfont::Region>,
     /// How many twenty-byte draws the host has made. The reference generator asks the OEM for fresh
     /// entropy the first time a call runs out of digest bytes (`bridle_SystemCall(bridle_oemran_swi)`,
     /// falling back to `GetRand`) and does not ask again inside that call, so the stand-in has to change
@@ -6877,6 +6880,7 @@ impl Runtime {
             font_class_faces: HashMap::new(),
             font_class_px: HashMap::new(),
             font_advance_px: None,
+            font_locale_override: None,
             random_draws: 0,
             net: None,
             script_root: crate::library::program_data_dir()
@@ -7899,6 +7903,25 @@ impl Runtime {
     /// far. A pack can reach `IDisplay::CreateDIBitmap` past instruction 22 000, which is well beyond
     /// any `--trace-limit` worth typing by hand.
     pub fn dispatch(&mut self, id: u32, at: u32) -> Result<u32, Error> {
+        // Linux ARM EABI uses SVC #0, r7=322 and r0=AT_FDCWD for openat. The ARMv7
+        // MOVW r7,#322 encoding immediately before SVC identifies that same foreign ABI even
+        // on a pre-ARMv7 execution path that did not put its immediate in r7. A bootstrap
+        // doing this inside its image did not call our interface-zero stub. In particular,
+        // treating it as AddRef hides an unsupported guest ABI behind a bogus object error.
+        if id == 0
+            && at != crate::layout::STUB_BASE
+            && (self.cpu.r[7] == 322
+                || at.checked_sub(4).and_then(|pc| self.cpu.mem.read_u32(pc).ok())
+                    == Some(0xe300_7142))
+            && self.cpu.r[0] == (-100i32) as u32
+        {
+            return Err(Error::Hle(HleError::Unsupported {
+                what: format!(
+                    "Linux ARM EABI openat bootstrap (syscall 322, SVC #0 at {at:#010x}); \
+                     this bootstrap requires a Linux/Android syscall environment, not a BREW interface"
+                ),
+            }));
+        }
         // Taken before the handler runs: by the time it returns, the guest's registers are the
         // handler's, not the caller's, and the caller's are what the two engines have to agree on.
         let fingerprint = self.fingerprint.as_ref().map(|_| {

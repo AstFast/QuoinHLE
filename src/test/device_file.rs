@@ -506,6 +506,7 @@ fn a_device_name_is_written_in_the_units_the_handset_advertises() {
     use crate::mem::Mem;
 
     let mut profile = DeviceProfile::standard();
+    profile.encoding = g::AEE_ENC_S_JIS as u16;
     profile.friendly_name = "テスト端末".to_string();
     let mem = Mem::new();
 

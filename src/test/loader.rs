@@ -214,3 +214,36 @@ fn a_headered_module_opens_with_a_branch_to_its_own_entry() {
     // A flat image has no header and therefore no trampoline to read.
     assert!(entry_trampoline(&[0u8; 0x40]).is_none());
 }
+
+#[test]
+fn invalid_ranges_are_rejected_without_mapping_memory() {
+    for base in [0, 7, u32::MAX - 3] {
+        let (mut cpu, mut hle, shell) = runtime();
+        let pages = cpu.mem.mapped_pages();
+        let regs = cpu.r;
+        let helper = hle.helper_table_addr();
+        assert!(load_at(&mut cpu, &mut hle, &trivial_module(), shell, false, base).is_err());
+        assert_eq!(cpu.mem.mapped_pages(), pages);
+        assert_eq!(cpu.r, regs);
+        assert_eq!(hle.helper_table_addr(), helper);
+    }
+}
+
+#[test]
+fn custom_base_keeps_image_and_entry_arguments() {
+    let (mut cpu, mut hle, shell) = runtime();
+    let base = layout::MODULE_BASE + 0x10000;
+    let image = trivial_module();
+    let loaded = load_at(&mut cpu, &mut hle, &image, shell, false, base).unwrap();
+    assert_eq!(loaded.base, base);
+    assert_eq!(cpu.mem.read_bytes(base, image.len()).unwrap(), image);
+    assert_eq!(cpu.mem.read_u32(base - 8).unwrap(), AEESTDLIB_VER);
+    assert_eq!(cpu.mem.read_u32(base - 4).unwrap(), hle.helper_table_addr());
+    assert_eq!(cpu.pc, base);
+    assert_eq!(cpu.r[0], shell);
+    assert_eq!(cpu.r[1], hle.helper_table_addr());
+    assert_eq!(cpu.r[2], loaded.out);
+    assert_eq!(cpu.mem.read_u32(loaded.out).unwrap(), 0);
+    assert_eq!(cpu.r[13], layout::STACK_TOP - layout::STACK_RESERVE);
+    assert_eq!(cpu.r[14], layout::HALT);
+}

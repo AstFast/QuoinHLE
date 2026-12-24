@@ -7,6 +7,120 @@ use crate::encoding::TextEncoding;
 use crate::font::Face;
 use crate::makebbf::Cell;
 
+#[test]
+fn generic_handset_draws_escape_style_utf16_chinese_without_reinterpreting_it() {
+    let mut rt = Runtime::new();
+    assert_eq!(rt.device.encoding, g::AEE_ENC_UNICODE as u16);
+    install(&mut rt, &[]);
+    let text = "山区中的偏僻小镇-寒风镇。";
+    let units: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let pointer = rt.cpu.mem.alloc(units.len() as u32 * 2, 2).unwrap();
+    for (i, unit) in units.iter().enumerate() {
+        rt.cpu.mem.write_u16(pointer + i as u32 * 2, u32::from(*unit)).unwrap();
+    }
+    let display = rt.display.create_display(&mut rt.cpu.mem, &mut rt.hle).unwrap();
+    rt.display.draw_text(&mut rt.cpu.mem, display, g::AEE_FONT_NORMAL, pointer, -1, 0, 0, 0, g::IDF_TEXT_TRANSPARENT).unwrap();
+    let run = rt.display.runs.last().unwrap();
+    assert_eq!(run.text, text);
+    assert_eq!(run.width, 12 * 16 + 8);
+    assert!(rt.display.screenshot(&rt.cpu.mem).unwrap().chunks_exact(3).any(|pixel| pixel != [255, 255, 255]));
+    let face = rt.display.face(g::AEE_FONT_NORMAL).unwrap();
+    for ch in text.chars().filter(|ch| !ch.is_ascii()) {
+        let Face::Bbf(font) = &face else { panic!("missing built-in font") };
+        let key = face.glyph_key(ch, TextEncoding::Unicode).unwrap();
+        assert_eq!(key, ch as u16);
+        assert!(font.glyph_index(key).is_some(), "missing {ch}");
+    }
+}
+
+#[test]
+fn embedded_fonts_supply_twenty_pixel_handset_without_host_fonts() {
+    let face = bundled_face(20, TextEncoding::Sjis, None).unwrap();
+    assert_eq!(face.height(), 20);
+    assert_eq!(face.advance('A' as u16), 10);
+    assert_eq!(face.advance('日' as u16), 20);
+    for ch in "日本語あア".chars() {
+        let glyph = face.glyph(ch as u16);
+        assert_ne!(glyph.index, face.header().undef_glyph);
+        assert!((0..20).any(|y| (0..20).any(|x| face.bit(glyph.x + x, glyph.y + y))));
+    }
+    let mut rt = Runtime::new();
+    rt.device.font_normal = 20;
+    rt.device.font_large = 24;
+    rt.font_class_px.insert(g::AEECLSID_BREWFONTS, 18);
+    assert!(install_bundled(&mut rt, &[g::AEE_FONT_NORMAL, g::AEE_FONT_LARGE]));
+    assert_eq!(rt.display.face(g::AEE_FONT_NORMAL).unwrap().height(), 20);
+    assert_eq!(rt.font_class_faces.get(&g::AEECLSID_BREWFONTS).unwrap().height(), 18);
+}
+
+#[test]
+fn bundled_fonts_have_real_multilingual_ink_and_exact_metrics() {
+    for (encoding, sample, glyph_count) in [
+        (TextEncoding::Latin1, "EnglishÀéñ", 352),
+        (TextEncoding::Gbk, "中文简体", 27942),
+        (TextEncoding::Sjis, "日本語あア", 28131),
+        (TextEncoding::EucKr, "한글한국어", 39541),
+    ] {
+        for size in [12, 16, 24, 32] {
+            let face = bundled_face(size, encoding, None).expect("bundled size");
+            assert_eq!(face.header().version, 2);
+            assert_eq!(face.header().glyph_count, glyph_count);
+            assert_eq!(face.height(), size);
+            assert_eq!(face.advance(0x41), size / 2);
+            for ch in sample.chars() {
+                let glyph = face.glyph(ch as u16);
+                assert_ne!(glyph.index, face.header().undef_glyph, "{ch} at {size}");
+                assert!(
+                    (0..glyph.height)
+                        .any(|y| (0..glyph.width).any(|x| face.bit(glyph.x + x, glyph.y + y))),
+                    "empty {ch} at {size}"
+                );
+            }
+            assert!(Arc::ptr_eq(
+                &face,
+                &bundled_face(size, encoding, None).unwrap()
+            ));
+        }
+    }
+}
+
+#[test]
+fn forced_region_overrides_device_encoding_for_the_embedded_face() {
+    let face = bundled_face(
+        16,
+        TextEncoding::Gbk,
+        Some(Region::Japanese),
+    )
+    .expect("forced Japanese face");
+    assert_eq!(face.header().glyph_count, 28131);
+    let glyph = face.glyph('あ' as u16);
+    assert_ne!(glyph.index, face.header().undef_glyph);
+}
+
+#[test]
+fn bundled_install_preserves_custom_normal_and_supplies_other_slots() {
+    let mut rt = Runtime::new();
+    let custom = cjk_face(16);
+    rt.display
+        .install_face(g::AEE_FONT_NORMAL, Face::Bbf(Arc::clone(&custom)));
+    assert!(install_bundled(
+        &mut rt,
+        &[g::AEE_FONT_BOLD, g::AEE_FONT_LARGE, g::AEE_FONT_ITALIC]
+    ));
+    let Some(Face::Bbf(normal)) = rt.display.face(g::AEE_FONT_NORMAL) else {
+        panic!("custom face lost")
+    };
+    assert!(Arc::ptr_eq(&normal, &custom));
+    assert_eq!(rt.display.face(g::AEE_FONT_LARGE).unwrap().height(), 32);
+    assert_eq!(
+        rt.font_class_faces
+            .get(&g::KDDI_FONT_FIXED12X12)
+            .unwrap()
+            .height(),
+        12
+    );
+}
+
 /// A face with one ideograph whose ink sits in the middle of its cell, so a test can tell where
 /// the cell landed without knowing which way the bitmap rows run.
 fn cjk_face(size: u16) -> Arc<bbf::Bbf> {

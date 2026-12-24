@@ -1005,6 +1005,19 @@ pub fn boot_from_memory_with(
     pack: &MemoryPack<'_>,
     before_run: impl FnOnce(&mut Runtime),
 ) -> Result<Runtime, String> {
+    boot_from_memory_with_compat(pack, &crate::compat::Compat::default(), before_run)
+}
+
+/// [`boot_from_memory_with`] carrying a pack's own `<stem>.compat.json` declaration. The browser
+/// has no filesystem beside the module to read that sidecar from, so its host parses the file
+/// out of the imported set and hands the result here. Everything the declaration names — platform,
+/// carrier, convertbmp answer, slack fill and advertised colour depth — is applied before the
+/// module runs, the same way [`boot_at_with_spec`] does for a pack on disk.
+pub fn boot_from_memory_with_compat(
+    pack: &MemoryPack<'_>,
+    compat: &crate::compat::Compat,
+    before_run: impl FnOnce(&mut Runtime),
+) -> Result<Runtime, String> {
     let base = DeviceProfile::standard();
     let profile = match pack.screen {
         Some((width, height)) => base.with_screen(width, height),
@@ -1026,15 +1039,22 @@ pub fn boot_from_memory_with(
         Some(name) => Some(crate::spec::carrier_by_name(name)?),
         None => None,
     };
-    let compat = crate::compat::Compat::default();
     let resolved = crate::spec::resolve(
         named_platform,
         named_carrier,
-        &compat,
+        compat,
         Path::new(pack.module_name),
     )?;
-    let profile = resolved.apply_to(profile);
+    let mut profile = resolved.apply_to(profile);
+    if let Some(depth) = compat.color_depth {
+        profile.color_depth = depth;
+    }
     let mut rt = Runtime::with_device(profile);
+    rt.oem_native_images = compat.convertbmp == crate::compat::ConvertBmp::Pixels;
+    rt.oem_until_applet = compat.scope == crate::compat::Scope::Constructor;
+    rt.cpu
+        .mem
+        .set_slack_newline(compat.slack_fill == crate::compat::SlackFill::Newline);
     #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
     rt.cpu.enable_jit();
     before_run(&mut rt);

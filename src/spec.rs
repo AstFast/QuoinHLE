@@ -126,10 +126,10 @@ pub struct TextDefaults {
 }
 
 impl TextDefaults {
-    /// What this host answers when nothing names a carrier: the built-in handset's own numbers, so
-    /// that the generic carrier is not a change to any existing run.
+    /// The neutral public ABI uses Unicode AECHAR units. Carrier-specific legacy encodings
+    /// belong to their own defaults, rather than being applied to every generic application.
     const HOST: TextDefaults = TextDefaults {
-        encoding: crate::abi::generated::AEE_ENC_S_JIS as u16,
+        encoding: crate::abi::generated::AEE_ENC_UNICODE as u16,
         font_normal: 16,
         font_large: 32,
         text_bytes: false,

@@ -514,6 +514,13 @@ impl Pcm {
         self.rate
     }
 
+    /// Producer-side snapshot of stereo frames waiting for the output device.
+    fn queued_frames(&self) -> usize {
+        let tail = self.ring.tail.load(Ordering::Relaxed);
+        let head = self.ring.head.load(Ordering::Acquire);
+        tail.wrapping_sub(head) / 2
+    }
+
     /// File interleaved samples, dropping the tail when the ring is full. Returns how many went in.
     pub fn push(&self, interleaved: &[f32]) -> usize {
         let ring = &self.ring;
@@ -1112,7 +1119,7 @@ impl Guest {
             // Named, because this is the thread a frozen picture gets blamed on, and a stack sample
             // that says `guest` answers the question such a sample usually leaves open.
             .name("guest".to_string())
-            .spawn(move || run(rt, sound, control, cancel, worker_shared, format, sample_rate))
+            .spawn(move || run(rt, sound, control, cancel, worker_shared, format, sample_rate, prefill_frames))
             .expect("one thread per run is not a resource limit worth handling");
         Guest {
             shared,
@@ -1157,6 +1164,7 @@ fn run(
     shared: Arc<Shared>,
     format: crate::screen::Format,
     sample_rate: u32,
+    prefill_frames: u32,
 ) {
     // The clock rate is a property of the run: read once, before the first turn, so the audio thread
     // and the pacing loop can never disagree about it.
@@ -1216,7 +1224,7 @@ fn run(
     let mut pcm_left = Vec::new();
     let mut pcm_right = Vec::new();
     let mut pcm_interleaved = Vec::new();
-    let mut audio_carry = 0u64;
+    let mut audio_target = prefill_frames.max(sample_rate * 80 / 1_000) as usize;
     let mut pumped = Dispatched::default();
     // The frame last handed to a window, and `None` while the pack has not presented one yet — which is
     // a state the window is allowed to say out loud, not one to paint over. See [`worth_publishing`].
@@ -1340,9 +1348,13 @@ fn run(
             // frames the virtual clock owes. The frames go to the host's ring, which is where a
             // device — the window's own, or none at all — takes them.
             if let Some(speaker) = speaker.as_mut() {
-                let total = audio_carry + u64::from(sample_rate) * u64::from(ms);
-                let frames = (total / 1_000) as usize;
-                audio_carry = total % 1_000;
+                // The device consumes wall time even when a guest turn takes longer than 16 ms.
+                // Refill the consumed deficit, rather than producing only 16 ms after a 30 ms turn.
+                // A bounded cushion absorbs subsequent turns of the observed duration.
+                let gap = since.max(began.elapsed()).as_secs_f64();
+                let cushion = (gap * 1.5 * f64::from(sample_rate)) as usize;
+                audio_target = audio_target.max(cushion).min(sample_rate as usize / 4);
+                let frames = audio_target.saturating_sub(shared.audio.queued_frames());
                 pcm_left.resize(frames, 0.0);
                 pcm_right.resize(frames, 0.0);
                 let sound_at = rt.clock_ms;
@@ -1712,6 +1724,11 @@ impl Driver {
         self.audio_rate
     }
 
+    /// The shell returned to idle after closing its applet. Saves remain available for export.
+    pub fn ended(&self) -> bool {
+        self.rt.idle && self.rt.applet == 0
+    }
+
     /// The files the app wrote this run, for a front end that persists them itself.
     pub fn save_files(&self) -> Vec<(String, Vec<u8>)> {
         self.rt.volume.export_written()
@@ -1820,15 +1837,27 @@ impl Driver {
     }
 
     pub fn press(&mut self, code: u32) {
-        self.rt.post_key_press_with(code, 0);
+        self.press_with(code, 0);
+    }
+
+    pub fn press_with(&mut self, code: u32, modifiers: u32) {
+        self.rt.post_key_press_with(code, modifiers);
     }
 
     pub fn release(&mut self, code: u32) {
-        self.rt.post_key_release_with(code, 0);
+        self.release_with(code, 0);
+    }
+
+    pub fn release_with(&mut self, code: u32, modifiers: u32) {
+        self.rt.post_key_release_with(code, modifiers);
     }
 
     pub fn repeat(&mut self, code: u32) {
-        self.rt.post_key_repeat_with(code, 0);
+        self.repeat_with(code, 0);
+    }
+
+    pub fn repeat_with(&mut self, code: u32, modifiers: u32) {
+        self.rt.post_key_repeat_with(code, modifiers);
     }
 
     pub fn event(&mut self, evt: u32, wp: u32, dwp: u32) {

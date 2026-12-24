@@ -20,6 +20,7 @@ pub struct Loaded {
 #[derive(Debug)]
 pub enum LoadError {
     Empty,
+    InvalidImageRange,
     /// An ELF or PE has been handed to a flat-image loader.
     NotAFlatImage {
         first4: [u8; 4],
@@ -34,6 +35,7 @@ pub enum LoadError {
 impl std::fmt::Display for LoadError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            LoadError::InvalidImageRange => write!(f, "module mapping exceeds the guest address range"),
             LoadError::Empty => write!(f, "module image is empty"),
             LoadError::NotAFlatImage { first4 } => write!(
                 f,
@@ -119,13 +121,19 @@ pub fn load_at(
         return Err(e);
     }
 
-    let len = image.len() as u32;
+    // Validate before helper allocation so a rejected range leaves the machine untouched.
+    let len = u32::try_from(image.len()).map_err(|_| LoadError::InvalidImageRange)?;
+    let map_base = base.checked_sub(8).ok_or(LoadError::InvalidImageRange)?;
+    let map_len = len.checked_add(8).ok_or(LoadError::InvalidImageRange)?;
+    map_base
+        .checked_add(map_len - 1)
+        .ok_or(LoadError::InvalidImageRange)?;
     hle.build_helper_table(&mut cpu.mem)
         .map_err(LoadError::Mem)?;
     let helper = hle.helper_table_addr();
 
     // The page below the image is where the loader's two words live.
-    cpu.mem.map(base - 8, 8 + len);
+    cpu.mem.map(map_base, map_len);
     cpu.mem.write_u32(base - 8, AEESTDLIB_VER)?;
     cpu.mem.write_u32(base - 4, helper)?;
     cpu.mem.write_bytes(base, image)?;

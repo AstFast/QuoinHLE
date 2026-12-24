@@ -1,5 +1,18 @@
 use super::*;
 
+#[test]
+fn generic_default_is_unicode_but_explicit_legacy_encodings_are_preserved() {
+    let generic = resolve(None, None, &compat(None, None), std::path::Path::new(LOOSE_PACK)).unwrap();
+    let base = generic.apply_to(crate::device::DeviceProfile::standard());
+    assert_eq!(base.encoding, crate::abi::generated::AEE_ENC_UNICODE as u16);
+    for encoding in [crate::abi::generated::AEE_ENC_S_JIS, crate::abi::generated::AEE_ENC_EUC_CN] {
+        let mut explicit = crate::device::DeviceProfile::standard();
+        explicit.encoding = encoding as u16;
+        explicit.declared.encoding = true;
+        assert_eq!(generic.apply_to(explicit).encoding, encoding as u16);
+    }
+}
+
 /// Every variant, so a new one cannot be added without the table being checked against it.
 const ALL_SPECS: &[SpecId] = &[
     SpecId::Classic1_1,

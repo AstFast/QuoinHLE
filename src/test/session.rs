@@ -6,7 +6,7 @@
 use crate::abi::generated as g;
 use crate::runtime::{Job, Runtime};
 use crate::session::{
-    catch_up, deliver, pace, End, Guest, Queued, Sound, Status, ALIGN_CATCHUP_MS,
+    catch_up, deliver, pace, Driver, End, Guest, Pcm, Queued, Sound, Status, ALIGN_CATCHUP_MS,
     ALIGN_DEBT_CAP_MS, ALIGN_RESUME_GAP, SPEED_ONE,
 };
 use std::sync::Arc;
@@ -899,4 +899,70 @@ fn the_pcm_ring_round_trips_and_counts_both_ends() {
     let pushed = pcm.push(&over);
     assert!(pushed < over.len(), "a full ring drops rather than blocks");
     assert_eq!(pcm.overruns(), (over.len() - pushed) as u64);
+}
+
+/// A browser key can carry modifiers and a typed character; both must arrive on the runtime's queue
+/// with the bits the window reported, and the deferred release must keep the press's modifiers.
+#[test]
+fn a_driver_press_and_character_keep_their_modifiers() {
+    let mut driver = crate::session::Driver::new(
+        Runtime::new(),
+        crate::screen::Format::Rgba8888,
+    );
+    driver.press_with(0xe033, 0x1);
+    driver.event(g::EVT_CHAR, 'A' as u32, 0x1);
+    driver.release_with(0xe033, 0x1);
+    let events: Vec<_> = driver
+        .rt
+        .queue
+        .iter()
+        .filter_map(|job| match job {
+            Job::Event { evt, wp, dwp, .. } => Some((*evt, *wp, *dwp)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        events,
+        vec![
+            (g::EVT_KEY_PRESS, 0xe033, 0x1),
+            (g::EVT_KEY, 0xe033, 0x1),
+            (g::EVT_CHAR, 'A' as u32, 0x1),
+        ],
+        "press, key and typed character carry the modifier bit through the driver"
+    );
+    assert_eq!(
+        driver.rt.pending_release,
+        vec![(0xe033, 0, 0x1)],
+        "the release waits for the press's turn and remembers the modifiers it went down with"
+    );
+}
+
+#[test]
+fn a_driver_reports_return_to_idle_without_discarding_written_saves() {
+    let mut driver = Driver::new(Runtime::new(), crate::screen::Format::Rgba8888);
+    assert!(!driver.ended());
+    driver.rt.idle = true;
+    driver.rt.applet = 1;
+    assert!(!driver.ended(), "an active applet must not be reported as exited");
+    driver.rt.applet = 0;
+    driver.pump(16).unwrap();
+    assert!(driver.ended());
+    assert_eq!(driver.save_files(), driver.rt.volume.export_written());
+}
+
+#[test]
+fn pcm_refill_uses_consumed_frames_even_when_guest_turns_are_slow() {
+    let pcm = Pcm::new(48_000, 1);
+    let target = 4_800;
+    pcm.push(&vec![0.5; target * 2]);
+    let mut block = vec![0.0; 1_440 * 2]; // A 30 ms turn consumes 30 ms of output, not 16 ms.
+    for _ in 0..1_000 {
+        assert_eq!(pcm.pull(&mut block), block.len());
+        let frames = target - pcm.queued_frames();
+        assert_eq!(frames, 1_440);
+        pcm.push(&vec![0.5; frames * 2]);
+    }
+    assert_eq!(pcm.underruns(), 0);
+    assert_eq!(pcm.overruns(), 0);
+    assert_eq!(pcm.queued_frames(), target);
 }

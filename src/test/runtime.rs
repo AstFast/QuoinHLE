@@ -6,6 +6,24 @@ use super::*;
 
 use crate::font::Font;
 
+#[test]
+fn a_guest_linux_openat_is_not_mislabelled_as_a_brew_interface_call() {
+    let mut rt = Runtime::new();
+    rt.cpu.r[0] = (-100i32) as u32;
+    rt.cpu.r[7] = 322;
+    let error = rt.dispatch(0, crate::layout::MODULE_BASE + 0xd8).unwrap_err();
+    assert!(error.to_string().contains("Linux ARM EABI openat"));
+    assert!(!error.to_string().contains("not a host object"));
+    let at = crate::layout::MODULE_BASE + 0xd8;
+    rt.cpu.mem.map(at - 4, 8);
+    rt.cpu.mem.write_u32(at - 4, 0xe300_7142).unwrap();
+    rt.cpu.r[7] = 0;
+    assert!(rt.dispatch(0, at).unwrap_err().to_string().contains("Linux ARM EABI openat"));
+    // Register values alone must not change the meaning of a real host stub.
+    let actual_stub_error = rt.dispatch(0, crate::layout::STUB_BASE).unwrap_err();
+    assert!(!actual_stub_error.to_string().contains("Linux ARM"));
+}
+
 /// An ARM `SVC #id`: the word the guest executes to reach the HLE seam.
 fn svc_at(id: u32) -> u32 {
     crate::hle::SVC_ARM | id
@@ -18370,6 +18388,7 @@ fn a_release_waiting_on_its_press_dies_with_the_applet_it_was_waiting_for() {
 #[test]
 fn utf8towstr_writes_a_wide_character_into_exactly_its_own_room() {
     let mut rt = Runtime::new();
+    rt.device.encoding = g::AEE_ENC_S_JIS as u16;
     let src = rt.cpu.mem.alloc(4, 1).unwrap();
     rt.cpu.mem.write_bytes(src, "开".as_bytes()).unwrap();
     let dst = rt.cpu.mem.alloc(4, 2).unwrap();
@@ -18435,6 +18454,7 @@ fn utf8towstr_writes_a_wide_character_into_exactly_its_own_room() {
 #[test]
 fn a_wide_string_compresses_into_the_bytes_the_caller_counted() {
     let mut rt = Runtime::new();
+    rt.device.encoding = g::AEE_ENC_S_JIS as u16;
     let compress = abi::helper_id(abi::offset_of("AEEHelperFuncs", "wstrcompress").unwrap());
     let expand = abi::helper_id(abi::offset_of("AEEHelperFuncs", "strexpand").unwrap());
     // "Zoo" plus one character above 127, which is the case the documentation leaves out. The
@@ -26816,6 +26836,7 @@ fn a_full_debug_list_still_names_the_last_thing_the_module_said() {
 #[test]
 fn a_narrow_argument_in_a_report_is_read_in_the_devices_encoding() {
     let mut rt = Runtime::new();
+    rt.device.encoding = g::AEE_ENC_S_JIS as u16;
     let src = rt.cpu.mem.alloc(3, 1).unwrap();
     rt.cpu.mem.write_bytes(src, &[0x82, 0xcd, 0]).unwrap();
     rt.cpu.r[1] = src;
@@ -28327,8 +28348,9 @@ fn a_resource_string_reaches_the_guest_in_the_devices_units() {
             .collect()
     };
 
-    // The default handset advertises S_JIS, so the buffer holds packed Shift-JIS units.
+    // An explicit S_JIS handset returns packed Shift-JIS units.
     let mut sjis = Runtime::new();
+    sjis.device.encoding = g::AEE_ENC_S_JIS as u16;
     let shell = sjis.shell;
     sjis.resources.mount_beside(&dir.join("probe.mod"));
     let buf = sjis.cpu.mem.alloc(32, 2).unwrap();
@@ -44119,7 +44141,9 @@ fn an_html_viewer_paints_the_page_it_was_given_when_the_frame_is_presented() {
 /// on before any page can be set.
 #[test]
 fn an_html_viewer_reads_its_page_in_the_devices_encoding() {
-    let mut rt = Runtime::new();
+    let mut device = crate::device::DeviceProfile::standard();
+    device.encoding = g::AEE_ENC_S_JIS as u16;
+    let mut rt = Runtime::with_device(device);
     let html = new_service(&mut rt, g::AEECLSID_HTML);
     let slot = |name: &str| abi::method_of("IHtmlViewer", name).unwrap();
 

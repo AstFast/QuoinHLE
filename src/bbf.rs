@@ -167,6 +167,42 @@ pub struct Bbf {
 }
 
 impl Bbf {
+    /// Resize a fixed-cell face without requiring a host outline font.
+    pub(crate) fn resized(&self, size: u16) -> Option<Self> {
+        let Widths::Cell(old_width) = self.widths else { return None };
+        if !(4..=128).contains(&size) { return None; }
+        let rows = u32::from(self.header.glyph_count).div_ceil(256);
+        let width = size.checked_mul(256)?;
+        let height = u16::try_from(rows * u32::from(size)).ok()?;
+        let pitch = usize::from(width).div_ceil(32) * 4;
+        let mut bitmap = vec![0u8; pitch * usize::from(height)];
+        for index in 0..self.header.glyph_count {
+            let old_x = (index % 256) * old_width;
+            let old_y = (index / 256) * self.cell_height;
+            for y in 0..size {
+                let sy = (u32::from(y) * u32::from(self.cell_height) / u32::from(size)) as u16;
+                let row = usize::from(height - 1 - ((index / 256) * size + y));
+                for x in 0..size {
+                    let sx = (u32::from(x) * u32::from(old_width) / u32::from(size)) as u16;
+                    if self.bit(old_x + sx, old_y + sy) {
+                        let dx = usize::from((index % 256) * size + x);
+                        bitmap[row * pitch + dx / 8] |= 0x80 >> (dx % 8);
+                    }
+                }
+            }
+        }
+        let mut face = self.clone();
+        face.header.width = width;
+        face.header.height = height;
+        face.descent = (u32::from(self.descent) * u32::from(size) / u32::from(self.cell_height)) as u16;
+        face.ascent = size - face.descent;
+        face.header.descent = face.descent as u8;
+        face.widths = Widths::Cell(size);
+        face.cell_height = size;
+        face.pitch = pitch;
+        face.bitmap = bitmap.into();
+        Some(face)
+    }
     /// Read a whole file. The bytes are copied out, so the caller's buffer may be released.
     pub fn parse(bytes: &[u8]) -> Result<Bbf, Error> {
         if bytes.len() < HEADER_LEN {

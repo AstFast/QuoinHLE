@@ -3,8 +3,8 @@
 //! The 5x8 grid in [`crate::font`] covers ASCII. A Chinese pack's menus are written for the OEM
 //! face a handset answers `AEE_FONT_NORMAL` with — one that covers GB2312 — and the pack carries
 //! no fallback of its own, so without a wide face every one of those code units is a notdef box.
-//! This module takes the whole face from the machine's own font, rasterizes it into the same BBF
-//! the pack-side foundry reads, and caches it under `data/fonts/` so a machine pays for it once.
+//! This module installs a multilingual BBF embedded with the emulator. An explicitly selected
+//! host font can instead be rasterized and cached under `data/fonts/`.
 //!
 //! The face is one file, not a Latin grid with a wide table bolted on: `--font` already draws a
 //! run entirely from a BBF, and the machine's font covers Latin as well, so there is no second
@@ -17,17 +17,27 @@
 //! not the handset's, and a real 16x16 OEM face is still the one thing a firmware dump would
 //! give us that this cannot.
 //!
-//! Nothing is vendored. The font stays where the OS put it, the rasterization happens on the
-//! machine that owns the copy, and the cache is that machine's own file — which is also why the
-//! cache key carries the source's path, size and timestamp: a replaced font gets a new face.
+//! Quoin CJK is a redistributable OFL bitmap fallback embedded at 12, 16, 24 and 32 pixels.
+//! An explicit host font or designator override remains the caller's choice. Other sizes can
+//! still be rasterized from a local source and cached on the machine that owns that font.
 
 use crate::abi::generated as g;
 use crate::bbf;
+use crate::encoding::TextEncoding;
 use crate::font::Face;
 use crate::makebbf;
 use crate::runtime::Runtime;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// A forced regional face requested by a front end; `None` follows the device encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Region {
+    English,
+    Chinese,
+    Japanese,
+    Korean,
+}
 
 /// The cell height a standard profile starts with for `AEE_FONT_NORMAL`.
 ///
@@ -91,6 +101,9 @@ pub fn install(rt: &mut Runtime, keep: &[u32]) {
     };
     if !needs_source {
         install_derived(rt, &missing);
+        return;
+    }
+    if crate::platform::font_file().is_none() && install_bundled(rt, &missing) {
         return;
     }
     let wants_large = missing
@@ -250,6 +263,170 @@ pub fn install(rt: &mut Runtime, keep: &[u32]) {
             why.join("; ")
         }
     ));
+}
+
+/// Unicode-keyed regional BBFs; parsing is shared across sessions and needs no runtime filesystem.
+#[cfg(quoin_regional_fonts)]
+fn bundled_face(
+    size: u16,
+    encoding: TextEncoding,
+    forced_region: Option<Region>,
+) -> Option<Arc<bbf::Bbf>> {
+    use std::sync::OnceLock;
+    static FACES: [OnceLock<Arc<bbf::Bbf>>; 16] = [const { OnceLock::new() }; 16];
+    let locale = match forced_region {
+        Some(Region::English) => "en",
+        Some(Region::Chinese) => "zh",
+        Some(Region::Japanese) => "ja",
+        Some(Region::Korean) => "ko",
+        None => match encoding {
+            TextEncoding::Sjis => "ja",
+            TextEncoding::EucKr => "ko",
+            TextEncoding::Gbk => "zh",
+            TextEncoding::Latin1 | TextEncoding::Hebrew => "en",
+            TextEncoding::Unicode | TextEncoding::Utf8 => "zh",
+        },
+    };
+    if ![12, 16, 24, 32].contains(&size) {
+        use std::collections::HashMap;
+        use std::sync::Mutex;
+        type Scaled = HashMap<(String, u16), Arc<bbf::Bbf>>;
+        static SCALED: OnceLock<Mutex<Scaled>> = OnceLock::new();
+        if !(4..=128).contains(&size) { return None; }
+        let key = (locale.to_string(), size);
+        let mut cache = SCALED.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap();
+        if let Some(face) = cache.get(&key) { return Some(Arc::clone(face)); }
+        let face = Arc::new(bundled_face(32, encoding, forced_region)?.resized(size)?);
+        if cache.len() >= 8 { cache.clear(); }
+        cache.insert(key, Arc::clone(&face));
+        return Some(face);
+    }
+    let size_index = match size {
+        12 => 0,
+        16 => 1,
+        24 => 2,
+        32 => 3,
+        _ => return None,
+    };
+    let locale_index = match locale {
+        "en" => 0,
+        "zh" => 1,
+        "ja" => 2,
+        "ko" => 3,
+        _ => unreachable!(),
+    };
+    let index = locale_index * 4 + size_index;
+    let bytes: &[u8] = match (locale, size) {
+        ("en", 12) => include_bytes!(concat!(env!("OUT_DIR"), "/fonts/quoin/en/quoin-en-12.bbf")),
+        ("en", 16) => include_bytes!(concat!(env!("OUT_DIR"), "/fonts/quoin/en/quoin-en-16.bbf")),
+        ("en", 24) => include_bytes!(concat!(env!("OUT_DIR"), "/fonts/quoin/en/quoin-en-24.bbf")),
+        ("en", 32) => include_bytes!(concat!(env!("OUT_DIR"), "/fonts/quoin/en/quoin-en-32.bbf")),
+        ("zh", 12) => include_bytes!(concat!(env!("OUT_DIR"), "/fonts/quoin/zh/quoin-zh-12.bbf")),
+        ("zh", 16) => include_bytes!(concat!(env!("OUT_DIR"), "/fonts/quoin/zh/quoin-zh-16.bbf")),
+        ("zh", 24) => include_bytes!(concat!(env!("OUT_DIR"), "/fonts/quoin/zh/quoin-zh-24.bbf")),
+        ("zh", 32) => include_bytes!(concat!(env!("OUT_DIR"), "/fonts/quoin/zh/quoin-zh-32.bbf")),
+        ("ja", 12) => include_bytes!(concat!(env!("OUT_DIR"), "/fonts/quoin/ja/quoin-ja-12.bbf")),
+        ("ja", 16) => include_bytes!(concat!(env!("OUT_DIR"), "/fonts/quoin/ja/quoin-ja-16.bbf")),
+        ("ja", 24) => include_bytes!(concat!(env!("OUT_DIR"), "/fonts/quoin/ja/quoin-ja-24.bbf")),
+        ("ja", 32) => include_bytes!(concat!(env!("OUT_DIR"), "/fonts/quoin/ja/quoin-ja-32.bbf")),
+        ("ko", 12) => include_bytes!(concat!(env!("OUT_DIR"), "/fonts/quoin/ko/quoin-ko-12.bbf")),
+        ("ko", 16) => include_bytes!(concat!(env!("OUT_DIR"), "/fonts/quoin/ko/quoin-ko-16.bbf")),
+        ("ko", 24) => include_bytes!(concat!(env!("OUT_DIR"), "/fonts/quoin/ko/quoin-ko-24.bbf")),
+        ("ko", 32) => include_bytes!(concat!(env!("OUT_DIR"), "/fonts/quoin/ko/quoin-ko-32.bbf")),
+        _ => return None,
+    };
+    Some(Arc::clone(FACES[index].get_or_init(|| {
+        Arc::new(bbf::Bbf::parse(bytes).expect("validated embedded regional BBF"))
+    })))
+}
+
+#[cfg(not(quoin_regional_fonts))]
+fn bundled_face(
+    _size: u16,
+    _encoding: TextEncoding,
+    _forced_region: Option<Region>,
+) -> Option<Arc<bbf::Bbf>> {
+    None
+}
+
+fn install_bundled(rt: &mut Runtime, missing: &[u32]) -> bool {
+    if rt
+        .font_class_px
+        .values()
+        .any(|size| *size != 0 && !(4..=128).contains(size))
+    {
+        return false;
+    }
+    let encoding = TextEncoding::of(u32::from(rt.device.encoding));
+    let Some(normal) = bundled_face(
+        rt.device.font_normal,
+        encoding,
+        rt.font_locale_override,
+    ) else {
+        return false;
+    };
+    let Some(large) = bundled_face(
+        rt.device.font_large,
+        encoding,
+        rt.font_locale_override,
+    ) else {
+        return false;
+    };
+    let condense = |face: Arc<bbf::Bbf>| match rt.font_advance_px {
+        Some(px) => face.condensed(px).map(Arc::new).unwrap_or(face),
+        None => face,
+    };
+    let normal = condense(normal);
+    let large = condense(large);
+    if missing.contains(&g::AEE_FONT_NORMAL) {
+        rt.display
+            .install_face(g::AEE_FONT_NORMAL, Face::Bbf(Arc::clone(&normal)));
+    }
+    if missing.contains(&g::AEE_FONT_LARGE) {
+        rt.display.install_face(g::AEE_FONT_LARGE, Face::Bbf(large));
+    }
+    if missing.contains(&g::AEE_FONT_BOLD) {
+        let base = rt
+            .display
+            .face(g::AEE_FONT_NORMAL)
+            .unwrap_or(Face::Bbf(normal));
+        rt.display.install_face(g::AEE_FONT_BOLD, base.emboldened());
+    }
+    install_derived(rt, missing);
+    let advance = rt.font_advance_px;
+    let forced_region = rt.font_locale_override;
+    let face_at = |size| {
+        bundled_face(size, encoding, forced_region).map(|face| match advance {
+            Some(px) => face.condensed(px).map(Arc::new).unwrap_or(face),
+            None => face,
+        })
+    };
+    for (&cls, &size) in &rt.font_class_px {
+        if let Some(face) = face_at(size) {
+            rt.font_class_faces.insert(cls, Face::Bbf(face));
+        }
+    }
+    for (cls, size, bold) in [
+        (g::KDDI_FONT_FIXED12X12, 12, false),
+        (g::KDDI_FONT_FIXED12X12B, 12, true),
+        (g::KDDI_FONT_FIXED16X16, 16, false),
+        (g::KDDI_FONT_FIXED16X16B, 16, true),
+        (g::KDDI_FONT_FIXED24X24B, 24, true),
+        (g::KDDI_FONT_FIXED32X32, 32, false),
+        (g::KDDI_FONT_FIXED32X32B, 32, true),
+    ] {
+        if let Some(face) = face_at(size) {
+            rt.font_class_faces.insert(
+                cls,
+                if bold {
+                    Face::Bbf(Arc::new(face.emboldened()))
+                } else {
+                    Face::Bbf(face)
+                },
+            );
+        }
+    }
+    true
 }
 
 /// Fill the italic designators by copying the upright face they name.
