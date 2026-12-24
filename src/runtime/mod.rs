@@ -2612,7 +2612,7 @@ pub(crate) const FONT_FACES: &[(u32, u32)] = &[
     // face, and 32x32 "largest"; a `B` suffix is the same cell in bold. The 20 and 24 spellings are
     // the standard classes themselves, so only the other seven are rows here.
     //
-    // When a system font was installed, [`crate::systemfont::install`] attaches a face of the
+    // When a system font was installed, [`crate::systemfont::install_from_provider`] attaches a face of the
     // class's own cell to `Runtime::font_class_faces`, and the `IFont` slots prefer it. These rows
     // are the fallback for a run with no system font: the nearest designator the host can draw
     // with. A standard profile's installed face is 16 pixels for normal and 32 for large (the
@@ -5793,7 +5793,7 @@ pub struct Runtime {
     pub foundry_fonts: HashMap<u32, font::Face>,
     /// Faces for `IFont` classes that name a cell size rather than a designator: the carrier family.
     ///
-    /// Keyed by class id and filled by [`crate::systemfont::install`] when it has a source face.
+    /// Keyed by class id and filled by [`crate::systemfont::install_from_provider`] when it has a source face.
     /// The `IFont` slots look here after the per-object foundry table and before [`FONT_FACES`],
     /// which is the nearest-designator fallback for a run with no system font at all.
     pub font_class_faces: HashMap<u32, font::Face>,
@@ -5801,7 +5801,7 @@ pub struct Runtime {
     ///
     /// Empty is the default: every class uses the normal face, because the shipped SDK does not
     /// say which of the eleven is which height. A caller that fills this is making a tuning choice,
-    /// not the host claiming a measurement; [`crate::systemfont::install`] rasterizes a face for
+    /// not the host claiming a measurement; [`crate::systemfont::install_from_provider`] rasterizes a face for
     /// each entry and leaves a class without one on its `FONT_FACES` fallback.
     pub font_class_px: HashMap<u32, u16>,
     /// A target advance in pixels for every installed system face, when the caller names one.
@@ -5810,9 +5810,6 @@ pub struct Runtime {
     /// bitmap and the advance together ([`crate::bbf::Bbf::condensed`]), which is the only way to
     /// change a pack's line width without changing its cell height.
     pub font_advance_px: Option<u16>,
-    /// Optional front-end region override for the embedded system face. `None` follows the
-    /// device's BREW character encoding and leaves the device encoding itself untouched.
-    pub font_locale_override: Option<crate::systemfont::Region>,
     /// How many twenty-byte draws the host has made. The reference generator asks the OEM for fresh
     /// entropy the first time a call runs out of digest bytes (`bridle_SystemCall(bridle_oemran_swi)`,
     /// falling back to `GetRand`) and does not ask again inside that call, so the stand-in has to change
@@ -6880,7 +6877,6 @@ impl Runtime {
             font_class_faces: HashMap::new(),
             font_class_px: HashMap::new(),
             font_advance_px: None,
-            font_locale_override: None,
             random_draws: 0,
             net: None,
             script_root: crate::library::program_data_dir()

@@ -5,6 +5,25 @@
 use super::*;
 
 #[test]
+fn a_host_initialization_error_stops_before_guest_module_loading() {
+    let root = scratch("host-font-hook");
+    let path = root.join("probe.mod");
+    std::fs::write(&path, b"not an executable").unwrap();
+    let entry = Entry { title: "probe".into(), app_name: None, vendor: None, version: None,
+        build: String::new(), mod_path: path.clone(), screen: None, icon: None, applet: None };
+    let result = boot_at_with_spec_with(&entry, None, None, None, None, |rt| {
+        assert_eq!(rt.device.font_normal, 16);
+        Err("host font initialization stopped".to_string())
+    });
+    match result {
+        Err(error) => assert_eq!(error, "host font initialization stopped"),
+        Ok(_) => panic!("the guest must not run after failed host initialization"),
+    }
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
+#[test]
 fn a_build_directory_says_which_screen_the_pack_was_built_for() {
     assert_eq!(screen_of("motQA30-320x240"), Some((320, 240)));
     assert_eq!(screen_of("VX8300-176x220"), Some((176, 220)));

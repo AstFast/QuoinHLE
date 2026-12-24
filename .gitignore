@@ -15,19 +15,6 @@
 *.bbf
 /fonts/
 
-# Keep experimental fonts private; explicitly allow the licensed, embedded Quoin CJK assets.
-/assets/fonts/*
-!/assets/fonts/quoin-cjk/
-/assets/fonts/quoin-cjk/*
-!/assets/fonts/quoin-cjk/quoin-cjk-12.bbf
-!/assets/fonts/quoin-cjk/quoin-cjk-16.bbf
-!/assets/fonts/quoin-cjk/quoin-cjk-24.bbf
-!/assets/fonts/quoin-cjk/quoin-cjk-32.bbf
-!/assets/fonts/quoin-cjk/OFL.txt
-!/assets/fonts/quoin-cjk/NOTICE.txt
-!/assets/fonts/quoin-cjk/manifest.json
-!/assets/fonts/quoin-cjk/preview.png
-
 # A locally extracted FFmpeg development package for the optional feature: a build input, not source.
 /ffmpeg-lib/
 

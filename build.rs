@@ -7,34 +7,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-fn stage_regional_fonts() {
-    println!("cargo:rustc-check-cfg=cfg(quoin_regional_fonts)");
-    let source = Path::new("../QuoinUI/assets/fonts/quoin");
-    println!("cargo:rerun-if-changed={}", source.display());
-    if !source.is_dir() {
-        println!("cargo:warning=Quoin regional font assets are absent; built-in wide fonts are disabled");
-        return;
-    }
-    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR is set"))
-        .join("fonts/quoin");
-    for locale in ["en", "zh", "ja", "ko"] {
-        for size in [12, 16, 24, 32] {
-            let file = format!("quoin-{locale}-{size}.bbf");
-            let from = source.join(locale).join(&file);
-            println!("cargo:rerun-if-changed={}", from.display());
-            if !from.is_file() {
-                println!("cargo:warning=missing regional font {}; bundled fonts are disabled", from.display());
-                return;
-            }
-            let to = out.join(locale).join(file);
-            std::fs::create_dir_all(to.parent().expect("font has a parent"))
-                .expect("create staged font directory");
-            std::fs::copy(from, to).expect("stage regional font");
-        }
-    }
-    println!("cargo:rustc-cfg=quoin_regional_fonts");
-}
-
 /// Release codec libraries: the `.def` name and the DLL/import-library stem.
 const EXTERNAL: &[(&str, &str)] = &[
     ("avcodec-vgmstream-63.def", "avcodec-vgmstream-63"),
@@ -52,8 +24,6 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=third_party/vgmstream/src");
     println!("cargo:rerun-if-changed=third_party/vgmstream/ext_includes");
-
-    stage_regional_fonts();
 
     if std::env::var_os("CARGO_FEATURE_VGMSTREAM").is_none() {
         return;

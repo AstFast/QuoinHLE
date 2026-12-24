@@ -168,7 +168,7 @@ pub struct Bbf {
 
 impl Bbf {
     /// Resize a fixed-cell face without requiring a host outline font.
-    pub(crate) fn resized(&self, size: u16) -> Option<Self> {
+    pub fn resized(&self, size: u16) -> Option<Self> {
         let Widths::Cell(old_width) = self.widths else { return None };
         if !(4..=128).contains(&size) { return None; }
         let rows = u32::from(self.header.glyph_count).div_ceil(256);

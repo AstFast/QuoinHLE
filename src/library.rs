@@ -838,6 +838,18 @@ pub fn boot_at_with_spec(
     platform: Option<&str>,
     carrier: Option<&str>,
 ) -> Result<Runtime, String> {
+    boot_at_with_spec_with(entry, screen, device, platform, carrier, |_| Ok(()))
+}
+
+/// Initialize host state before any guest library or module runs. Font resources belong to callers.
+pub fn boot_at_with_spec_with(
+    entry: &Entry,
+    screen: Option<(u16, u16)>,
+    device: Option<&DeviceProfile>,
+    platform: Option<&str>,
+    carrier: Option<&str>,
+    before_run: impl FnOnce(&mut Runtime) -> Result<(), String>,
+) -> Result<Runtime, String> {
     let image =
         std::fs::read(&entry.mod_path).map_err(|e| format!("{}: {e}", entry.mod_path.display()))?;
     let base = device.cloned().unwrap_or_else(DeviceProfile::standard);
@@ -886,10 +898,7 @@ pub fn boot_at_with_spec(
     // nothing. The browser installs its own (`Cpu::enable_wasm_jit`) or runs the interpreter.
     #[cfg(all(feature = "jit", not(target_arch = "wasm32")))]
     rt.cpu.enable_jit();
-    // The wide face comes from the machine's own font (the manager's choice first), rasterized
-    // into a BBF once and cached under `data/fonts/`. A pack whose menus are Chinese carries no
-    // fallback of its own, so without this every one of those code units is a notdef box.
-    crate::systemfont::install(&mut rt, &[]);
+    before_run(&mut rt)?;
     rt.step_limit = crate::runtime::GAME_STEP_LIMIT;
     rt.step_ceiling = crate::runtime::GAME_STEP_CEILING;
     // A pack's art and its own saved files live beside the image, which is what a null resource file
@@ -1060,7 +1069,6 @@ pub fn boot_from_memory_with_compat(
     before_run(&mut rt);
     rt.step_limit = crate::runtime::GAME_STEP_LIMIT;
     rt.step_ceiling = crate::runtime::GAME_STEP_CEILING;
-    crate::systemfont::install(&mut rt, &[]);
     rt.resources
         .mount_memory(pack.dir_name, pack.module_name, pack.containers);
     rt.volume.mount_memory(pack.files);
