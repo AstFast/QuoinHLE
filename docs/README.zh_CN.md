@@ -31,11 +31,7 @@ BREW 模拟器（HLE）<br/>
 
 ## 快速构建
 
-```powershell
-# PowerShell 7
-cd .\QuoinHLE
-.\build.ps1
-```
+界面与编译脚本已转移到 [QuoinUI](https://github.com/AstFast/QuoinUI)。本仓库只包含模拟核心，请将 QuoinUI 放在本仓库旁边并从 QuoinUI 构建。
 
 ## 致谢
 

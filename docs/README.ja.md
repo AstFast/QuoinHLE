@@ -31,11 +31,7 @@ BREW エミュレーター（HLE）<br/>
 
 ## クイックビルド
 
-```powershell
-# PowerShell 7
-cd .\QuoinHLE
-.\build.ps1
-```
+UI とビルドスクリプトは [QuoinUI](https://github.com/AstFast/QuoinUI) に移転しました。このリポジトリはエミュレーションコアのみです。QuoinUI をこのリポジトリの隣に配置し、QuoinUI 側でビルドしてください。
 
 ## クレジット
 

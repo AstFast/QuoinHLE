@@ -19,7 +19,7 @@ exclude = ["third_party/rynarmic", "third_party/smaf"]
 # `cpal`, `winit`, `glutin` and the glyph crates are Apache-2.0 alone, which is
 # compatible with GPL-3.0 and not with GPL-2.0-only.
 [workspace.package]
-version = "0.0.1-beta"
+version = "0.0.1"
 license = "GPL-2.0-or-later"
 
 [dependencies]

@@ -29,11 +29,7 @@ A BREW emulator (HLE)<br/>
 
 ## Quick Build
 
-```powershell
-# PowerShell 7
-cd .\QuoinHLE
-.\build.ps1
-```
+The UI and build scripts have moved to [QuoinUI](https://github.com/AstFast/QuoinUI). This repository contains the emulation core only; place QuoinUI beside it and build from QuoinUI.
 
 ## Credits
 

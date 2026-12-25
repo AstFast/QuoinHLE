@@ -31,11 +31,7 @@ BREW 에뮬레이터(HLE)<br/>
 
 ## 빠른 빌드
 
-```powershell
-# PowerShell 7
-cd .\QuoinHLE
-.\build.ps1
-```
+UI와 빌드 스크립트는 [QuoinUI](https://github.com/AstFast/QuoinUI)로 옮겼습니다. 이 저장소에는 에뮬레이션 코어만 있습니다. QuoinUI를 이 저장소 옆에 두고 QuoinUI에서 빌드하세요.
 
 ## 크레딧
 
