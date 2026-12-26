@@ -19878,30 +19878,34 @@ impl Runtime {
                     continue;
                 }
             };
-            // The whole of `printf`'s width handling that a module's output can depend on: a field width,
-            // and a fill of `0` or ` `. A zero fill goes *after* the sign, which is the one place this
-            // differs from padding a string.
+            let integer = matches!(conv, 'd' | 'i' | 'u' | 'x' | 'X');
+            let precision = if integer {
+                spec.split_once('.').map(|(_, digits)| digits.parse::<usize>().unwrap_or(0).min(4096))
+            } else { None };
             let left = spec.contains('-');
-            let zero = spec.contains('0') && !left;
-            let width: usize = spec
-                .chars()
-                .take_while(|c| *c != '.')
-                .filter(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .parse()
-                .unwrap_or(0);
+            let flags: String = spec.chars().take_while(|c| matches!(*c, '-' | '+' | ' ' | '#' | '0')).collect();
+            let zero = integer && flags.contains('0') && !left && precision.is_none();
+            let width: usize = spec.chars().take_while(|c| *c != '.')
+                .filter(|c| c.is_ascii_digit()).collect::<String>()
+                .parse::<usize>().unwrap_or(0).min(4096);
+            let mut text = text;
+            if let Some(precision) = precision {
+                let (sign, digits) = text.strip_prefix('-').map(|digits| ("-", digits)).unwrap_or(("", text.as_str()));
+                let digits = if precision == 0 && value == 0 { "" } else { digits };
+                text = format!("{}{}{}", sign, "0".repeat(precision.saturating_sub(digits.len())), digits);
+            }
             let pad = width.saturating_sub(text.chars().count());
             if left {
                 out.push_str(&text);
                 out.extend(std::iter::repeat_n(' ', pad));
-            } else {
-                let (sign, body) = match text.strip_prefix('-') {
-                    Some(rest) => ("-", rest),
-                    None => ("", text.as_str()),
-                };
+            } else if zero {
+                let (sign, body) = text.strip_prefix('-').map(|body| ("-", body)).unwrap_or(("", text.as_str()));
                 out.push_str(sign);
-                out.extend(std::iter::repeat_n(if zero { '0' } else { ' ' }, pad));
+                out.extend(std::iter::repeat_n('0', pad));
                 out.push_str(body);
+            } else {
+                out.extend(std::iter::repeat_n(' ', pad));
+                out.push_str(&text);
             }
         }
         Ok(())

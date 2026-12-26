@@ -18767,6 +18767,24 @@ fn a_va_list_is_the_word_array_its_pointer_points_at() {
     assert_eq!(rt.cstring(buf).unwrap(), "n=42 s=hi");
 }
 
+#[test]
+fn integer_precision_preserves_resource_names_and_field_padding() {
+    let mut rt=Runtime::new();fake_module(&mut rt);
+    let args=rt.cpu.mem.alloc(4,4).unwrap();let list=rt.cpu.mem.alloc(4,4).unwrap();
+    rt.cpu.mem.write_u32(list,args).unwrap();let buf=rt.cpu.mem.alloc(128,4).unwrap();
+    let method=abi::helper_id(abi::offset_of("AEEHelperFuncs","vsnprintf").unwrap());
+    for (format,value,expected) in [
+        ("STCFN%.3d",33,"STCFN033"),("%03d",33,"033"),("%8.3d",33,"     033"),
+        ("%08.3d",33,"     033"),("%-8.3d",33,"033     "),("%.3d",(-33i32) as u32,"-033"),
+        ("%8.3d",(-33i32) as u32,"    -033"),("%05d",(-33i32) as u32,"-0033"),
+        ("%.0u",0,""),("%4.0d",0,"    "),("%.4x",0xab,"00ab"),("%.4X",0xab,"00AB"),
+    ] {
+        let fmt=put_cstr(&mut rt,format);rt.cpu.mem.write_u32(args,value).unwrap();
+        assert_eq!(call_many(&mut rt,method,buf,&[128,fmt,list]).unwrap(),expected.len() as u32);
+        assert_eq!(rt.cstring(buf).unwrap(),expected,"{format}");
+    }
+}
+
 /// A `%s` argument is bytes in the pack's own encoding, not UTF-8. `sprintf` has to hand back the
 /// same bytes: a pack sizes its destination with `strlen` of that argument, so a lossy decode that
 /// expands invalid UTF-8 overruns it — a Shift-JIS premium title did exactly that, and the extra

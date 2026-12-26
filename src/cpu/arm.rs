@@ -624,7 +624,7 @@ impl Cpu {
             (true, true) => base.wrapping_add(span),
             (true, false) => base.wrapping_add(span),
             (false, true) => base.wrapping_sub(span),
-            (false, false) => base.wrapping_sub(span.wrapping_sub(4)),
+            (false, false) => base.wrapping_sub(span),
         };
         if rn == 15 {
             w = false;
@@ -656,6 +656,10 @@ impl Cpu {
             } else {
                 let value = if reg == 15 {
                     self.pc + 4
+                } else if reg == rn && reg == list.trailing_zeros() {
+                    // STM with the base first in the list stores the original base, even with
+                    // writeback. STMDB sp!, {sp,lr} uses that saved SP as an output pointer.
+                    base
                 } else {
                     self.r[reg as usize]
                 };

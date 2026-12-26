@@ -9,6 +9,30 @@ use crate::mem::Mem;
 const CODE: u32 = 0x0001_0000;
 const STACK: u32 = 0x0002_0000;
 
+#[test]
+fn stm_base_first_stores_original_base_in_all_addressing_modes() {
+    for (instruction, first, end) in [
+        (0xe8ad6000, STACK, STACK + 8),
+        (0xe9ad6000, STACK + 4, STACK + 8),
+        (0xe82d6000, STACK - 4, STACK - 8),
+        (0xe92d6000, STACK - 8, STACK - 8),
+    ] {
+        let cpu=run(&[instruction], |cpu| cpu.r[14]=0x12345678);
+        assert_eq!(cpu.mem.read_u32(first).unwrap(), STACK);
+        assert_eq!(cpu.mem.read_u32(first+4).unwrap(), 0x12345678);
+        assert_eq!(cpu.r[13],end);
+    }
+}
+
+#[test]
+fn saved_stack_pointer_for_division_does_not_overwrite_return_address() {
+    // Reserve the remainder, save its pointer and LR, write a zero remainder, and restore LR.
+    let cpu=run(&[0xe24dd008,0xe92d6000,0xe59d0000,0xe3a01000,0xe5801000,0xe5801004,0xe59de004], |cpu|cpu.r[14]=0x12345678);
+    assert_eq!(cpu.r[14],0x12345678);
+    assert_eq!(cpu.mem.read_u32(STACK-8).unwrap(),0);
+    assert_eq!(cpu.mem.read_u32(STACK-4).unwrap(),0);
+}
+
 /// Execute a whole table of ARM words from a mapped page, with `setup` applied first.
 ///
 /// The words below are not invented: each is either a real word from `helloworld.mod` or one
