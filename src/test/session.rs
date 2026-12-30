@@ -32,13 +32,12 @@ fn stuck(rt: &mut Runtime) -> u32 {
 /// was doing both. Here the guest thread is inside that function, and the window thread asks it twice
 /// how it is doing and then ends it.
 ///
-/// The budget is set to the size a *played* run uses rather than the 2-million probe default, and for
-/// the reason that distinction exists: with the probe default this hang is over in a few hundred
-/// milliseconds, so the measurement below would be timing a run that had already ended on its own.
+/// Cancellation must be the only way out: a finite instruction allowance can expire before the
+/// status check on a fast host and turn this into a measurement of an already-finished worker.
 #[test]
 fn a_guest_that_never_returns_cannot_take_the_window_with_it() {
     let mut rt = Runtime::new();
-    rt.step_limit = 200 * crate::cpu::CANCEL_LOOK;
+    rt.step_limit = u64::MAX;
     rt.step_ceiling = u64::MAX;
     let loop_at = stuck(&mut rt);
     // A queued callback into the loop is exactly what a stuck pack looks like from in here: the turn
