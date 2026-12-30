@@ -421,6 +421,18 @@ fn unfilled(buf: &mut [u8]) -> &mut [std::mem::MaybeUninit<u8>] {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn connect_pending(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::EINPROGRESS) {
+        return true;
+    }
+    false
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Real {
     fn is_readable(&self) -> u32 {
         // A one-byte peek answers both questions a stream has: a byte is there, or the peer closed
@@ -1545,8 +1557,8 @@ impl Manager {
 
     /// Open a real TCP connection behind `slot` and record the peer on the model's own fields.
     ///
-    /// Non-blocking throughout: `connect` on a non-blocking socket answers `EINPROGRESS` (here
-    /// `WouldBlock`), which is the state `ISocket::Connect` is built to report as "in progress" and
+    /// Non-blocking throughout: `connect` on a non-blocking socket answers `EINPROGRESS` on Unix
+    /// or `WouldBlock` on Windows, which `ISocket::Connect` reports as "in progress" and
     /// later confirm through `Writeable`. The record's family, address and port are written from the
     /// address actually asked for, so `GetPeerName` and `GetSockName` have something true to say.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1577,7 +1589,7 @@ impl Manager {
         match socket.connect(&addr.into()) {
             Ok(()) => {}
             // A non-blocking connect in flight is the success shape here, not a failure.
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) if connect_pending(&e) => {}
             Err(_) => {
                 self.touch(slot, ECONNREFUSED);
                 return Done::refused(ECONNREFUSED);

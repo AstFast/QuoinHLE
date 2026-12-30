@@ -243,6 +243,10 @@ jni = "0.22"
 # and outside the guest path; the manager uses it to pick Chinese or English on first open.
 windows-sys = { version = "0.61", features = ["Win32_Globalization"] }
 
+[target.'cfg(unix)'.dependencies]
+# Non-blocking connect reports a platform errno that is not always WouldBlock.
+libc = "0.2"
+
 # A browser host lives in QuoinUI; the kernel keeps only the switch the crypto stack needs.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # `getrandom` refuses wasm32-unknown-unknown unless its JS backend is selected. ring has the same

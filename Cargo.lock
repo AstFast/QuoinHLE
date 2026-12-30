@@ -1709,6 +1709,7 @@ dependencies = [
  "glam",
  "jni",
  "jpeg-decoder",
+ "libc",
  "md5",
  "midly",
  "mlua",

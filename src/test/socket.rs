@@ -1,5 +1,16 @@
 use super::*;
 
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn pending_connect_errors_are_not_connection_refusals() {
+    use std::io::{Error, ErrorKind};
+    assert!(connect_pending(&Error::from(ErrorKind::WouldBlock)));
+    assert!(!connect_pending(&Error::from(ErrorKind::ConnectionRefused)));
+    assert!(!connect_pending(&Error::from(ErrorKind::PermissionDenied)));
+    #[cfg(unix)]
+    assert!(connect_pending(&Error::from_raw_os_error(libc::EINPROGRESS)));
+}
+
 /// A stream socket, opened and bound: the state `Connect` requires of both ends.
 fn listening(m: &mut Manager, port: u16) -> usize {
     let server = m.born(0x1000, CLS_HOSTSOCKET).unwrap();
