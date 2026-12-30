@@ -101,6 +101,13 @@ fn a_guest_that_never_returns_cannot_take_the_window_with_it() {
         End::Cancelled,
         "the reason travels with the machine, not only into the status the window reads"
     );
+    #[cfg(debug_assertions)]
+    {
+        let report = finished.rt.debug_report().unwrap();
+        assert!(report.contains("stop=cancelled"), "{report}");
+        assert!(report.contains(&format!("pc={loop_at:#010x}")), "{report}");
+        assert!(!finished.error.as_ref().unwrap().contains("QuoinHLE debug diagnostics"));
+    }
 }
 
 /// The other half of the same field: a run the guest killed itself is **not** one somebody ended.
@@ -132,11 +139,26 @@ fn a_run_the_guest_killed_is_not_reported_as_one_somebody_ended() {
     }
     let finished = guest.finish();
     assert!(finished.error.is_some(), "a fault is reported as one");
+    assert_eq!(finished.error.as_ref().unwrap().contains("QuoinHLE debug diagnostics v1"), cfg!(debug_assertions));
+    assert_eq!(shared.status().ended, finished.error);
     assert_eq!(
         finished.why,
         End::Finished,
         "and nothing claims a person ended it, because none did"
     );
+}
+
+#[test]
+fn a_driver_fault_keeps_the_guest_snapshot_in_debug_builds() {
+    let mut rt = Runtime::new();
+    rt.queue.push_back(Job::Notify { pfn: 0x1000, user: 0 });
+    let mut driver = Driver::new(rt, crate::screen::Format::Rgba8888);
+    let error = driver.pump(16).unwrap_err();
+    assert!(error.starts_with("guest fault: instruction fetch from 0x00001000 at 0x00001000"), "{error}");
+    assert_eq!(error.contains("QuoinHLE debug diagnostics v1"), cfg!(debug_assertions));
+    if cfg!(debug_assertions) {
+        assert!(error.contains("pc=0x00001000"), "{error}");
+    }
 }
 
 /// The frame the window needs before the pack has drawn anything, and the machine that has to come

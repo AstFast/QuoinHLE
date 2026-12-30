@@ -921,7 +921,10 @@ pub fn boot_at_with_spec_with(
     // other's saves. It wins over both defaults, including the installed pack's write-back.
     if let Some(space) = space_dir() {
         rt.volume.persist_to(&space);
-    } else if is_installed_pack(&entry.mod_path) {
+    } else if cfg!(target_os = "android") || is_installed_pack(&entry.mod_path) {
+        // Android's executable is app_process under /system/bin, so an executable-
+        // relative save directory cannot be written. Imported packs already live
+        // in the application's private writable library; keep their saves there.
         rt.volume
             .write_back_to(&crate::store::dir_of(&entry.mod_path));
     } else if let Some(dir) = default_save_dir(&entry.mod_path) {

@@ -1236,19 +1236,24 @@ impl Runtime {
             // return values rather than raising the C word has to report.
             "getlasterror" => Ok(0),
             "aee_GetUTCSeconds" => Ok(self.clock_ms / 1000),
-            // The storage pair, answered from the device profile so a module sizing a download sees
-            // the same figures the file manager does.
-            "GetFSFree" | "GetRAMFree" => {
+            "GetRAMFree" => {
                 let (p1, p2) = (self.arg(0)?, self.arg(1)?);
+                let (total, free, largest) = self.cpu.mem.heap_ram_stats();
+                if p1 != 0 {
+                    self.cpu.mem.write_u32(p1, total)?;
+                }
+                if p2 != 0 {
+                    self.cpu.mem.write_u32(p2, largest)?;
+                }
+                Ok(free)
+            }
+            // Storage capacity is independent of the application's heap.
+            "GetFSFree" => {
+                let p1 = self.arg(0)?;
                 if p1 != 0 {
                     self.cpu
                         .mem
                         .write_u32(p1, file::room(self.device.storage_total))?;
-                }
-                if name == "GetRAMFree" && p2 != 0 {
-                    self.cpu
-                        .mem
-                        .write_u32(p2, file::room(self.device.storage_free))?;
                 }
                 Ok(file::room(self.device.storage_free))
             }
@@ -1428,31 +1433,32 @@ impl Runtime {
                 Ok(bytes.len() as u32)
             }
             // The wide half of the same helper: `void wsprintf(AECHAR *pDest, int nSize,
-            // const AECHAR *pFormat,...)`. Both the format and the result are `AECHAR`, which is the
-            // only difference from `sprintf` — the conversions a module reaches for are the same ones,
-            // so the engine is shared rather than copied. `nSize` is a capacity in characters, and the
-            // header documents no return value at all, so this one answers zero.
+            // const AECHAR *pFormat,...)`. Both the format and the result are AECHAR strings;
+            // `%s` arguments are AECHAR strings too. The capacity counts bytes, including room
+            // for the wide terminator; treating it as a character count overwrites adjacent blocks.
+            // The header documents no return value at all, so this one answers zero.
             "wsprintf" => {
                 let buf = self.arg(0)?;
-                let room = self.arg(1)? as usize;
+                let room = (self.arg(1)? as i32).max(0) as usize / 2;
+                if room == 0 {
+                    return Ok(0);
+                }
                 let fmt_at = self.arg(2)?;
                 let units = self.cpu.mem.read_u16str(fmt_at, 1024)?;
                 let keep = units.iter().position(|u| *u == 0).unwrap_or(units.len());
                 let fmt = self.text_encoding().units_to_string(&units[..keep]);
                 let mut next = 3;
-                let text = self.format(&fmt, &mut next, 0)?;
+                let text = self.format_wide(&fmt, &mut next)?;
                 let written = self
                     .text_encoding()
                     .string_to_units(&text)
                     .into_iter()
-                    .take(room)
+                    .take(room - 1)
                     .collect::<Vec<u16>>();
                 for (i, u) in written.iter().enumerate() {
                     self.cpu.mem.write_u16(buf + i as u32 * 2, u32::from(*u))?;
                 }
-                if room > written.len() {
-                    self.cpu.mem.write_u16(buf + written.len() as u32 * 2, 0)?;
-                }
+                self.cpu.mem.write_u16(buf + written.len() as u32 * 2, 0)?;
                 Ok(0)
             }
             // The rest of the `printf` family in the helper table. Each differs from `sprintf` only in
@@ -1689,7 +1695,7 @@ impl Runtime {
                 // that ran out of argument registers. Naming the argument is the part that makes the
                 // line actionable.
                 let mut text = String::new();
-                if let Err(e) = self.format_into(&fmt, &mut next, 0, &mut text, false) {
+                if let Err(e) = self.format_into(&fmt, &mut next, 0, &mut text, FormatText::DeviceBytes) {
                     text.push_str(&format!(" [argument {next} could not be read: {e}]"));
                 }
                 let line = format!(

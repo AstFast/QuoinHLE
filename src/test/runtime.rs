@@ -7,6 +7,90 @@ use super::*;
 use crate::font::Font;
 
 #[test]
+fn wsprintf_joins_wide_arguments_in_a_byte_sized_buffer_without_breaking_the_heap() {
+    let mut rt = Runtime::new();
+    let put = |rt: &mut Runtime, text: &str| {
+        let units: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let at = rt.cpu.mem.alloc((units.len() * 2) as u32, 2).unwrap();
+        for (n, unit) in units.iter().enumerate() {
+            rt.cpu.mem.write_u16(at + n as u32 * 2, u32::from(*unit)).unwrap();
+        }
+        at
+    };
+    let left = put(&mut rt, "甲方");
+    let right = put(&mut rt, "出招中");
+    let fmt = put(&mut rt, "%s%s");
+    let stack = rt.cpu.mem.alloc(16, 4).unwrap();
+    rt.cpu.mem.write_u32(stack, right).unwrap();
+    let out = rt.cpu.mem.alloc(12, 4).unwrap();
+    let neighbour = rt.cpu.mem.alloc(16, 4).unwrap();
+    rt.cpu.mem.write_bytes(neighbour, &[0xa5; 16]).unwrap();
+    rt.cpu.r[..4].copy_from_slice(&[out, 12, fmt, left]);
+    rt.cpu.r[13] = stack;
+    assert_eq!(rt.dispatch(helper_slot("wsprintf"), 0).unwrap(), 0);
+    assert_eq!(rt.cpu.mem.read_u16str(out, 6).unwrap(), "甲方出招中".encode_utf16().collect::<Vec<_>>());
+    assert_eq!(rt.cpu.mem.read_u16(out + 10).unwrap(), 0);
+    assert_eq!(rt.cpu.mem.read_bytes(neighbour, 16).unwrap(), [0xa5; 16]);
+    rt.cpu.mem.heap_audit().unwrap();
+}
+
+#[test]
+fn wsprintf_reserves_a_wide_terminator_and_leaves_odd_or_nonpositive_byte_limits_intact() {
+    let mut rt = Runtime::new();
+    let fmt = rt.cpu.mem.alloc(6, 2).unwrap();
+    for (n, unit) in [b'%' as u16, b'd' as u16, 0].into_iter().enumerate() {
+        rt.cpu.mem.write_u16(fmt + n as u32 * 2, u32::from(unit)).unwrap();
+    }
+    let out = rt.cpu.mem.alloc(32, 2).unwrap();
+    for bytes in [-1i32, 0, 1, 2, 3, 4, 5, 6, 7, 10, 11] {
+        rt.cpu.mem.write_bytes(out, &[0xa5; 32]).unwrap();
+        rt.cpu.r[..4].copy_from_slice(&[out, bytes as u32, fmt, 4321]);
+        rt.dispatch(helper_slot("wsprintf"), 0).unwrap();
+        let mut expected = vec![0xa5; 32];
+        let cells = bytes.max(0) as usize / 2;
+        if cells > 0 {
+            let units: Vec<u16> = "4321".encode_utf16().take(cells - 1).chain([0]).collect();
+            for (n, unit) in units.into_iter().enumerate() {
+                expected[2 * n..2 * n + 2].copy_from_slice(&unit.to_le_bytes());
+            }
+        }
+        assert_eq!(rt.cpu.mem.read_bytes(out, 32).unwrap(), expected, "nSize={bytes}");
+    }
+}
+
+#[test]
+fn ram_free_reports_allocatable_heap_instead_of_storage() {
+    let mut rt = Runtime::new();
+    let base = layout::HEAP_BASE;
+    rt.cpu.mem.set_heap_with_initial(base, base + 4096, 4096);
+    let total = rt.cpu.mem.alloc(4, 4).unwrap();
+    let largest = rt.cpu.mem.alloc(4, 4).unwrap();
+    let ask = |rt: &mut Runtime| {
+        rt.cpu.r[0] = total;
+        rt.cpu.r[1] = largest;
+        let free = rt.dispatch(helper_slot("GetRAMFree"), 0).unwrap();
+        (free, rt.cpu.mem.read_u32(total).unwrap(), rt.cpu.mem.read_u32(largest).unwrap())
+    };
+    let before = ask(&mut rt);
+    assert_eq!(before.1, 4096);
+    assert!(before.0 <= 4096 && before.2 <= before.0);
+    let block = rt.cpu.mem.alloc(1024, 4).unwrap();
+    let during = ask(&mut rt);
+    assert!(during.0 < before.0);
+    rt.cpu.mem.free(block);
+    assert_eq!(ask(&mut rt), before);
+    let block = rt.cpu.mem.alloc(before.2, 4).expect("the advertised largest block fits");
+    assert_eq!(ask(&mut rt).0, 0);
+    rt.cpu.mem.free(block);
+    assert_eq!(ask(&mut rt), before);
+    rt.cpu.r[0] = 0;
+    rt.cpu.r[1] = 0;
+    assert_eq!(rt.dispatch(helper_slot("GetRAMFree"), 0).unwrap(), before.0);
+    rt.cpu.r[0] = 0;
+    assert_eq!(rt.dispatch(helper_slot("GetFSFree"), 0).unwrap(), file::room(rt.device.storage_free));
+}
+
+#[test]
 fn a_guest_linux_openat_is_not_mislabelled_as_a_brew_interface_call() {
     let mut rt = Runtime::new();
     rt.cpu.r[0] = (-100i32) as u32;
@@ -26942,7 +27026,7 @@ fn a_report_keeps_its_text_while_a_guest_call_still_gets_an_error() {
     // An unmapped `va_list`: the very first argument word cannot be read.
     let mut out = String::new();
     let mut next = 1;
-    let err = rt.format_into("fileName %s here", &mut next, 0x1_0000, &mut out, false);
+    let err = rt.format_into("fileName %s here", &mut next, 0x1_0000, &mut out, FormatText::DeviceBytes);
     assert!(err.is_err(), "an unreadable argument is still an error");
     assert_eq!(
         out, "fileName ",

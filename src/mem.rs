@@ -1717,6 +1717,10 @@ impl Mem {
         self.heap.audit(self)
     }
 
+    pub fn heap_layout_valid(&self) -> bool {
+        self.heap.layout_valid(self)
+    }
+
     /// Test builds: refuse a store that lands on a node header, at the store.
     ///
     /// The heap keeps its bookkeeping in guest memory, so one unit written past a block silently
@@ -1800,6 +1804,10 @@ impl Mem {
 
     pub fn heap_spare(&self) -> u32 {
         self.heap.spare(self)
+    }
+
+    pub fn heap_ram_stats(&self) -> (u32, u32, u32) {
+        self.heap.ram_stats(self)
     }
 
     /// How many free nodes the heap holds: adjacent holes are separate until an allocation walks

@@ -75,6 +75,7 @@ mod cache;
 mod controls;
 mod crypto;
 mod database;
+mod diagnostics;
 mod files;
 mod hardware;
 mod helper;
@@ -86,6 +87,13 @@ mod surface;
 pub mod wifi;
 
 use wifi::{NoRadio, RadioHost, WifiOptions};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FormatText {
+    DeviceBytes,
+    RawBytes,
+    Wide,
+}
 
 /// Guest instructions one host→guest call may retire before it is reported as not returning. A
 /// runaway loop then costs a bounded amount of time and still leaves a trace to read; a reference
@@ -5939,6 +5947,14 @@ pub struct Runtime {
     /// the subject is the one thing the run already knew.
     /// Interned by `abi::label`, so naming the call on the way in costs no allocation.
     pub last_call: &'static str,
+    #[cfg(debug_assertions)]
+    debug_fault_call: Option<(u32, crate::hle::CallSite)>,
+    #[cfg(debug_assertions)]
+    debug_alloc_failure: Option<diagnostics::AllocationFailure>,
+    #[cfg(debug_assertions)]
+    debug_cancel_site: Option<crate::hle::CallSite>,
+    #[cfg(debug_assertions)]
+    debug_heap: Option<diagnostics::HeapTrace>,
     /// Whether that call was refused before its body ran, rather than failing inside it.
     ///
     /// The report has always named [`Runtime::last_call`] with a parenthesis admitting it could not
@@ -6957,6 +6973,15 @@ impl Runtime {
             accepted_classes_dropped: 0,
             handed_back: 0,
             last_call: "",
+            #[cfg(debug_assertions)]
+            debug_fault_call: None,
+            #[cfg(debug_assertions)]
+            debug_alloc_failure: None,
+            #[cfg(debug_assertions)]
+            debug_cancel_site: None,
+            #[cfg(debug_assertions)]
+            debug_heap: (std::env::var("QUOIN_DEBUG_HEAP").as_deref() == Ok("1"))
+                .then(diagnostics::HeapTrace::default),
             last_call_refused: false,
             profile: profile::Profile::new(),
             clock_ms: 0,
@@ -7528,6 +7553,8 @@ impl Runtime {
                     })
                 }
                 Stop::Cancelled { pc } => {
+                    #[cfg(debug_assertions)]
+                    self.debug_record_cancel(pc);
                     return Ok(Outcome::Cancelled {
                         pc,
                         steps: self.cpu.steps,
@@ -7726,6 +7753,8 @@ impl Runtime {
                     })
                 }
                 Stop::Cancelled { pc } => {
+                    #[cfg(debug_assertions)]
+                    self.debug_record_cancel(pc);
                     return Ok(Outcome::Cancelled {
                         pc,
                         steps: self.cpu.steps,
@@ -7899,6 +7928,8 @@ impl Runtime {
     /// far. A pack can reach `IDisplay::CreateDIBitmap` past instruction 22 000, which is well beyond
     /// any `--trace-limit` worth typing by hand.
     pub fn dispatch(&mut self, id: u32, at: u32) -> Result<u32, Error> {
+        #[cfg(debug_assertions)]
+        let site = self.debug_call_site(at);
         // Linux ARM EABI uses SVC #0, r7=322 and r0=AT_FDCWD for openat. The ARMv7
         // MOVW r7,#322 encoding immediately before SVC identifies that same foreign ABI even
         // on a pre-ARMv7 execution path that did not put its immediate in r7. A bootstrap
@@ -7943,7 +7974,19 @@ impl Runtime {
         let began = self.cpu.steps;
         self.profile.enter(profile::Who::Dispatch(id), began);
         let asked = [self.cpu.r[0], self.cpu.r[1], self.cpu.r[2], self.cpu.r[3]];
+        #[cfg(debug_assertions)]
+        let alloc_fails = self.cpu.mem.alloc_fails;
+        #[cfg(debug_assertions)]
+        self.debug_check_heap(id, site, false);
         let out = self.dispatch_inner(id, at);
+        #[cfg(debug_assertions)]
+        self.debug_check_heap(id, site, true);
+        #[cfg(debug_assertions)]
+        self.debug_record_allocation_failure(id, site, alloc_fails);
+        #[cfg(debug_assertions)]
+        if out.is_err() && self.debug_fault_call.is_none() {
+            self.debug_fault_call = Some((id, site));
+        }
         let done = self.cpu.steps;
         self.profile.exit(done);
         if let (Some(asked), Some(fp)) = (fingerprint, self.fingerprint.as_mut()) {
@@ -8223,6 +8266,8 @@ impl Runtime {
         // The handler's own error leaves this scope the same way a success does: the stamp is live
         // only while the handler runs, and a fault report written afterwards must not read a call that
         // already ended as though it were still the one in flight.
+        #[cfg(debug_assertions)]
+        let site = self.debug_call_site(at);
         let done = if helper {
             self.helper(id, label)
         } else if abi::iface_of_method_id(id) == abi::PROC_IFACE {
@@ -8235,6 +8280,8 @@ impl Runtime {
         }
         let retval = done?;
         self.hle.record(Call {
+            #[cfg(debug_assertions)]
+            site,
             id,
             label,
             // `AEEHelperFuncs` is a plain function-pointer table, not a COM object: r0 is its
@@ -15072,6 +15119,11 @@ impl Runtime {
     /// advances the clock each round instead of spinning here; the instruction budget remains the
     /// bound on a guest that never returns.
     pub fn pump(&mut self, ms: u32) -> Result<Dispatched, Error> {
+        #[cfg(debug_assertions)]
+        {
+            self.debug_fault_call = None;
+            self.debug_cancel_site = None;
+        }
         // One turn is also one budget period for the JIT: code compiled here is paid for on this
         // thread, inside this call, before the window can be given a new frame. Handing the backend
         // a cap for the duration of the turn — and no cap outside one — is what keeps a scene
@@ -19759,7 +19811,7 @@ impl Runtime {
     /// so they are skipped rather than translated.
     fn format(&mut self, fmt: &str, next: &mut usize, va: u32) -> HResult<String> {
         let mut out = String::new();
-        self.format_into(fmt, next, va, &mut out, false)?;
+        self.format_into(fmt, next, va, &mut out, FormatText::DeviceBytes)?;
         Ok(out)
     }
 
@@ -19768,7 +19820,14 @@ impl Runtime {
     /// `sprintf` family uses this; callers that build a report use [`Runtime::format`].
     fn format_raw(&mut self, fmt: &str, next: &mut usize, va: u32) -> HResult<String> {
         let mut out = String::new();
-        self.format_into(fmt, next, va, &mut out, true)?;
+        self.format_into(fmt, next, va, &mut out, FormatText::RawBytes)?;
+        Ok(out)
+    }
+
+    /// WSPRINTF's unqualified `%s` consumes AECHAR pointers; narrow printf keeps byte strings.
+    fn format_wide(&mut self, fmt: &str, next: &mut usize) -> HResult<String> {
+        let mut out = String::new();
+        self.format_into(fmt, next, 0, &mut out, FormatText::Wide)?;
         Ok(out)
     }
 
@@ -19790,7 +19849,7 @@ impl Runtime {
         next: &mut usize,
         va: u32,
         out: &mut String,
-        raw: bool,
+        text_mode: FormatText,
     ) -> HResult<()> {
         let mut chars = fmt.chars().peekable();
         while let Some(c) = chars.next() {
@@ -19811,7 +19870,7 @@ impl Runtime {
             // carry their text in UTF-16 (`strtowstr`/`utf8towstr`/`wstrcpy` fill the helper tables),
             // so reading the length prefix and then dropping it sent a wide buffer through the byte
             // reader. `%S`/`%C` are the same thing spelled without the prefix.
-            let mut wide = false;
+            let mut wide = text_mode == FormatText::Wide;
             while let Some(&c) = chars.peek() {
                 if matches!(c, 'l' | 'h' | 'L' | 'z' | 'j' | 't') {
                     wide |= c == 'l';
@@ -19858,7 +19917,7 @@ impl Runtime {
                         String::from("(null)")
                     } else {
                         let bytes = self.cpu.mem.read_cstr(value, 4096)?;
-                        if raw {
+                        if text_mode == FormatText::RawBytes {
                             Self::latin1_text(&bytes)
                         } else {
                             crate::encoding::stream_text(u32::from(self.device.encoding), &bytes)

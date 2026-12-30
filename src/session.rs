@@ -382,6 +382,8 @@ pub struct Status {
     /// switch. A jump in `invalidations` right after a long turn is the code-cache flush that made
     /// the host recompile its hot path inside one frame.
     pub jit: Option<JitView>,
+    /// Native allocator state, independent of optional detailed cache sampling.
+    pub native_jit: Option<crate::cpu::backend::NativeJitStatus>,
     /// How many fast-memory windows the backend has published, out of `MAX_WINDOWS`. `None` when
     /// there is no backend or no diagnostic switch.
     ///
@@ -576,6 +578,7 @@ pub struct Shared {
     frame: Mutex<Option<Frame>>,
     inbox: Mutex<Inbox>,
     status: Mutex<Status>,
+    jit_monitoring: AtomicBool,
     /// The size the module was told it has, and the device's own name. Copied out of the machine
     /// before it moved: a window sizes its handset against these, and after [`Guest::start`] there is no
     /// `Runtime` left on this thread to ask.
@@ -742,6 +745,11 @@ impl Shared {
             .lock()
             .expect("nothing poisons this lock")
             .clone()
+    }
+
+    /// Opt this session into cache diagnostics without changing global process environment.
+    pub fn set_jit_monitoring(&self, enabled: bool) {
+        self.jit_monitoring.store(enabled, Ordering::Relaxed);
     }
 
     pub fn press(&self, code: u32) {
@@ -1090,7 +1098,11 @@ impl Guest {
         let shared = Arc::new(Shared {
             frame: Mutex::new(None),
             inbox: Mutex::new(Inbox::default()),
-            status: Mutex::new(Status::default()),
+            status: Mutex::new(Status {
+                native_jit: rt.cpu.native_jit_status(),
+                ..Status::default()
+            }),
+            jit_monitoring: AtomicBool::new(false),
             wide,
             high,
             model,
@@ -1507,7 +1519,8 @@ fn run(
             });
             // Sampled outside the status lock: counting cached blocks walks Rynarmic's whole slot
             // table, so holding a lock across it would let a diagnostic slow the thread it watches.
-            let jit_view = if jit_wanted {
+            let watch_jit = jit_wanted || shared.jit_monitoring.load(Ordering::Relaxed);
+            let jit_view = if watch_jit {
                 sample_jit_blocks(
                     rt.jit_cached_blocks(),
                     &mut jit_prev,
@@ -1518,7 +1531,8 @@ fn run(
             };
             let mut status = shared.status.lock().expect("nothing poisons this lock");
             status.jit = jit_view;
-            status.jit_windows = if jit_wanted {
+            status.native_jit = rt.cpu.native_jit_status();
+            status.jit_windows = if watch_jit {
                 rt.jit_windows().map(|n| n as u8)
             } else {
                 None
@@ -1578,6 +1592,11 @@ fn run(
     } else {
         End::Finished
     };
+    if reason == End::Finished {
+        if let Some(message) = error.as_mut() {
+            *message = rt.error_with_diagnostics(message);
+        }
+    }
     {
         let mut status = shared.status.lock().expect("nothing poisons this lock");
         status.pumped = pumped;
@@ -1737,7 +1756,8 @@ impl Driver {
     /// Advance the machine by `ms` of virtual time, and publish a frame when the guest presented
     /// one. The published frame stays until [`Driver::take_frame`] takes it.
     pub fn pump(&mut self, ms: u32) -> Result<(), String> {
-        let turn = self.rt.pump(ms).map_err(|e| e.to_string())?;
+        let turn = self.rt.pump(ms)
+            .map_err(|error| self.rt.error_with_diagnostics(&error.to_string()))?;
         // Kept for measurement: a turn's worth of guest work is set by how many deliveries it made,
         // and the clock is charged at each of them, so "same virtual milliseconds" only means "same
         // work" when this count agrees.

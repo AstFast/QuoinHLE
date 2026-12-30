@@ -2736,7 +2736,21 @@ impl Runtime {
         let (size, no_zmem) = alloc_request(request);
         match self.hle.alloc_with(&mut self.cpu.mem, size, !no_zmem) {
             Ok(addr) => Ok(addr),
-            Err(Fault::HeapExhausted { .. }) => Ok(0),
+            Err(Fault::HeapExhausted { .. }) => {
+                let failures = self.cpu.mem.alloc_fails;
+                if failures <= 4 || failures.is_power_of_two() {
+                    let mem = &self.cpu.mem;
+                    let largest = mem.heap_walk().into_iter()
+                        .filter(|(_, _, free)| *free)
+                        .map(|(_, bytes, _)| bytes.saturating_sub(12))
+                        .max().unwrap_or(0);
+                    eprintln!("heap allocation refused: request={request:#x} size={size} failures={failures} capacity={} committed={} free={} largestFree={} lr={:#010x} audit={:?}",
+                        mem.heap_limit().saturating_sub(crate::layout::HEAP_BASE),
+                        mem.heap_high().saturating_sub(crate::layout::HEAP_BASE),
+                        mem.heap_spare(), largest, self.cpu.r[14], mem.heap_audit());
+                }
+                Ok(0)
+            },
             Err(other) => Err(HleError::Mem(other)),
         }
     }

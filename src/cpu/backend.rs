@@ -99,11 +99,15 @@
 
 use super::{Cpu, JitArena, Stop};
 
-/// One way of executing guest instructions.
-///
-/// Implementors answer only what they can: every capability method has a default, and the default
-/// means "this backend has no such thing" rather than "not implemented". That is what lets the
-/// interpreter be the empty `impl` at the bottom of this file.
+/// Address-free native code allocator diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NativeJitStatus {
+    pub enabled: bool,
+    pub capacity: usize,
+    pub dual_mapped: bool,
+}
+
+/// One way of executing guest instructions. Optional capabilities default to unavailable.
 pub trait Backend: Send + std::fmt::Debug + 'static {
     /// The backend as `Any`, so a caller that knows which one it installed can get at the rest of it.
     ///
@@ -157,6 +161,11 @@ pub trait Backend: Send + std::fmt::Debug + 'static {
     ///
     /// Diagnostic: one call may walk the whole cache, so it has no business on a hot path.
     fn cached_blocks(&self) -> Option<usize> {
+        None
+    }
+
+    /// Native allocator status; independent of whether a block has been compiled yet.
+    fn native_jit_status(&self) -> Option<NativeJitStatus> {
         None
     }
 

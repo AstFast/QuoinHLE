@@ -500,9 +500,22 @@ impl Hash for LabelKey {
     }
 }
 
+/// Guest state at the entry to a host service, before nested callbacks can change it.
+#[cfg(debug_assertions)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CallSite {
+    pub at: u32,
+    pub pc: u32,
+    pub cpsr: u32,
+    pub regs: [u32; 15],
+    pub steps: u64,
+}
+
 /// One taken trap, kept so a test can assert the guest really reached the seam.
 #[derive(Debug, Clone)]
 pub struct Call {
+    #[cfg(debug_assertions)]
+    pub site: CallSite,
     pub id: u32,
     /// A process-lifetime interned name from [`crate::abi::label`], not an owned `String`: this
     /// record is made on every trap, and two allocations per trap is a price a call log nobody

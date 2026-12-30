@@ -913,6 +913,15 @@ fn stop_from_exception(cpu: &mut Cpu, kind: ExceptionKind) -> Stop {
     let thumb = cpu.cpsr & (1 << 5) != 0;
     match kind {
         ExceptionKind::SoftwareInterrupt(id) => {
+            // Quoin's HLE IDs require the ARM instruction's 24-bit immediate. Match the
+            // interpreter's rejection of Thumb SVC instead of calling a truncated interface ID.
+            if thumb {
+                return cpu.unimplemented(
+                    cpu.pc,
+                    0xdf00 | (id & 0xff),
+                    "Thumb SVC (too few id bits)",
+                );
+            }
             // Point for point with the interpreter's `supervisor()`: the stub was called by
             // `BLX`/`BX`, so it **returns from LR like a function** (bit0 carries the interwork
             // state) instead of resuming after the `SVC` — which would be the next stub.
@@ -959,6 +968,17 @@ fn stop_from_exception(cpu: &mut Cpu, kind: ExceptionKind) -> Stop {
                 kind: FaultKind::Illegal { word },
             })
         }
+        ExceptionKind::UnsupportedInstruction(error) => {
+            use rynarmic::decoder::DecodeError;
+            let kind = match error {
+                DecodeError::Undefined(word) => FaultKind::Illegal { word },
+                DecodeError::Unsupported { encoding, reason } => FaultKind::Unimplemented {
+                    group: reason,
+                    word: encoding,
+                },
+            };
+            Stop::Fault(CpuFault { pc: cpu.pc, thumb, kind })
+        }
         ExceptionKind::Breakpoint(_) if cpu.pc == crate::layout::HALT => {
             Stop::Halted { addr: cpu.pc }
         }
@@ -969,7 +989,6 @@ fn stop_from_exception(cpu: &mut Cpu, kind: ExceptionKind) -> Stop {
                 thumb,
                 kind: FaultKind::Unimplemented {
                     group: match other {
-                        ExceptionKind::UnsupportedInstruction(_) => "rynarmic decode",
                         ExceptionKind::Breakpoint(_) => "breakpoint",
                         _ => "rynarmic",
                     },
@@ -1173,6 +1192,20 @@ impl Backend for Jit {
         Some(self.core.compiled_block_count())
     }
 
+    fn native_jit_status(&self) -> Option<super::backend::NativeJitStatus> {
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        {
+            let (capacity, dual_mapped) = self.core.native_code_memory();
+            Some(super::backend::NativeJitStatus {
+                enabled: self.core.jit_enabled(),
+                capacity,
+                dual_mapped,
+            })
+        }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        None
+    }
+
     fn set_compile_budget(&mut self, budget: Option<u32>) {
         self.core.set_compile_budget(budget);
     }
@@ -1297,6 +1330,48 @@ mod tests {
     const CODE_A: u32 = 0x1000_0000;
     const CODE_B: u32 = 0x1000_2000;
     const NEW_PAGE: u32 = 0x1001_0000;
+
+    #[test]
+    fn decoder_failure_preserves_the_encoding_and_reason() {
+        let mut c=Cpu::new(Mem::new());
+        c.pc=CODE_A;
+        let stop=stop_from_exception(&mut c,ExceptionKind::UnsupportedInstruction(
+            rynarmic::decoder::DecodeError::Unsupported {encoding:0xe12fff20,reason:"BXJ"}
+        ));
+        assert!(matches!(stop,Stop::Fault(CpuFault {pc:CODE_A,kind:FaultKind::Unimplemented {group:"BXJ",word:0xe12fff20},..})));
+    }
+
+    #[test]
+    fn thumb_svc_matches_interpreter_without_dispatching_a_truncated_hle_id() {
+        let mut states = Vec::new();
+        for jit in [false, true] {
+            let mut c = Cpu::new(Mem::new());
+            c.mem.map(CODE_A, 0x1000);
+            // mov r0,#9 ; svc #0x23 -- the preceding instruction must also be preserved.
+            c.mem.write_u16(CODE_A, 0x2009).unwrap();
+            c.mem.write_u16(CODE_A + 2, 0xdf23).unwrap();
+            c.pc = CODE_A;
+            c.cpsr |= super::super::FLAG_T;
+            c.r[14] = CODE_B | 1;
+            if jit {
+                c.enable_jit();
+            }
+            let stop = c.run(32);
+            assert!(matches!(
+                stop,
+                Stop::Fault(CpuFault {
+                    kind: FaultKind::Unimplemented {
+                        group: "Thumb SVC (too few id bits)",
+                        word: 0xdf23,
+                    },
+                    ..
+                })
+            ));
+            assert_eq!(c.hle_calls, 0);
+            states.push((c.r, c.pc, c.cpsr, format!("{stop:?}")));
+        }
+        assert_eq!(states[0], states[1]);
+    }
 
     /// The translating backend `c` carries, for the assertions that read its published window array.
     fn jit_of(c: &Cpu) -> &Jit {

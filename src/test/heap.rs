@@ -1,5 +1,38 @@
 use super::*;
 
+#[test]
+fn an_allocation_can_use_the_free_tail_and_uncommitted_capacity_together() {
+    let h = HeapState::new_with_initial(0, 1024, 128);
+    let mut m = Bytes::new(1024);
+    h.init(&mut m);
+    let at = h.alloc(&mut m, 1024 - HEADER - NODE, true)
+        .expect("the existing free tail supplies part of the requested node");
+    assert_eq!(at, HEADER + NODE);
+    assert_eq!(h.high(&m), 1024);
+    h.audit(&m).unwrap();
+}
+
+#[test]
+fn ram_stats_include_growth_and_coalescing_without_changing_the_heap() {
+    let h = HeapState::new_with_initial(0, 1024, 128);
+    let mut m = Bytes::new(1024);
+    h.init(&mut m);
+    let snapshot = m.bytes.clone();
+    assert_eq!(h.ram_stats(&m), (1024, 992, 992));
+    assert_eq!(m.bytes, snapshot);
+    let a = h.alloc(&mut m, 100, true).unwrap();
+    let b = h.alloc(&mut m, 100, true).unwrap();
+    let c = h.alloc(&mut m, 100, true).unwrap();
+    h.free(&mut m, a);
+    h.free(&mut m, b);
+    let (_, free, largest) = h.ram_stats(&m);
+    assert_eq!(free, 212 + 656);
+    assert_eq!(largest, 656);
+    assert_ne!(h.alloc(&mut m, largest, true), None);
+    h.free(&mut m, c);
+    h.audit(&m).unwrap();
+}
+
 /// The test arena: a byte vector with the same span rules the guest heap has.
 struct Bytes {
     bytes: Vec<u8>,

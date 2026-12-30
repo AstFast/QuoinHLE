@@ -633,6 +633,10 @@ impl Cpu {
         self.backend.as_ref().and_then(|b| b.cached_blocks())
     }
 
+    pub fn native_jit_status(&self) -> Option<backend::NativeJitStatus> {
+        self.backend.as_ref().and_then(|b| b.native_jit_status())
+    }
+
     /// How many new blocks this turn may still compile; `None` means no limit.
     ///
     /// `Runtime::pump` sets it from `jit_compile_budget` at the top of every turn and restores "no

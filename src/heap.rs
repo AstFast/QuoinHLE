@@ -325,7 +325,12 @@ impl HeapState {
             if self.sweep_right(a) {
                 continue;
             }
-            if !self.sbrk(a, need) {
+            let tail = self.walk(a).iter().rev().take_while(|(_, _, free)| *free)
+                .fold(0u32, |sum, (_, bytes, _)| sum.saturating_add(*bytes));
+            // Sbrk extends the last node, so an existing free tail already pays for
+            // part of the request. Asking for the entire node can exceed the ceiling
+            // even though the tail and the remaining capacity together are enough.
+            if !self.sbrk(a, need.saturating_sub(tail)) {
                 break;
             }
         }
@@ -634,6 +639,21 @@ impl HeapState {
     /// A test runs it from `Runtime::drop`, so every test's traffic is checked. A run calls it when
     /// the heap refuses an allocation (below) and at a fault, which is when the question is worth its
     /// walk: "was this heap merely full, or has something written over a node header?"
+    /// Allocation-free structural check for frequent debug boundaries. The full audit also
+    /// validates free-list links and describes a failure, so callers use it after this gate fails.
+    pub fn layout_valid<R: ReadArena>(&self, a: &R) -> bool {
+        let high = self.high(a);
+        let Some(mut node) = self.base.checked_add(HEADER) else { return false };
+        if high < node || high > self.limit || high & 3 != 0 { return false; }
+        while node < high {
+            if high - node < NODE { return false; }
+            let size = Self::size(a, node);
+            if size < NODE || size & 3 != 0 || size > high - node { return false; }
+            node += size;
+        }
+        true
+    }
+
     pub fn audit<R: ReadArena>(&self, a: &R) -> Result<(), String> {
         let high = self.high(a);
         let mut starts = std::collections::HashMap::new();
@@ -741,6 +761,30 @@ impl HeapState {
             node = node.saturating_add(size);
         }
         out
+    }
+
+    /// The total capacity, allocatable payload bytes and largest contiguous payload.
+    /// Adjacent holes share a header once allocation coalesces them; the uncommitted
+    /// tail is also usable, and joins a free node at the current high-water mark.
+    pub fn ram_stats<R: ReadArena>(&self, a: &R) -> (u32, u32, u32) {
+        let mut free = 0u32;
+        let mut largest = 0u32;
+        let mut run = 0u32;
+        for (_, bytes, is_free) in self.walk(a) {
+            if is_free {
+                run = run.saturating_add(bytes);
+            } else {
+                let payload = run.saturating_sub(NODE);
+                free = free.saturating_add(payload);
+                largest = largest.max(payload);
+                run = 0;
+            }
+        }
+        run = run.saturating_add(self.limit.saturating_sub(self.high(a)));
+        let payload = run.saturating_sub(NODE);
+        free = free.saturating_add(payload);
+        largest = largest.max(payload);
+        (self.limit.saturating_sub(self.base), free, largest)
     }
 
     /// Total bytes a fresh walk finds on the free list. Used by the run report, not by the policy.

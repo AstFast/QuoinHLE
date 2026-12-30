@@ -230,6 +230,8 @@ fn a_long_run_keeps_counting_after_the_history_stops_growing() {
     let id = 7;
     for _ in 0..Hle::HISTORY * 2 {
         hle.record(Call {
+            #[cfg(debug_assertions)]
+            site: Default::default(),
             id,
             label: "IShell::CreateInstance",
             this: 0,
