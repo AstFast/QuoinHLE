@@ -14389,8 +14389,16 @@ pub static IFACES: &[IfaceInfo] = &[
     },
 ];
 
-pub const IFACE_COUNT: usize = 201;
-pub const VTABLE_SLOT_TOTAL: usize = 2528;
+pub const IFACE_COUNT: usize = IFACES.len();
+pub const VTABLE_SLOT_TOTAL: usize = {
+    let mut total = 0;
+    let mut index = 0;
+    while index < IFACES.len() {
+        total += IFACES[index].methods.len();
+        index += 1;
+    }
+    total
+};
 pub static IFACE_ALIAS: &[(&str, &str)] = &[
     ("ICallOrigOpts", "IWebOpts"),
     ("ICoreNotifier", "INotifier"),

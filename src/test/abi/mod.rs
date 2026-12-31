@@ -7,6 +7,25 @@ use super::*;
 mod generations;
 
 #[test]
+fn abi_audit_table_totals_track_the_actual_entries() {
+    assert_eq!(IFACE_COUNT, IFACES.len());
+    assert_eq!(VTABLE_SLOT_TOTAL, IFACES.iter().map(|i| i.methods.len()).sum::<usize>());
+}
+
+#[test]
+fn abi_audit_every_alias_reaches_a_real_interface() {
+    for (name, _) in IFACE_ALIAS {
+        assert!(iface_index(name).is_some(), "{name}");
+        let terminal = resolve_alias(name);
+        assert!(IFACES.iter().any(|i| i.name == terminal), "{name} -> {terminal}");
+    }
+    for name in ["ICallOrigOpts", "ISMSBCSrvOpts", "ISMSMsg"] {
+        assert_eq!(resolve_alias(name), "IxOpts");
+        assert_eq!(iface_index(name), iface_index("IxOpts"));
+    }
+}
+
+#[test]
 fn vtable_order_matches_the_evidence() {
     // Slot 0 of every interface is AddRef because AEEGETPVTBL puts the vptr at offset 0
     // and IBase is the root of the INHERIT chain. Verified against helloworld.mod, whose

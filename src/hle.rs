@@ -896,6 +896,10 @@ impl Hle {
         self.objects.get(&addr)
     }
 
+    pub(crate) fn object_records(&self) -> impl Iterator<Item = &Object> {
+        self.objects.values()
+    }
+
     /// The object whose allocated span is nearest `addr`, with the direction of the miss.
     ///
     /// Nearest by **span**, not by base: a 64 KiB bitmap that ends just below a fault is the object

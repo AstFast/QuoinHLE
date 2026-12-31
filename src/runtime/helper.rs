@@ -9,7 +9,13 @@ impl Runtime {
     pub(crate) fn proc_method(&mut self, id: u32) -> Result<u32, Error> {
         let slot = abi::slot_of_method_id(id) as usize;
         let name = crate::gl::PROC_NAMES.get(slot).copied().unwrap_or("");
-        let argc = if name.starts_with("glDrawTex") || name == "glFramebufferTexture2DOES" {
+        let argc = if name == "eglGetColorBufferQUALCOMM" {
+            0
+        } else if name == "eglGetColorBufferInfoQUALCOMM" {
+            2
+        } else if matches!(name, "glDrawTexfvOES" | "glDrawTexivOES" | "glDrawTexsvOES" | "glDrawTexxvOES") {
+            1
+        } else if name.starts_with("glDrawTex") || name == "glFramebufferTexture2DOES" {
             5
         } else {
             4
@@ -30,7 +36,7 @@ impl Runtime {
                 .map_err(Error::Hle)?
         } else {
             self.egl
-                .proc_call(name, &args[..argc])
+                .proc_call(name, &args[..argc], &mut self.cpu.mem, &mut self.display)
                 .map_err(Error::Hle)?
         };
         self.apply_egl_texture_bind();
@@ -630,14 +636,21 @@ impl Runtime {
                 }
                 Ok(p + at)
             }
-            // C pads out to `n` with NUL, which is what a caller filling a fixed-size field relies
-            // on. The source is read once, so an overlapping pair cannot read its own output.
+            // A bounded source need not contain a terminator. Read only as far as n, then
+            // pad the destination if a terminator was reached; overlapping arguments are undefined.
             "strncpy" => {
-                let (dst, src, n) = (self.arg(0)?, self.arg(1)?, self.arg(2)?.min(4096));
-                let bytes = self.cpu.mem.read_cstr(src, 4096)?;
+                let (dst, src, n) = (self.arg(0)?, self.arg(1)?, self.arg(2)?);
+                if n == 0 { return Ok(dst); }
+                dst.checked_add(n - 1).ok_or(Fault::Unmapped { addr: dst })?;
                 for i in 0..n {
-                    let b = bytes.get(i as usize).copied().unwrap_or(0);
+                    let at = src.checked_add(i).ok_or(Fault::Unmapped { addr: src })?;
+                    let b = self.cpu.mem.read_u8(at)?;
                     self.cpu.mem.write_u8(dst + i, b)?;
+                    if b == 0 {
+                        let left = n - i - 1;
+                        if left != 0 { self.cpu.mem.fill(dst + i + 1, left, 0)?; }
+                        break;
+                    }
                 }
                 Ok(dst)
             }
@@ -1210,17 +1223,10 @@ impl Runtime {
                     .note("GetALSContext: this host has no ambient-light sensor");
                 Ok(0)
             }
-            // A virtual clock does not pass, and a handset's `sleep` is about the wall. This host
-            // has no wall-clock wait to offer, so the slot is refused instead of pretending it slept.
+            // Application execution is suspended in virtual time; callbacks run at the next turn.
             "sleep" => {
-                // `void sleep(uint32)` in the header: a status in r0 would be invisible to the
-                // caller, so this refusal has to be a host error rather than a returned code.
-                return Err(HleError::Unimplemented {
-                    id,
-                    label: label.to_string(),
-                    this,
-                }
-                .into());
+                self.clock_ms = self.clock_ms.saturating_add(self.cpu.r[0]);
+                Ok(0)
             }
             // The per-region error a module polls is its own bookkeeping. This host has no error
             // state for the helper to report, so refuse it rather than inventing a zero.
@@ -1291,9 +1297,9 @@ impl Runtime {
             "wstrcmp" | "wstrncmp" | "wstricmp" | "wstrnicmp" => {
                 let (a, b) = (self.arg(0)?, self.arg(1)?);
                 let limit = if name == "wstrncmp" || name == "wstrnicmp" {
-                    self.arg(2)?.min(4096)
+                    self.arg(2)?
                 } else {
-                    4096
+                    u32::MAX
                 };
                 let fold = name == "wstricmp" || name == "wstrnicmp";
                 self.compare_u16str(a, b, limit, fold).map_err(Error::from)

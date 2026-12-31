@@ -494,6 +494,8 @@ impl Declared {
 /// Everything this handset will answer through `IShell::GetDeviceInfo` and `GetDeviceInfoEx`.
 #[derive(Debug, Clone)]
 pub struct DeviceProfile {
+    /// Resolved SDK generation, independent of the handset firmware identity.
+    pub service_spec: crate::spec::SpecId,
     pub width: u16,
     pub height: u16,
     /// Bits per pixel **the handset reports** — `AEEDeviceInfo::nColorDepth`, and with it what a
@@ -783,6 +785,7 @@ impl DeviceProfile {
             manufacturer: "QuoinHLE".to_string(),
             friendly_name: "QuoinHLE".to_string(),
             firmware_version: "1.0".to_string(),
+            service_spec: crate::spec::SpecId::Classic4_0,
             carrier_id: 0,
             esn: 0xab2b_3c4f,
             imei: "123456781234567".to_string(),

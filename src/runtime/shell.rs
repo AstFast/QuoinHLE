@@ -887,10 +887,16 @@ impl Runtime {
         if applet == 0 {
             return Err(Error::Hle(HleError::NoApplet));
         }
+        if evt == g::EVT_APP_RESUME {
+            self.set_display_enabled(true)?;
+        }
         self.script_hook(crate::script::Hook::Event { evt, wp, dwp });
         let handler = self.guest_slot(applet, "IApplet", "HandleEvent")?;
         let ms = self.clock_ms;
         let result = self.call_guest(handler, &[applet, evt, wp, dwp])?;
+        if evt == g::EVT_APP_SUSPEND {
+            self.set_display_enabled(false)?;
+        }
         if let Some(trace) = self.event_trace.as_mut() {
             use std::io::Write;
             // Per-row flush: a run that faults in the next event still leaves this one on disk.

@@ -480,21 +480,7 @@ impl Runtime {
                     flags,
                 )
             }
-            "IsEnabled" => Ok(self.display.is_enabled(this)?),
-            // `IDisplay::NotifyEnable(pcb)` is the same delivered body as
-            // `IBitmapDev::NotifyEnable` — `IDisplay`'s vtable begins with `IBitmapDev`'s, and this is
-            // slot 5 of it — so it answers the same two things and registers nothing. Read it in
-            // [`Runtime::ibitmapdev`], where the documented behaviour and the inspection that shows the
-            // forward carrying `pcb` in r1 are written out: `AEE_EBADPARM` for a null callback,
-            // `AEE_EUNSUPPORTED` for a real one, because this host has no device object at record
-            // `+124` to hand it to.
-            "NotifyEnable" => {
-                let [pcb] = self.args()?;
-                if pcb == 0 {
-                    return Ok(g::AEE_EBADPARM);
-                }
-                Ok(g::AEE_EUNSUPPORTED)
-            }
+            "IsEnabled" => self.display_enabled_service(),
             _ => Err(unimplemented()),
         }
     }
@@ -567,12 +553,9 @@ impl Runtime {
     ///   object's own slot 3 and tail-call it, keeping its return. `Update` takes **no** `bDefer`
     ///   (`spec` slot 3 with one parameter); that argument belongs to
     ///   `IDisplay::Update`, where it selects `AEE_ResumeCallback` over a synchronous wake.
-    /// * `IsEnabled` — "TRUE: if this bitmap is enabled. FALSE: otherwise". The device bitmap
-    ///   of a display that is always enabled is enabled.
-    /// * `NotifyEnable` — the one refusal the header names, "`EBADPARM`: if `pcb` is NULL", and
-    ///   otherwise a registration ("It is desirable to reregister for this notification in the callback
-    ///   function …"). The bitmap neither changes state nor goes away here, so it is kept and
-    ///   never fired.
+    /// * `IsEnabled` reflects virtual display availability.
+    /// * `NotifyEnable` is dispatched by the runtime service layer, which owns the cancellable,
+    ///   one-shot registrations and synchronous state-change notifications.
     pub(crate) fn ibitmapdev(
         &mut self,
         id: u32,
@@ -601,14 +584,7 @@ impl Runtime {
                 }
                 Ok(g::AEE_SUCCESS)
             }
-            "IsEnabled" => Ok(g::TRUE),
-            "NotifyEnable" => {
-                let [pcb] = self.args()?;
-                if pcb == 0 {
-                    return Ok(g::AEE_EBADPARM);
-                }
-                Ok(g::AEE_EUNSUPPORTED)
-            }
+            "IsEnabled" => self.display_enabled_service(),
             // `IBitmapDev2::SetPrefs(const char *pchSettings, int cSettings)` — the one slot that face
             // adds to this one, and "It is used to implement `IDisplay_SetPrefs()`",
             // so the two faces are one machine and give one answer.

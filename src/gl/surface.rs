@@ -16,7 +16,6 @@ impl Surface {
             swap_behavior: EGL_BUFFER_DESTROYED,
             texture_format: EGL_TEXTURE_RGBA,
             texture_target: EGL_TEXTURE_2D,
-            color_buffer: None,
             dirty: None,
         }
     }

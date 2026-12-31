@@ -25,6 +25,7 @@ pub mod auth;
 pub mod bbf;
 pub mod bmp;
 pub mod canvas;
+mod charset;
 pub mod cipher;
 pub mod control;
 pub mod compat;

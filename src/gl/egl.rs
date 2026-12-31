@@ -1,6 +1,7 @@
 //! EGL display/config/context state and the two EGL faces.
 
 use super::*;
+use crate::abi::generated::{EGL_BAD_ALLOC, EGL_BAD_PARAMETER};
 use crate::device::{GlCaps, OverlayCaps};
 
 pub(crate) struct Config {
@@ -103,8 +104,8 @@ fn egl_config_attrib(config: &Config, attr: u32) -> Option<u32> {
     })
 }
 
-/// Entries reachable through `eglGetProcAddress`. The first four are EGL functions and
-/// stay on the EGL side; `gl*` names are routed to the GL dispatcher by the runtime.
+/// Entries reachable through `eglGetProcAddress`. `gl*` names are routed to the GL dispatcher;
+/// EGL names stay on the EGL side. Append entries to preserve existing stub ids.
 pub(crate) const PROC_NAMES: &[&str] = &[
     "eglBindTexImage",
     "eglReleaseTexImage",
@@ -164,7 +165,28 @@ pub(crate) const PROC_NAMES: &[&str] = &[
     "glBlendEquationEXT",
     "glBlendEquationSeparateEXT",
     "glBlendFuncSeparateEXT",
+    "eglGetColorBufferQUALCOMM",
+    "eglGetColorBufferInfoQUALCOMM",
 ];
+
+struct NativeColorBuffer {
+    base: u32,
+    pitch: i32,
+    depth: u16,
+    // Compare against our last copy so an unchanged native pixel cannot quantize GL's RGBA state.
+    shadow: Vec<u8>,
+}
+
+impl NativeColorBuffer {
+    fn row(&self, y: u32, height: u32) -> usize {
+        let row = if self.pitch < 0 { height - 1 - y } else { y };
+        row as usize * self.pitch.unsigned_abs() as usize
+    }
+
+    fn pixels(&self, height: u32) -> u32 {
+        self.base + self.row(0, height) as u32
+    }
+}
 
 /// The `IEGLSurfaceManip*`, `IEGLOESSwapInterval` and `IEGLGetPowerLevel` state.
 ///
@@ -249,6 +271,8 @@ fn put_rect(mem: &mut Mem, at: u32, rect: [i32; 4]) -> HResult<()> {
 pub struct Egl {
     pub(crate) configs: Vec<Config>,
     pub(crate) surfaces: HashMap<u32, Surface>,
+    native_buffers: HashMap<u32, NativeColorBuffer>,
+    string_cache: [u32; 4],
     pub(crate) contexts: HashMap<u32, u32>,
     pub(crate) next: u32,
     pub(crate) current: Option<u32>,
@@ -308,6 +332,8 @@ impl Egl {
         Egl {
             configs: vec![Config::from_caps(caps)],
             surfaces: HashMap::new(),
+            native_buffers: HashMap::new(),
+            string_cache: [0; 4],
             contexts: HashMap::new(),
             next: 0x5000,
             current: None,
@@ -367,7 +393,7 @@ impl Egl {
     }
 
     pub fn read_surface(&self) -> Option<&Surface> {
-        let id = self.current?;
+        let id = self.read?;
         self.surfaces.get(&id)
     }
 
@@ -491,9 +517,8 @@ impl Egl {
         }
     }
 
-    /// The two vendor color-buffer faces. Window/pixmap surfaces return the guest DIB; a
-    /// pbuffer lazily gets a guest allocation populated from its RGBA plane.
-    pub fn color_buffer(&mut self, name: &str, args: &[u32], mem: &mut Mem) -> HResult<u32> {
+    /// Both color-buffer entry points expose the same native pixels, including offscreen surfaces.
+    pub fn color_buffer(&mut self, name: &str, args: &[u32], mem: &mut Mem, display: &Display) -> HResult<u32> {
         let a = |n: usize| args.get(n).copied().unwrap_or(0);
         let put = |mem: &mut Mem, at: u32, v: u32| -> HResult<()> {
             if at != 0 {
@@ -503,53 +528,41 @@ impl Egl {
         };
         match name {
             "GetColorBuffer" => {
-                let Some(id) = self.current else {
+                if self.current.and_then(|id| self.surfaces.get(&id)).is_none() {
                     return Ok(crate::abi::generated::AEE_EUNSUPPORTED);
-                };
-                let Some(surface) = self.surfaces.get_mut(&id) else {
-                    return Ok(crate::abi::generated::AEE_EUNSUPPORTED);
-                };
-                if let Some(target) = surface.target {
-                    put(mem, a(0), target)?;
-                    return Ok(0);
                 }
-                let buffer = match surface.color_buffer {
-                    Some(buffer) => buffer,
-                    None => {
-                        let size = surface.width * surface.height * 4;
-                        let buffer = mem.alloc(size, 4)?;
-                        surface.color_buffer = Some(buffer);
-                        buffer
-                    }
-                };
-                mem.write_bytes(buffer, &surface.rgba)?;
+                let buffer = self.native_color_buffer(mem, display)?;
                 put(mem, a(0), buffer)?;
                 Ok(0)
             }
             "GetColorBufferInfo" => {
-                let dims = self
-                    .current
-                    .and_then(|id| self.surfaces.get(&id))
-                    .map(|s| (s.width, s.height));
-                let Some((width, height)) = dims else {
-                    self.error = EGL_BAD_SURFACE;
+                let Some(value) = self.color_buffer_info(a(0), display) else {
                     put(mem, a(2), EGL_FALSE)?;
                     return Ok(0);
-                };
-                let value = match a(0) {
-                    EGL_WIDTH => width,
-                    EGL_HEIGHT => height,
-                    _ => {
-                        self.error = EGL_BAD_ATTRIBUTE;
-                        put(mem, a(2), EGL_FALSE)?;
-                        return Ok(0);
-                    }
                 };
                 put(mem, a(1), value)?;
                 put(mem, a(2), EGL_TRUE)?;
                 Ok(0)
             }
             _ => Ok(crate::abi::generated::AEE_EUNSUPPORTED),
+        }
+    }
+
+    fn color_buffer_info(&mut self, attribute: u32, display: &Display) -> Option<u32> {
+        let Some(id) = self.current else { self.error = EGL_BAD_SURFACE; return None; };
+        let Some(surface) = self.surfaces.get(&id) else { self.error = EGL_BAD_SURFACE; return None; };
+        match attribute {
+            EGL_WIDTH => Some(surface.width),
+            EGL_HEIGHT => Some(surface.height),
+            // EGL_BITMAP_PITCH_KHR is signed, including bottom-up target bitmaps.
+            0x30c7 => {
+                if let Some(buffer) = self.native_buffers.get(&id) { return Some(buffer.pitch as u32); }
+                if let Some(bitmap) = surface.target.and_then(|target| display.bitmap(target)) { return Some(bitmap.pitch as u32); }
+                let pitch = surface.width.checked_mul(u32::from(display.device.depth / 8));
+                if pitch.is_none() { self.error = EGL_BAD_ALLOC; }
+                pitch
+            }
+            _ => { self.error = EGL_BAD_ATTRIBUTE; None }
         }
     }
 
@@ -639,7 +652,10 @@ impl Egl {
         Ok(Some(id))
     }
 
-    fn destroy_surface(&mut self, surface: u32) {
+    fn destroy_surface(&mut self, surface: u32, mem: &mut Mem) {
+        if let Some(buffer) = self.native_buffers.remove(&surface) {
+            mem.free(buffer.base);
+        }
         self.surfaces.remove(&surface);
         for (draw, read, _) in self.thread_current.values_mut() {
             if *draw == Some(surface) {
@@ -673,6 +689,9 @@ impl Egl {
             .map(|(id, _)| *id)
             .collect();
         for id in wrapped {
+            if let Some(buffer) = self.native_buffers.remove(&id) {
+                mem.free(buffer.base);
+            }
             self.composites.remove(&id);
             self.surfaces.remove(&id);
             self.manip.remove(&id);
@@ -817,14 +836,59 @@ impl Egl {
         }
     }
 
+    fn query_string_address(&mut self, which: u32, mem: &mut Mem) -> HResult<Option<u32>> {
+        let Some(text) = self.query_string(which) else { return Ok(None); };
+        let slot = match which { 0x3053 => 0, 0x3054 => 1, 0x3055 => 2, _ => 3 };
+        if self.string_cache[slot] == 0 {
+            let at = mem.alloc(text.len() as u32, 1)?;
+            mem.write_bytes(at, text)?;
+            self.string_cache[slot] = at;
+        }
+        Ok(Some(self.string_cache[slot]))
+    }
+
+    fn write_configs(&mut self, ids: &[u32], configs: u32, max: u32, count: u32, mem: &mut Mem) -> HResult<u32> {
+        if configs != 0 && (max as i32) < 0 {
+            return self.fail(EGL_BAD_PARAMETER);
+        }
+        let kept = if configs == 0 { ids.len() } else { ids.len().min(max as usize) };
+        if configs != 0 {
+            for (i, id) in ids.iter().take(kept).enumerate() {
+                mem.write_u32(configs + i as u32 * 4, *id)?;
+            }
+        }
+        if count != 0 { mem.write_u32(count, kept as u32)?; }
+        Ok(EGL_TRUE)
+    }
+
+    fn swap_buffers(&mut self, surface: u32, mem: &mut Mem, display: &mut Display) -> HResult<u32> {
+        if !self.surfaces.contains_key(&surface) {
+            return self.fail(EGL_BAD_SURFACE);
+        }
+        self.present(surface, mem, display)?;
+        Ok(EGL_TRUE)
+    }
+
     fn take_error(&mut self) -> u32 {
         let error = self.error;
         self.error = EGL_SUCCESS;
         error
     }
 
-    pub(crate) fn proc_call(&mut self, name: &str, args: &[u32]) -> HResult<u32> {
+    pub(crate) fn proc_call(
+        &mut self, name: &str, args: &[u32], mem: &mut Mem, display: &mut Display,
+    ) -> HResult<u32> {
+        if name == "eglGetColorBufferQUALCOMM" {
+            return self.native_color_buffer(mem, display);
+        }
         let a = |n: usize| args.get(n).copied().unwrap_or(0);
+        if name == "eglGetColorBufferInfoQUALCOMM" {
+            // The extension returns EGLBoolean directly; the interface uses an out boolean.
+            // A metadata query must also work when no guest heap space is available.
+            let Some(value) = self.color_buffer_info(a(0), display) else { return Ok(EGL_FALSE); };
+            if a(1) != 0 { mem.write_u32(a(1), value)?; }
+            return Ok(EGL_TRUE);
+        }
         Ok(match name {
             "eglBindTexImage" => {
                 if self.bind_tex_image(a(1), a(2)) {
@@ -871,9 +935,12 @@ impl Egl {
                     return self.fail(EGL_BAD_DISPLAY);
                 }
                 self.initialized = true;
+                if a(1) != 0 { mem.write_u32(a(1), 1)?; }
+                if a(2) != 0 { mem.write_u32(a(2), 0)?; }
                 Ok(EGL_TRUE)
             }
             "eglTerminate" => {
+                self.release_native_buffers(mem);
                 self.initialized = false;
                 self.current = None;
                 self.read = None;
@@ -891,28 +958,13 @@ impl Egl {
             "eglGetConfigs" => {
                 let (configs, max, count) = (a(1), a(2), a(3));
                 let ids = self.config_ids();
-                if configs != 0 {
-                    for (i, id) in ids.iter().take(max as usize).enumerate() {
-                        mem.write_u32(configs + i as u32 * 4, *id)?;
-                    }
-                }
-                if count != 0 {
-                    mem.write_u32(count, ids.len().min(max as usize) as u32)?;
-                }
-                Ok(EGL_TRUE)
+                self.write_configs(&ids, configs, max, count, mem)
             }
             "eglChooseConfig" => {
                 let (attribs, configs, max, count) = (a(1), a(2), a(3), a(4));
                 let chosen = self.choose_config(mem, attribs)?;
-                if configs != 0 && max > 0 {
-                    if let Some(id) = chosen {
-                        mem.write_u32(configs, id)?;
-                    }
-                }
-                if count != 0 {
-                    mem.write_u32(count, chosen.is_some().then_some(1).unwrap_or(0).min(max))?;
-                }
-                Ok(EGL_TRUE)
+                let ids: Vec<u32> = chosen.into_iter().collect();
+                self.write_configs(&ids, configs, max, count, mem)
             }
             "eglGetConfigAttrib" => {
                 let (config, attr, value) = (a(1), a(2), a(3));
@@ -943,7 +995,7 @@ impl Egl {
                 Ok(id)
             }
             "eglDestroySurface" => {
-                self.destroy_surface(a(1));
+                self.destroy_surface(a(1), mem);
                 Ok(EGL_TRUE)
             }
             "eglQuerySurface" => {
@@ -976,7 +1028,7 @@ impl Egl {
             }
             "eglGetCurrentContext" => Ok(self.current_context.unwrap_or(EGL_NO_CONTEXT)),
             "eglGetCurrentSurface" => Ok(self.get_current_surface(a(0))),
-            "eglGetCurrentDisplay" => Ok(this),
+            "eglGetCurrentDisplay" => Ok(if self.current_context.is_some() { this } else { 0 }),
             "eglQueryContext" => {
                 let (ctx, attr, value) = (a(1), a(2), a(3));
                 match self.query_context(ctx, attr) {
@@ -989,10 +1041,7 @@ impl Egl {
                     Err(code) => self.fail(code),
                 }
             }
-            "eglSwapBuffers" => {
-                self.present(a(1), mem, display)?;
-                Ok(EGL_TRUE)
-            }
+            "eglSwapBuffers" => self.swap_buffers(a(1), mem, display),
             "eglCopyBuffers" => {
                 let target = a(2);
                 if target != 0 {
@@ -1013,11 +1062,9 @@ impl Egl {
             }),
             "eglGetError" => Ok(self.take_error()),
             "eglQueryString" => {
-                let Some(text) = self.query_string(a(1)) else {
+                let Some(at) = self.query_string_address(a(1), mem)? else {
                     return self.fail(EGL_BAD_ATTRIBUTE);
                 };
-                let at = mem.alloc(text.len() as u32, 1)?;
-                mem.write_bytes(at, text)?;
                 Ok(at)
             }
             "eglGetProcAddress" => {
@@ -1035,6 +1082,7 @@ impl Egl {
                     crate::abi::proc_id(index as u32),
                 )?)
             }
+            "eglGetColorBufferQUALCOMM" => self.native_color_buffer(mem, display),
             _ => Ok(crate::abi::generated::AEE_EUNSUPPORTED),
         }
     }
@@ -1074,6 +1122,7 @@ impl Egl {
                 Ok(0)
             }
             "Terminate" => {
+                self.release_native_buffers(mem);
                 self.initialized = false;
                 self.current = None;
                 self.read = None;
@@ -1085,37 +1134,26 @@ impl Egl {
                 Ok(0)
             }
             "QueryString" => {
-                let Some(text) = self.query_string(a(1)) else {
+                let Some(at) = self.query_string_address(a(1), mem)? else {
                     self.error = EGL_BAD_ATTRIBUTE;
                     return Ok(0);
                 };
-                let at = mem.alloc(text.len() as u32, 1)?;
-                mem.write_bytes(at, text)?;
                 put(mem, a(2), at)?;
                 Ok(0)
             }
             "GetConfigs" => {
                 let (configs, max, count, ret) = (a(1), a(2), a(3), a(4));
                 let ids = self.config_ids();
-                if configs != 0 {
-                    for (i, id) in ids.iter().take(max as usize).enumerate() {
-                        mem.write_u32(configs + i as u32 * 4, *id)?;
-                    }
-                }
-                put(mem, count, ids.len().min(max as usize) as u32)?;
-                put(mem, ret, EGL_TRUE)?;
+                let ok = self.write_configs(&ids, configs, max, count, mem)?;
+                put(mem, ret, ok)?;
                 Ok(0)
             }
             "ChooseConfig" => {
                 let (attribs, configs, max, count, ret) = (a(1), a(2), a(3), a(4), a(5));
                 let chosen = self.choose_config(mem, attribs)?;
-                if configs != 0 && max > 0 {
-                    if let Some(id) = chosen {
-                        mem.write_u32(configs, id)?;
-                    }
-                }
-                put(mem, count, if chosen.is_some() { 1 } else { 0 })?;
-                put(mem, ret, EGL_TRUE)?;
+                let ids: Vec<u32> = chosen.into_iter().collect();
+                let ok = self.write_configs(&ids, configs, max, count, mem)?;
+                put(mem, ret, ok)?;
                 Ok(0)
             }
             "GetConfigAttrib" => {
@@ -1147,7 +1185,7 @@ impl Egl {
                 Ok(0)
             }
             "DestroySurface" => {
-                self.destroy_surface(a(1));
+                self.destroy_surface(a(1), mem);
                 put(mem, a(2), EGL_TRUE)?;
                 Ok(0)
             }
@@ -1200,7 +1238,7 @@ impl Egl {
                 Ok(0)
             }
             "GetCurrentDisplay" => {
-                put(mem, a(0), this)?;
+                put(mem, a(0), if self.current_context.is_some() { this } else { 0 })?;
                 Ok(0)
             }
             "QueryContext" => {
@@ -1226,8 +1264,8 @@ impl Egl {
                 Ok(0)
             }
             "SwapBuffers" => {
-                self.present(a(1), mem, display)?;
-                put(mem, a(2), EGL_TRUE)?;
+                let ok = self.swap_buffers(a(1), mem, display)?;
+                put(mem, a(2), ok)?;
                 Ok(0)
             }
             "CopyBuffers" => {
@@ -1562,7 +1600,96 @@ impl Egl {
         }
     }
 
+    fn release_native_buffers(&mut self, mem: &mut Mem) {
+        for (_, buffer) in self.native_buffers.drain() {
+            mem.free(buffer.base);
+        }
+        for at in &mut self.string_cache {
+            if *at != 0 { mem.free(*at); *at = 0; }
+        }
+    }
+
+    /// The legacy extension returns native pixels, not a bitmap object or an output parameter.
+    /// Keep a separate back buffer: drawing through a guest IDIB must not paint the front buffer
+    /// before SwapBuffers, and a retained pointer must remain valid between GL calls.
+    fn native_color_buffer(&mut self, mem: &mut Mem, display: &Display) -> HResult<u32> {
+        let Some(id) = self.current else { return self.fail(EGL_BAD_SURFACE); };
+        let Some(surface) = self.surfaces.get(&id) else { return self.fail(EGL_BAD_SURFACE); };
+        if let Some(buffer) = self.native_buffers.get(&id) {
+            return Ok(buffer.pixels(surface.height));
+        }
+        let bitmap = surface.target.and_then(|target| display.bitmap(target));
+        let depth = bitmap.map_or(display.device.depth, |b| b.depth);
+        if !matches!(depth, 16 | 32) { return self.fail(EGL_BAD_MATCH); }
+        let Some(row_bytes) = surface.width.checked_mul(u32::from(depth / 8)) else {
+            return self.fail(EGL_BAD_ALLOC);
+        };
+        let pitch = bitmap.map_or(row_bytes as i32, |b| b.pitch);
+        if pitch.unsigned_abs() < row_bytes { return self.fail(EGL_BAD_MATCH); }
+        let Some(size) = pitch.unsigned_abs().checked_mul(surface.height) else {
+            return self.fail(EGL_BAD_ALLOC);
+        };
+        let base = mem.alloc(size, 4)?;
+        self.native_buffers.insert(id, NativeColorBuffer {
+            base, pitch, depth, shadow: vec![0; size as usize],
+        });
+        self.write_native_buffer(id, mem)?;
+        Ok(self.native_buffers[&id].pixels(self.surfaces[&id].height))
+    }
+
+    pub(super) fn read_native_buffer(&mut self, surface: u32, mem: &Mem) -> HResult<()> {
+        let Some(buffer) = self.native_buffers.get_mut(&surface) else { return Ok(()); };
+        let Some(s) = self.surfaces.get_mut(&surface) else { return Ok(()); };
+        let bytes = mem.read_bytes(buffer.base, buffer.shadow.len())?;
+        let pixel_bytes = usize::from(buffer.depth / 8);
+        for y in 0..s.height {
+            let row = buffer.row(y, s.height);
+            for x in 0..s.width {
+                let at = row + x as usize * pixel_bytes;
+                if bytes[at..at + pixel_bytes] == buffer.shadow[at..at + pixel_bytes] {
+                    continue;
+                }
+                let rgb = if buffer.depth == 32 {
+                    [bytes[at + 2], bytes[at + 1], bytes[at], 255]
+                } else {
+                    let word = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+                    [(((word >> 11) & 31) * 255 / 31) as u8,
+                     (((word >> 5) & 63) * 255 / 63) as u8,
+                     ((word & 31) * 255 / 31) as u8, 255]
+                };
+                let sy = s.height - 1 - y;
+                let i = ((sy * s.width + x) * 4) as usize;
+                s.rgba[i..i + 4].copy_from_slice(&rgb);
+                s.note_dirty(x as i32, sy as i32);
+            }
+        }
+        buffer.shadow = bytes;
+        Ok(())
+    }
+
+    pub(super) fn write_native_buffer(&mut self, surface: u32, mem: &mut Mem) -> HResult<()> {
+        let Some(buffer) = self.native_buffers.get_mut(&surface) else { return Ok(()); };
+        let Some(s) = self.surfaces.get(&surface) else { return Ok(()); };
+        let pixel_bytes = usize::from(buffer.depth / 8);
+        for y in 0..s.height {
+            let row = buffer.row(y, s.height);
+            for x in 0..s.width {
+                let i = (((s.height - 1 - y) * s.width + x) * 4) as usize;
+                let at = row + x as usize * pixel_bytes;
+                let (r, g, b) = (s.rgba[i], s.rgba[i + 1], s.rgba[i + 2]);
+                if buffer.depth == 32 {
+                    buffer.shadow[at..at + 4].copy_from_slice(&[b, g, r, 0]);
+                } else {
+                    buffer.shadow[at..at + 2].copy_from_slice(&pack565(r, g, b).to_le_bytes());
+                }
+            }
+        }
+        mem.write_bytes(buffer.base, &buffer.shadow)?;
+        Ok(())
+    }
+
     fn present(&mut self, surface: u32, mem: &mut Mem, display: &mut Display) -> HResult<()> {
+        self.read_native_buffer(surface, mem)?;
         // What GL wrote since the last copy, and only that: a handset's GL window and its display
         // are one surface, so presenting is not a frame-sized overwrite. A pack that painted its
         // text after the GL frame and then drew one more quad keeps that text outside the quad.
@@ -1571,7 +1698,6 @@ impl Egl {
             if let Some(s) = self.surfaces.get_mut(&surface) {
                 s.dirty = None;
             }
-            self.flush_color_buffer(surface, mem);
             if let Some(target) = self.surfaces.get(&surface).and_then(|s| s.target) {
                 self.blit_rect(surface, target, Some(rect), mem, display)?;
                 display.present_swap();
@@ -1581,11 +1707,17 @@ impl Egl {
         // Nothing of GL's is pending. If 2D has painted over the last copy, the screen is 2D's and
         // presenting again would put the old GL frame back on top of it.
         if self.over_gl {
+            // Native-buffer drawing may already have been copied by the 2D interop path.
+            // SwapBuffers must still publish the frame, even when there is nothing left to copy.
+            if self.native_buffers.contains_key(&surface)
+                && self.surfaces.get(&surface).and_then(|s| s.target).is_some()
+            {
+                display.present_swap();
+            }
             return Ok(());
         }
         // No GL draw and no 2D write either: the surface's pixels were put there by the guest
         // (`IEGLGetColorBuffer`, or a composite's layers), so the whole of it is the frame.
-        self.flush_color_buffer(surface, mem);
         let target = self.surfaces.get(&surface).and_then(|s| s.target);
         if let Some(target) = target {
             self.blit(surface, target, mem, display)?;
@@ -1608,6 +1740,10 @@ impl Egl {
     /// The runtime calls this before a 2D write reaches the framebuffer, which is what puts GL
     /// and `IDisplay` in the order a handset has them: whichever drew last is on top.
     pub(crate) fn flush_pending(&mut self, mem: &mut Mem, display: &mut Display) -> HResult<()> {
+        let native: Vec<u32> = self.native_buffers.keys().copied().collect();
+        for surface in native {
+            self.read_native_buffer(surface, mem)?;
+        }
         let pending: Vec<(u32, [i32; 4])> = self
             .surfaces
             .iter()
@@ -1617,7 +1753,6 @@ impl Egl {
             if let Some(s) = self.surfaces.get_mut(&surface) {
                 s.dirty = None;
             }
-            self.flush_color_buffer(surface, mem);
             if let Some(target) = self.surfaces.get(&surface).and_then(|s| s.target) {
                 self.blit_rect(surface, target, Some(rect), mem, display)?;
             }
@@ -1625,27 +1760,6 @@ impl Egl {
         // Whatever 2D draws next is on top of the GL pixels that just landed.
         self.over_gl = true;
         Ok(())
-    }
-
-    /// A pbuffer's guest `IEGLGetColorBuffer` is writable. Flush it back before the surface is
-    /// presented or copied, so guest rendering reaches the colour surface.
-    fn flush_color_buffer(&mut self, surface: u32, mem: &mut Mem) {
-        let Some(s) = self.surfaces.get_mut(&surface) else {
-            return;
-        };
-        let Some(buffer) = s.color_buffer else {
-            return;
-        };
-        let len = s.rgba.len();
-        if len == 0 {
-            return;
-        }
-        let Ok(bytes) = mem.read_bytes(buffer, len) else {
-            return;
-        };
-        if bytes.len() == len {
-            s.rgba.copy_from_slice(&bytes);
-        }
     }
 
     /// Copy a drawable into the guest `IDIB*` named by `target`, converting to the DIB's own pixel
@@ -1757,7 +1871,7 @@ impl Egl {
         mem: &mut Mem,
         display: &mut Display,
     ) -> HResult<()> {
-        self.flush_color_buffer(surface, mem);
+        self.read_native_buffer(surface, mem)?;
         let Some(s) = self.surfaces.get(&surface) else {
             self.error = EGL_BAD_SURFACE;
             return Ok(());

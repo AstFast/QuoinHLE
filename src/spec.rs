@@ -471,6 +471,7 @@ impl Resolved {
     ///   recorded to need more, and a knob with one value on both sides is not a feature.
     pub fn apply_to(&self, profile: crate::device::DeviceProfile) -> crate::device::DeviceProfile {
         let mut profile = profile;
+        profile.service_spec = self.spec.id;
         let said = profile.declared;
         if !said.device_info_size {
             if let Some(size) = self.spec.device_info_size {

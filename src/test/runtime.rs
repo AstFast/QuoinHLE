@@ -6,6 +6,12 @@ use super::*;
 
 use crate::font::Font;
 
+#[path = "runtime_abi_regressions.rs"]
+mod abi_regressions;
+
+#[path = "runtime_services.rs"]
+mod service_tests;
+
 #[test]
 fn wsprintf_joins_wide_arguments_in_a_byte_sized_buffer_without_breaking_the_heap() {
     let mut rt = Runtime::new();
@@ -16332,20 +16338,10 @@ fn the_telephony_slots_check_their_parameters_before_they_refuse() {
     assert_eq!(call_many(&mut rt, mask, tapi, &[0, 0]).unwrap(), 0);
 }
 
-/// `ICharsetConv` is answered with a plain "this host cannot": its header describes a **registry**
-/// lookup — `IRegistry_GetHandler(AEEIID_ICHARSETCONV, "Shift_JIS")` "should return the
-/// `ICharsetConv` implementation for the Shift_JIS byte encoding" —
-/// and this host has neither a converter nor the registry that would find one. So both working slots
-/// answer `EUNSUPPORTED` **by name**, which keeps a pack from ending a run at `unimplemented`, and
-/// `Convert`'s five out-parameters are checked to be exactly as they were handed over: a refusal that
-/// wrote them would let its own values be read back as an answer.
-///
-/// ⚠ `this` is the shell, because this host deliberately does **not** put `ICharsetConv` in
-/// `HOST_SERVICES`: a handset does not hand one out of `CreateInstance` either — its own
-/// documentation goes through the registry by encoding name — so there is no object to make and the
-/// slot is reached by id.
+/// Dispatching converter slots against an unrelated shell must not overwrite its object fields
+/// or the caller's conversion parameters. Actual converters are covered by the service tests.
 #[test]
-fn a_charset_converter_this_host_does_not_have_is_refused_by_name() {
+fn charset_methods_on_an_unrelated_object_are_refused_without_writing_outputs() {
     let mut rt = Runtime::new();
     fake_module(&mut rt);
     let shell = rt.shell;
@@ -16357,7 +16353,7 @@ fn a_charset_converter_this_host_does_not_have_is_refused_by_name() {
     assert_eq!(
         call_many(&mut rt, init, shell, &[name, name, 0x3f]).unwrap(),
         g::AEE_EUNSUPPORTED,
-        "there is no converter to initialise, and the answer says so by name"
+        "the shell is not a converter"
     );
 
     // `Convert`'s five out-parameters: two pointers to pointers, two sizes and one count.
@@ -20565,58 +20561,20 @@ fn the_font_paints_into_the_bitmap_it_is_given_and_reads_the_flags() {
     );
 }
 
-/// `IDisplay::NotifyEnable` — the slot an applet would use to ask to hear about the display's enabled
-/// state changing. The delivered body, `IDisplay_NotifyEnable`, decides what it answers, and the body
-/// **stores nothing**: `pcb == 0` is `AEE_EBADPARM` (14); otherwise it reaches for the device object at
-/// record `+124` and forwards to that object's own slot 5, and with no such object it answers
-/// `AEE_EUNSUPPORTED` (20). This host has no wrapped device — its display *is* the framebuffer — so 20
-/// is the faithful answer for every real callback, and the assertion that matters is that nothing was
-/// registered behind the pack's back.
-///
-/// What cannot be asserted is the forward itself: there is no object here to call, so the branch the
-/// documented behaviour takes on hardware is unreachable, and that is said rather than faked.
 #[test]
-fn the_display_notify_enable_answers_the_two_branches_the_delivered_body_has() {
+fn the_display_notify_enable_registers_cancelable_virtual_device_notifications() {
     let mut rt = Runtime::new();
     fake_module(&mut rt);
     let disp = rt.display.default_display();
     let notify = abi::method_of("IDisplay", "NotifyEnable").unwrap();
-    let enabled = abi::method_of("IDisplay", "IsEnabled").unwrap();
+    assert_eq!(call_many(&mut rt, notify, disp, &[0]).unwrap(), g::AEE_EBADPARM);
     let pcb = rt.cpu.mem.alloc_zeroed(64).unwrap();
-
-    assert_eq!(
-        call_many(&mut rt, notify, disp, &[0]).unwrap(),
-        g::AEE_EBADPARM,
-        "`if ( a2 == 0 ) return 14;` — the slot's one refusal"
-    );
-    assert_eq!(
-        call_many(&mut rt, notify, disp, &[pcb]).unwrap(),
-        g::AEE_EUNSUPPORTED,
-        "`*(DWORD*)(a1 + 124) == 0` is the shipped `movs r0, #0x14` — this host has no device object"
-    );
-    // **Nothing was registered.** Two independent readings of that, because "the host kept nothing" has
-    // to be shown and not just asserted once: the applet's own `AEECallback` block is still exactly the
-    // zeros it was allocated with (the body never writes through `pcb`), and nothing was armed to fire
-    // it — an empty job queue is the only place this host could park a pending notification.
-    assert_eq!(
-        rt.cpu.mem.read_bytes(pcb, 64).unwrap(),
-        vec![0; 64],
-        "the callback block the pack owns was not touched"
-    );
-    assert!(rt.queue.is_empty(), "{:?}", rt.queue);
-    // A second, different callback is refused the same way: the answer does not depend on which
-    // callback is offered, because there is nowhere to offer it to.
-    let second = rt.cpu.mem.alloc_zeroed(64).unwrap();
-    assert_eq!(
-        call_many(&mut rt, notify, disp, &[second]).unwrap(),
-        g::AEE_EUNSUPPORTED,
-        "and re-offering does not buy a registration — the header's 'reregister in the callback' \
-         advice has nothing to do with this body"
-    );
-    assert!(rt.queue.is_empty(), "still nothing armed");
-
-    // `IsEnabled` is the neighbour that *is* answerable, and it has not moved.
-    assert_eq!(call_many(&mut rt, enabled, disp, &[]).unwrap(), g::TRUE);
+    assert_eq!(call_many(&mut rt, notify, disp, &[pcb]).unwrap(), 0);
+    assert_ne!(rt.cpu.mem.read_u32(pcb + 8).unwrap(), 0);
+    rt.set_display_enabled(false).unwrap();
+    assert_eq!(rt.cpu.mem.read_u32(pcb + 8).unwrap(), 0);
+    let enabled = abi::method_of("IDisplay", "IsEnabled").unwrap();
+    assert_eq!(call_many(&mut rt, enabled, disp, &[]).unwrap(), 0);
 }
 
 /// `IShell::IsValidResource` and `IShell::AlarmsActive`.
@@ -21836,10 +21794,7 @@ fn only_the_device_bitmap_answers_for_the_device_bitmap_face() {
         "and the slot is nulled"
     );
 
-    // The three slots. `Update` reaches the documented behaviour's last line — `SUCCESS` having copied nothing —
-    // because this host's device bitmap has neither a display device nor a parent; `IsEnabled` is `TRUE`
-    // for a display that is always enabled; `NotifyEnable` is `IDisplay_NotifyEnable` (one body, because
-    // `IDisplay`'s vtable starts with this one's) and stores nothing — see the two numbers below.
+    // The device face shares the display availability and notification contract.
     let update = abi::method_of("IBitmapDev", "Update").unwrap();
     assert_eq!(
         call_many(&mut rt, update, dev, &[]).unwrap(),
@@ -21854,18 +21809,11 @@ fn only_the_device_bitmap_answers_for_the_device_bitmap_face() {
         "`if ( a2 == 0 ) return 14;`"
     );
     let pcb = rt.cpu.mem.alloc_zeroed(64).unwrap();
-    assert_eq!(
-        call_many(&mut rt, notify, dev, &[pcb]).unwrap(),
-        g::AEE_EUNSUPPORTED,
-        "the `[+124] == 0` branch — `movs r0, #0x14`: no wrapped device on this host"
-    );
-    // Nothing was registered. The delivered body has nowhere to put a callback it is not forwarding,
-    // so the reading that matters is that this host armed nothing: an empty job queue is the only
-    // place a pending notification could have gone, and the applet's own `AEECallback` block is still
-    // the zeros it was allocated with.
-    assert!(rt.queue.is_empty(), "nothing armed: {:?}", rt.queue);
-    let kept = rt.cpu.mem.read_bytes(pcb, 64).unwrap();
-    assert_eq!(kept, vec![0; 64], "the slot never wrote through `pcb`");
+    assert_eq!(call_many(&mut rt, notify, dev, &[pcb]).unwrap(), 0);
+    assert_ne!(rt.cpu.mem.read_u32(pcb + 8).unwrap(), 0);
+    rt.set_display_enabled(false).unwrap();
+    assert_eq!(call_many(&mut rt, enabled, dev, &[]).unwrap(), 0);
+    assert_eq!(rt.cpu.mem.read_u32(pcb + 8).unwrap(), 0);
 }
 
 /// `IWindowMgr0` — the window manager of this host's one display region.
@@ -43755,6 +43703,46 @@ fn egl_get_proc_stub_dispatches_swap_interval() {
     rt.cpu.r[1] = 0;
     rt.dispatch(id, 0).unwrap();
     assert_eq!(rt.egl.swap_interval, 0);
+}
+
+#[test]
+fn egl_qualcomm_color_buffer_is_callable_without_arguments() {
+    for jit in [false, true] {
+        let mut rt = Runtime::new();
+        if jit { rt.cpu.enable_jit(); } else { rt.cpu.disable_jit(); }
+        let name = rt.cpu.mem.alloc(32, 4).unwrap();
+        rt.cpu.mem.write_bytes(name, b"eglGetColorBufferQUALCOMM\0").unwrap();
+        let proc = rt.egl.method(
+            "eglGetProcAddress", 0, &[name], &mut rt.cpu.mem, &mut rt.display,
+        ).unwrap();
+        assert_ne!(proc, 0, "an advertised extension must have a callable entry");
+        let dib = rt.display.device_bitmap();
+        let surface = rt.egl.method(
+            "eglCreateWindowSurface", 0, &[0, 1, dib, 0], &mut rt.cpu.mem, &mut rt.display,
+        ).unwrap();
+        let ctx = rt.egl.create_context(&rt.cpu.mem, 0, 0).unwrap();
+        assert!(rt.egl.make_current(surface, surface, ctx));
+        // The extension has no display, object or output-pointer argument.
+        rt.cpu.r[13] = rt.cpu.mem.alloc(64, 8).unwrap() + 64;
+        let caller = arm_code(&mut rt, &[
+            0xe92d_4010, // push {r4, lr}
+            0xe3e0_0000, // mvn r0, #0
+            0xe3e0_1000, // mvn r1, #0
+            0xe3e0_2000, // mvn r2, #0
+            0xe3e0_3000, // mvn r3, #0
+            0xe59f_4004, // ldr r4, [pc, #4]
+            0xe12f_ff34, // blx r4
+            0xe8bd_8010, // pop {r4, pc}
+            proc,
+        ]);
+        let pixels = rt.call_guest(caller, &[]).unwrap();
+        assert_ne!(pixels, 0);
+        rt.cpu.mem.write_u16(pixels, 0x07e0).unwrap();
+        assert_eq!(rt.call_guest(caller, &[]).unwrap(), pixels);
+        assert_eq!(rt.cpu.mem.read_u16(pixels).unwrap(), 0x07e0);
+        assert!(rt.egl.make_current(0, 0, 0));
+        assert_eq!(rt.call_guest(caller, &[]).unwrap(), 0);
+    }
 }
 
 #[test]

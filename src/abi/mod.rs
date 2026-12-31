@@ -113,10 +113,16 @@ pub const fn slot_of_method_id(id: u32) -> u32 {
 }
 
 pub fn resolve_alias(name: &str) -> &str {
-    IFACE_ALIAS
-        .iter()
-        .find(|(from, _)| *from == name)
-        .map_or(name, |(_, to)| to)
+    let mut target = name;
+    // Alias declarations may name another alias. The bound also prevents malformed tables
+    // from making a name lookup loop forever; tests require every chain to reach an interface.
+    for _ in 0..IFACE_ALIAS.len() {
+        let Some((_, next)) = IFACE_ALIAS.iter().find(|(from, _)| *from == target) else {
+            break;
+        };
+        target = next;
+    }
+    target
 }
 
 pub fn iface_index(name: &str) -> Option<usize> {

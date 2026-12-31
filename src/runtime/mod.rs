@@ -83,6 +83,7 @@ mod imaging;
 mod media;
 mod networking;
 mod shell;
+mod services;
 mod surface;
 pub mod wifi;
 
@@ -2056,6 +2057,13 @@ pub(crate) const HOST_SERVICES: &[(&str, u32)] = &[
     ("IQoSList", g::AEECLSID_QOSLIST),
     ("IQoSFlow", g::AEECLSID_QOSFLOW),
     ("IQoSFilter", g::AEECLSID_QOSFILTER),
+    ("IQoSSpec", g::AEECLSID_QoSSpec),
+    ("ICharsetConv", g::AEECLSID_SJISConv),
+    ("IBacklight", g::AEECLSID_BACKLIGHT),
+    ("IBacklight", g::AEECLSID_BACKLIGHT_DISPLAY2),
+    ("IBacklight", g::AEECLSID_BACKLIGHT_DISPLAY3),
+    ("IBacklight", g::AEECLSID_BACKLIGHT_DISPLAY4),
+    ("IBacklight", g::AEECLSID_BACKLIGHT_KEYPAD),
     // The web family's factory. Every one of its eight own slots is a wrapper or an allocation —
     // nothing asks for a socket, a stream or the network — and the reference class list that registers
     // it lives in the shell's own constant data, not in the OEM module table.
@@ -5137,6 +5145,10 @@ pub enum HostFn {
     CallbackCancelNotify,
     ResourceCtlCancel,
     QueueCancel,
+    DisplayEnableCancel,
+    BacklightGetContrast,
+    BacklightSetContrast,
+    QosLoadProfile,
 }
 
 /// `ISignalBus`'s registration list, and whether the bus itself is set.
@@ -8417,6 +8429,7 @@ impl Runtime {
                 // through the stale pointer faults by address instead of drawing into pixels or
                 // colours nobody owns any more.
                 if n == 0 {
+                    self.service_died(object.addr, object.iface)?;
                     if let Some(engine) = self.sprites.forget(object.addr) {
                         // The header: the last reference lets go of everything the engine
                         // kept — the four sprite buffers and four tile buffers, highest size code
@@ -8894,7 +8907,7 @@ impl Runtime {
             | ("IGLESImageonExt", _)
             | ("IGLESImageonExt_V1", _) => {
                 let mut args = Vec::with_capacity(method.words as usize);
-                for i in 0..method.words as usize {
+                for i in 0..method.words.saturating_sub(1) as usize {
                     args.push(self.arg(i + 1)?);
                 }
                 Ok(self
@@ -8936,7 +8949,7 @@ impl Runtime {
             }
             ("IEGL11", _) => {
                 let mut args = Vec::with_capacity(method.words as usize);
-                for i in 0..method.words as usize {
+                for i in 0..method.words.saturating_sub(1) as usize {
                     args.push(self.arg(i + 1)?);
                 }
                 let result = self.egl.method11(
@@ -8952,16 +8965,16 @@ impl Runtime {
             }
             ("IEGLGetColorBuffer", _) | ("IEGLGetColorBufferInfo", _) => {
                 let mut args = Vec::with_capacity(method.words as usize);
-                for i in 0..method.words as usize {
+                for i in 0..method.words.saturating_sub(1) as usize {
                     args.push(self.arg(i + 1)?);
                 }
                 Ok(self
                     .egl
-                    .color_buffer(method.name, &args, &mut self.cpu.mem)?)
+                    .color_buffer(method.name, &args, &mut self.cpu.mem, &self.display)?)
             }
             ("IEGL10", _) => {
                 let mut args = Vec::with_capacity(method.words as usize);
-                for i in 0..method.words as usize {
+                for i in 0..method.words.saturating_sub(1) as usize {
                     args.push(self.arg(i + 1)?);
                 }
                 let result = self.egl.method10(
@@ -11079,6 +11092,7 @@ impl Runtime {
                 }
                 Ok(g::TRUE)
             }
+            ("IDisplay" | "IBitmapDev" | "IBitmapDev2", "NotifyEnable") => self.display_enable_register(),
             ("IDisplay", name) => Ok(self.idisplay(id, this, label, name)?),
             ("IBitmap", name) => Ok(self.ibitmap(id, this, label, name)?),
             ("IImage", name) => Ok(self.iimage(id, this, label, name)?),
@@ -11107,6 +11121,9 @@ impl Runtime {
             ("IBattery", name) => Ok(self.ibattery(id, this, label, name)?),
             ("IFlip", name) => Ok(self.iflip(id, this, label, name)?),
             ("IRegistry", name) => Ok(self.iregistry(id, this, label, name)?),
+            ("IBacklight", name) => self.backlight_service(this, name),
+            ("ILocalStorage", name) => self.local_storage_service(this, name),
+            ("IQoSSpec", name) => self.qos_spec_service(this, name),
             ("IBearerTechnology", name) => Ok(self.ibearertechnology(id, this, label, name)?),
             // `IBitmapDev2` inherits `IBitmapDev`, so it is the same
             // object with one more slot; the handler below answers both faces.
@@ -11450,6 +11467,10 @@ impl Runtime {
             HostFn::CallbackFire => self.callback_fire_stub(),
             HostFn::CallbackCancelNotify => self.callback_cancel_notify_stub(),
             HostFn::ResourceCtlCancel => self.resource_ctl_cancel_stub(),
+            HostFn::DisplayEnableCancel => self.display_enable_cancel(),
+            HostFn::BacklightGetContrast => self.backlight_service(self.cpu.r[0], "GetContrastLevel"),
+            HostFn::BacklightSetContrast => self.backlight_service(self.cpu.r[0], "SetContrastLevel"),
+            HostFn::QosLoadProfile => Ok(g::AEE_EUNSUPPORTED),
             HostFn::QueueCancel => self.queue_cancel_stub(),
         }
     }
@@ -16601,6 +16622,14 @@ impl Runtime {
     /// no record.
     fn host_service_object(&mut self, iface: &'static str, cls: u32) -> Result<u32, Error> {
         let class = abi::resolve_alias(iface);
+        if class == "IBacklight" {
+            let known = self.hle.object_records().find(|o| o.iface == "IBacklight" && o.clsid == cls).map(|o| o.addr);
+            if let Some(addr) = known {
+                let object = *self.hle.object(addr).expect("live backlight");
+                self.change_refs(&object, 1)?;
+                return Ok(addr);
+            }
+        }
         // An `IGraphics` record is private to the firmware, but a pack built against it may read
         // its destination pointer instead of calling `GetDestination`. Reserve the word the profile
         // names so the mirror below has somewhere real to live; the vptr and refcount stay at 0/4.
@@ -16609,7 +16638,9 @@ impl Runtime {
         } else {
             0
         };
-        let size = if cls == g::AEECLSID_DNSCONFIG {
+        let size = if matches!(class, "IBacklight" | "ICharsetConv" | "IQoSSpec") {
+            32
+        } else if cls == g::AEECLSID_DNSCONFIG {
             0x28
         } else {
             8.max(canvas_offset.saturating_add(4))
@@ -16617,6 +16648,17 @@ impl Runtime {
         let addr = self
             .hle
             .new_object(&mut self.cpu.mem, iface, cls, size, 4, &[])?;
+        if matches!(class, "IBacklight" | "ICharsetConv" | "IQoSSpec") {
+            self.cpu.mem.fill(addr + 8, size - 8, 0)?;
+            if class == "IBacklight" {
+                // One retained device reference keeps logical hardware state between clients.
+                self.cpu.mem.write_u32(addr + 4, 2)?;
+                self.cpu.mem.write_u32(addr + 8, 1)?;
+                self.cpu.mem.write_u32(addr + 12, 100)?;
+                self.cpu.mem.write_u32(addr + 16, 50)?;
+            }
+            self.service_legacy_vtable(addr, class)?;
+        }
         // The handset's own struct for a service is private, so the host lays this out
         // the way it lays out `IShell`: vptr at 0, refcount at 4.
         if widget::is_widget(class) {
@@ -16836,6 +16878,10 @@ impl Runtime {
             .iter()
             .find(|((filed, name), _)| *filed == cls_type && reg_entry_matches(query, name))
             .map(|(_, class)| *class)
+            .or_else(|| {
+                (cls_type == g::AEEIID_ICharsetConv && services::charset_query(query))
+                    .then_some(g::AEECLSID_SJISConv)
+            })
     }
 
     /// `Reg_SetHandler` after its two name checks — the privilege gate, the handler-class question,
@@ -17075,36 +17121,6 @@ impl Runtime {
         Ok(())
     }
 
-    /// Every `ICharsetConv` slot, refused by name.
-    ///
-    /// The header describes a *registry* service rather than one object: "The user can query the
-    /// registry for the implementation of a specific encoding, for example:
-    /// `IRegistry_GetHandler(AEEIID_ICHARSETCONV, "Shift_JIS")` should return the `ICharsetConv`
-    /// implementation for the Shift_JIS byte encoding". This host
-    /// implements no converter and has no registry to find one in, so there is nothing to convert
-    /// with — and the honest answer for "this machine cannot do that" is the named `EUNSUPPORTED`,
-    /// the same one `IAppletCtl::Control` gives for an applet control it has no room to perform.
-    ///
-    /// ⚠ **Neither slot writes anything on the way out.** `Convert` takes five out-parameters
-    /// (`ppSrcBuf`, `pnSrcSize`, `ppDstBuf`, `pnDstSize`, `pnNumCharsConverted`), and a caller that
-    /// read them after a refusal would be reading its own values back as if they were an answer —
-    /// the rule `DetectType`'s `ENOTYPE` follows for its own out-pointer.
-    fn icharsetconv(&mut self, id: u32, this: u32, label: &str, name: &str) -> HResult<u32> {
-        let unimplemented = || HleError::Unimplemented {
-            id,
-            label: label.to_string(),
-            this,
-        };
-        match name {
-            "QueryInterface" => {
-                let [iid, ppv] = self.args()?;
-                self.answer_qi(this, iid, ppv, &[g::AEEIID_ICharsetConv])
-            }
-            "Initialize" | "Convert" => Ok(g::AEE_EUNSUPPORTED),
-            _ => Err(unimplemented()),
-        }
-    }
-
     /// Every `IVersion` slot: the version and the names of **this** host, which is the only component
     /// installed here.
     ///
@@ -17125,7 +17141,7 @@ impl Runtime {
     /// buffer too small receives the string **truncated and NUL-terminated** rather than an error.
     /// The header spells both out, so they are followed rather than generalised.
     ///
-    /// ⚠ Like `ICharsetConv`, this interface is reached **by id**: the host publishes no class id for
+    /// This interface is reached **by id**: the host publishes no class id for
     /// it, because on a handset one comes from an installed component rather than from
     /// `CreateInstance`, so there is no object to add to `HOST_SERVICES`.
     fn iversion(&mut self, id: u32, this: u32, label: &str, name: &str) -> HResult<u32> {
@@ -19677,6 +19693,9 @@ impl Runtime {
         ppv: u32,
         names: &[u32],
     ) -> HResult<u32> {
+        if matches!(iid, g::AEEIID_LOCALSTORAGE | services::LEGACY_LOCAL_IID) {
+            return self.local_storage_query(this, iid, ppv);
+        }
         if names.contains(&iid) || iid == g::AEEIID_IQI {
             return self.return_object(this, ppv);
         }
@@ -20048,24 +20067,6 @@ impl Runtime {
     }
 
     fn compare_u16str(&mut self, a: u32, b: u32, limit: u32, fold: bool) -> HResult<u32> {
-        // Read both once, and say which argument was not a string. A fault here is a caller that
-        // passed a pointer that is not a string, and "unmapped address 0" on its own does not say
-        // whether it was the first or the second — a pack can arrive with the second one holding the
-        // address of `wstrcmp`'s own stub.
-        let x = match self.cpu.mem.read_u16str(a, limit as usize) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("  wide compare: first argument ({a:#010x}) is not a string: {e}");
-                return Err(HleError::Mem(e));
-            }
-        };
-        let y = match self.cpu.mem.read_u16str(b, limit as usize) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("  wide compare: second argument ({b:#010x}) is not a string: {e}");
-                return Err(HleError::Mem(e));
-            }
-        };
         let folded = |u: u16| -> u32 {
             if u & 0x80 == 0 {
                 u32::from(aee_tolower(u as u8))
@@ -20075,10 +20076,15 @@ impl Runtime {
         };
         let mut i = 0u32;
         while i < limit {
-            let (p, q) = (
-                x.get(i as usize).copied().unwrap_or(0),
-                y.get(i as usize).copied().unwrap_or(0),
-            );
+            // Comparing one unit at a time stops at the first difference, even when there
+            // is no terminator in the remaining mapped region. A null wide string is empty.
+            let read = |base: u32| -> HResult<u16> {
+                if base == 0 { return Ok(0); }
+                let at = i.checked_mul(2).and_then(|off| base.checked_add(off))
+                    .ok_or(Fault::Unmapped { addr: base })?;
+                Ok(self.cpu.mem.read_u16(at)? as u16)
+            };
+            let (p, q) = (read(a)?, read(b)?);
             let (p, q) = if fold {
                 (folded(p), folded(q))
             } else {

@@ -69,9 +69,6 @@ pub struct Surface {
     pub texture_format: u32,
     /// `EGL_TEXTURE_TARGET` used by `BindTexImage` (currently only `EGL_TEXTURE_2D`).
     pub texture_target: u32,
-    /// Guest allocation lazily created for `IEGLGetColorBuffer` on a pbuffer. Window/pixmap
-    /// surfaces use `target` directly instead.
-    pub color_buffer: Option<u32>,
     /// Pixels GL has written since they were last copied into `target`, as `x0, y0, x1, y1` with
     /// the far edge exclusive — or `None` when nothing is pending.
     ///

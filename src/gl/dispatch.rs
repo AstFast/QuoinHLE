@@ -89,6 +89,33 @@ impl Gles {
         mem: &mut Mem,
         egl: &mut Egl,
     ) -> HResult<u32> {
+        let draw = name == "Clear" || name == "End" || name.starts_with("Draw");
+        let access = draw || name == "ReadPixels" || name.starts_with("CopyTex");
+        let surface = if access && self.bound_framebuffer == 0 {
+            if draw { egl.current } else { egl.read }
+        } else {
+            None
+        };
+        if let Some(surface) = surface {
+            egl.read_native_buffer(surface, mem)?;
+        }
+        let result = self.method_inner(iface, name, args, mem, egl);
+        if result.is_ok() && draw {
+            if let Some(surface) = surface {
+                egl.write_native_buffer(surface, mem)?;
+            }
+        }
+        result
+    }
+
+    fn method_inner(
+        &mut self,
+        iface: &str,
+        name: &str,
+        args: &[u32],
+        mem: &mut Mem,
+        egl: &mut Egl,
+    ) -> HResult<u32> {
         let a = |n: usize| args.get(n).copied().unwrap_or(0);
         let f = |n: usize| f32::from_bits(a(n));
         let fx = |n: usize| (a(n) as i32) as f32 / 65536.0;
@@ -3444,7 +3471,6 @@ impl Gles {
                             swap_behavior: EGL_BUFFER_DESTROYED,
                             texture_format: EGL_TEXTURE_RGBA,
                             texture_target: EGL_TEXTURE_2D,
-                            color_buffer: None,
                             dirty: None,
                         };
                     }

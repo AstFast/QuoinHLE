@@ -1,12 +1,16 @@
 use super::*;
 use crate::mem::Mem;
 
+#[path = "gles_abi_regressions.rs"]
+mod abi_regressions;
+
 fn fixture(w: u32, h: u32) -> (Gles, Egl, u32) {
     let mut egl = Egl::new();
     let id = egl.alloc();
     egl.surfaces
         .insert(id, Surface::new(w, h, SurfaceKind::Pbuffer));
     egl.current = Some(id);
+    egl.read = Some(id);
     let mut gl = Gles::new();
     gl.viewport = [0, 0, w as i32, h as i32];
     (gl, egl, id)
@@ -49,6 +53,7 @@ fn gl_limits_follow_the_profile_caps() {
     egl.surfaces
         .insert(id, Surface::new(320, 480, SurfaceKind::Pbuffer));
     egl.current = Some(id);
+    egl.read = Some(id);
     let mut mem = Mem::new();
     mem.set_heap(crate::layout::HEAP_BASE, crate::layout::HEAP_LIMIT);
     let mut caps = crate::device::GlCaps::w64sa();
@@ -70,6 +75,7 @@ fn gl_limits_follow_the_profile_caps() {
     egl.surfaces
         .insert(second, Surface::new(240, 320, SurfaceKind::Pbuffer));
     egl.current = Some(second);
+    egl.read = Some(second);
     call(&mut gl, &mut egl, &mut mem, "GetIntegerv", &[0x0D3A, out]);
     assert_eq!(mem.read_u32(out).unwrap(), 240);
     assert_eq!(mem.read_u32(out + 4).unwrap(), 320);
@@ -4837,26 +4843,25 @@ fn egl11_accepts_surface_attributes_and_swap_interval() {
 
 #[test]
 fn color_buffer_exposes_a_guest_buffer_for_a_pbuffer() {
-    let (mut gl, mut egl, id) = fixture(8, 8);
-    let mut mem = Mem::new();
-    mem.set_heap(crate::layout::HEAP_BASE, crate::layout::HEAP_LIMIT);
+    let (_, mut egl, _) = fixture(8, 8);
+    let (mut mem, mut display) = display_fixture();
     let out = mem.alloc(4, 4).unwrap();
     assert_eq!(
-        egl.color_buffer("GetColorBuffer", &[out], &mut mem)
+        egl.color_buffer("GetColorBuffer", &[out], &mut mem, &display)
             .unwrap(),
         0
     );
-    assert_ne!(mem.read_u32(out).unwrap(), 0);
-
-    let dib = 0x1234_0000;
-    egl.surfaces.get_mut(&id).unwrap().target = Some(dib);
+    let buffer = mem.read_u32(out).unwrap();
+    assert_ne!(buffer, 0);
+    mem.write_u16(buffer, 0x07e0).unwrap();
     assert_eq!(
-        egl.color_buffer("GetColorBuffer", &[out], &mut mem)
+        egl.color_buffer("GetColorBuffer", &[out], &mut mem, &display)
             .unwrap(),
         0
     );
-    assert_eq!(mem.read_u32(out).unwrap(), dib);
-    let _ = &mut gl;
+    assert_eq!(mem.read_u32(out).unwrap(), buffer);
+    assert_eq!(mem.read_u16(buffer).unwrap(), 0x07e0);
+    assert_eq!(egl.method("eglGetColorBufferQUALCOMM", 0, &[], &mut mem, &mut display).unwrap(), buffer);
 }
 
 #[test]
@@ -5500,6 +5505,89 @@ fn egl_get_proc_address_returns_stubs_for_known_egl_names() {
             .unwrap(),
         0
     );
+}
+
+#[test]
+fn egl_qualcomm_color_buffer_follows_the_draw_surface_and_releases_pbuffers() {
+    let (mut mem, mut display) = display_fixture();
+    let mut egl = Egl::new();
+    assert_eq!(egl.method("eglGetColorBufferQUALCOMM", 0, &[], &mut mem, &mut display).unwrap(), 0);
+    let ctx = egl.create_context(&mem, 0, 0).unwrap();
+    let a = egl.method("eglCreatePbufferSurface", 0, &[0, 1, 0], &mut mem, &mut display).unwrap();
+    let b = egl.method("eglCreatePbufferSurface", 0, &[0, 1, 0], &mut mem, &mut display).unwrap();
+    assert!(egl.make_current(a, b, ctx));
+    let before = mem.heap_spare();
+    let pa = egl.method("eglGetColorBufferQUALCOMM", 0, &[], &mut mem, &mut display).unwrap();
+    mem.write_u16(pa, 0x001f).unwrap();
+    assert!(egl.make_current(b, a, ctx));
+    let pb = egl.method("eglGetColorBufferQUALCOMM", 0, &[], &mut mem, &mut display).unwrap();
+    assert_ne!(pa, pb);
+    mem.write_u16(pb, 0xf800).unwrap();
+    assert!(egl.make_current(a, b, ctx));
+    assert_eq!(egl.method("eglGetColorBufferQUALCOMM", 0, &[], &mut mem, &mut display).unwrap(), pa);
+    assert_eq!(mem.read_u16(pa).unwrap(), 0x001f);
+    assert_eq!(mem.read_u16(pb).unwrap(), 0xf800);
+    // Both ABI faces release the allocations on termination.
+    egl.method10("Terminate", 0, &[0, 0], &mut mem, &mut display).unwrap();
+    assert_eq!(mem.heap_spare(), before);
+    assert_eq!(egl.method("eglGetColorBufferQUALCOMM", 0, &[], &mut mem, &mut display).unwrap(), 0);
+}
+
+#[test]
+fn egl_qualcomm_color_buffer_shares_native_pixels_with_gl() {
+    for depth in [16, 32] {
+        let mut mem = Mem::new();
+        mem.set_heap(crate::layout::HEAP_BASE, crate::layout::HEAP_LIMIT);
+        let mut display = Display::new(&mut mem, &mut crate::hle::Hle::new(), 4, 4, depth).unwrap();
+        let mut egl = Egl::new();
+        let mut gl = Gles::new();
+        let dib = display.device_bitmap();
+        let surface = egl.method("eglCreateWindowSurface", 0, &[0, 1, dib, 0], &mut mem, &mut display).unwrap();
+        let ctx = egl.create_context(&mem, 0, 0).unwrap();
+        assert!(egl.make_current(surface, surface, ctx));
+        gl.viewport = [0, 0, 4, 4];
+        let pixels = egl.method("eglGetColorBufferQUALCOMM", 0, &[], &mut mem, &mut display).unwrap();
+        assert_ne!(pixels, 0);
+        assert_ne!(pixels, dib, "the extension returns pixels rather than an IDIB object");
+        call(&mut gl, &mut egl, &mut mem, "ClearColorx", &[65536, 0, 0, 65536]);
+        call(&mut gl, &mut egl, &mut mem, "Clear", &[0x4000]);
+        if depth == 16 {
+            assert_eq!(mem.read_u16(pixels).unwrap(), 0xf800);
+            mem.write_u16(pixels, 0x07e0).unwrap();
+        } else {
+            assert_eq!(mem.read_u32(pixels).unwrap(), 0x00ff0000);
+            mem.write_u32(pixels, 0x0000ff00).unwrap();
+        }
+        // Guest (0,0) is the top row, while glReadPixels uses a bottom-left origin.
+        let out = mem.alloc(4, 4).unwrap();
+        call(&mut gl, &mut egl, &mut mem, "ReadPixels", &[0, 3, 1, 1, 0x1908, 0x1401, out]);
+        assert_eq!(mem.read_bytes(out, 4).unwrap(), [0, 255, 0, 255]);
+        // A later GL draw must preserve the guest's pixels outside the scissor.
+        call(&mut gl, &mut egl, &mut mem, "Enable", &[0x0c11]);
+        call(&mut gl, &mut egl, &mut mem, "Scissor", &[0, 0, 1, 1]);
+        call(&mut gl, &mut egl, &mut mem, "ClearColorx", &[0, 0, 65536, 65536]);
+        call(&mut gl, &mut egl, &mut mem, "Clear", &[0x4000]);
+        egl.over_gl = true;
+        egl.method("eglSwapBuffers", 0, &[0, surface], &mut mem, &mut display).unwrap();
+        let dst = display.device;
+        if depth == 16 {
+            assert_eq!(mem.read_u16(dst.px).unwrap(), 0x07e0);
+            assert_eq!(mem.read_u16(dst.px + dst.pitch as u32 * 3).unwrap(), 0x001f);
+        } else {
+            assert_eq!(mem.read_u32(dst.px).unwrap(), 0x0000ff00);
+            assert_eq!(mem.read_u32(dst.px + dst.pitch as u32 * 3).unwrap(), 0x000000ff);
+        }
+        assert_eq!(egl.method("eglGetColorBufferQUALCOMM", 0, &[], &mut mem, &mut display).unwrap(), pixels);
+        // 2D interop can consume the dirty pixels before the eventual EGL swap.
+        egl.flush_pending(&mut mem, &mut display).unwrap();
+        let frames = display.presentations;
+        egl.method("eglSwapBuffers", 0, &[0, surface], &mut mem, &mut display).unwrap();
+        assert_eq!(display.presentations, frames + 1);
+        let before = mem.heap_spare();
+        egl.method("eglDestroySurface", 0, &[0, surface], &mut mem, &mut display).unwrap();
+        assert!(mem.heap_spare() > before, "surface destruction releases its native pixel allocation");
+        assert_eq!(egl.method("eglGetColorBufferQUALCOMM", 0, &[], &mut mem, &mut display).unwrap(), 0);
+    }
 }
 
 #[test]
@@ -6707,29 +6795,25 @@ fn copy_tex_updates_the_requested_cube_face() {
 }
 
 #[test]
-fn pbuffer_color_buffer_exposes_a_guest_copy() {
-    let mut mem = Mem::new();
-    mem.set_heap(crate::layout::HEAP_BASE, crate::layout::HEAP_LIMIT);
-    let mut egl = Egl::new();
-    let id = egl.alloc();
-    let mut surface = Surface::new(2, 2, SurfaceKind::Pbuffer);
-    surface.rgba = (0..16).collect();
-    egl.surfaces.insert(id, surface);
-    egl.current = Some(id);
+fn pbuffer_color_buffer_exposes_native_pixels_updated_by_gl() {
+    let (mut mem, display) = display_fixture();
+    let (mut gl, mut egl, _) = fixture(2, 2);
+    call(&mut gl, &mut egl, &mut mem, "ClearColorx", &[65536, 0, 0, 65536]);
+    call(&mut gl, &mut egl, &mut mem, "Clear", &[0x4000]);
     let out = mem.alloc(4, 4).unwrap();
-    egl.color_buffer("GetColorBuffer", &[out], &mut mem)
+    egl.color_buffer("GetColorBuffer", &[out], &mut mem, &display)
         .unwrap();
     let buffer = mem.read_u32(out).unwrap();
     assert_ne!(buffer, 0);
-    for i in 0..16 {
-        assert_eq!(mem.read_u8(buffer + i).unwrap(), i as u8);
+    for i in 0..4 {
+        assert_eq!(mem.read_u16(buffer + i * 2).unwrap(), 0xf800);
     }
-
-    egl.surfaces.get_mut(&id).unwrap().rgba[0] = 99;
-    egl.color_buffer("GetColorBuffer", &[out], &mut mem)
+    call(&mut gl, &mut egl, &mut mem, "ClearColorx", &[0, 65536, 0, 65536]);
+    call(&mut gl, &mut egl, &mut mem, "Clear", &[0x4000]);
+    egl.color_buffer("GetColorBuffer", &[out], &mut mem, &display)
         .unwrap();
     assert_eq!(mem.read_u32(out).unwrap(), buffer);
-    assert_eq!(mem.read_u8(buffer).unwrap(), 99);
+    assert_eq!(mem.read_u16(buffer).unwrap(), 0x07e0);
 }
 
 #[test]
@@ -7291,22 +7375,20 @@ fn pbuffer_color_buffer_guest_writes_reach_the_surface() {
     egl.surfaces
         .insert(id, Surface::new(4, 4, SurfaceKind::Pbuffer));
     egl.current = Some(id);
+    egl.read = Some(id);
 
     let out = mem.alloc(4, 4).unwrap();
     assert_eq!(
-        egl.color_buffer("GetColorBuffer", &[out], &mut mem)
+        egl.color_buffer("GetColorBuffer", &[out], &mut mem, &display)
             .unwrap(),
         0
     );
     let buffer = mem.read_u32(out).unwrap();
-    for (i, value) in [10u8, 20, 30, 40].iter().enumerate() {
-        mem.write_u8(buffer + i as u32, *value).unwrap();
-    }
+    mem.write_u16(buffer, 0x07e0).unwrap();
 
     egl.method("eglSwapBuffers", 0, &[0, id], &mut mem, &mut display)
         .unwrap();
-    let rgba = &egl.surfaces.get(&id).unwrap().rgba;
-    assert_eq!(&rgba[..4], &[10, 20, 30, 40]);
+    assert_eq!(egl.surfaces.get(&id).unwrap().pixel(0, 3), [0, 255, 0, 255]);
 }
 
 #[test]
@@ -8758,6 +8840,7 @@ fn the_viewport_limit_follows_the_current_surface() {
     egl.surfaces
         .insert(wider, Surface::new(16, 4, SurfaceKind::Pbuffer));
     egl.current = Some(wider);
+    egl.read = Some(wider);
     call(&mut gl, &mut egl, &mut mem, "GetIntegerv", &[0x0D3A, out]);
     assert_eq!(
         (mem.read_u32(out).unwrap(), mem.read_u32(out + 4).unwrap()),
@@ -8767,6 +8850,7 @@ fn the_viewport_limit_follows_the_current_surface() {
     // With no drawable at all the answer falls back to the last viewport, not to a fixed cap.
     gl.viewport = [0, 0, 3, 5];
     egl.current = None;
+    egl.read = None;
     call(&mut gl, &mut egl, &mut mem, "GetIntegerv", &[0x0D3A, out]);
     assert_eq!(
         (mem.read_u32(out).unwrap(), mem.read_u32(out + 4).unwrap()),
@@ -8807,6 +8891,7 @@ fn min_and_max_blending_wait_for_the_extension_to_be_advertised() {
     egl.surfaces
         .insert(id, Surface::new(8, 8, SurfaceKind::Pbuffer));
     egl.current = Some(id);
+    egl.read = Some(id);
     let mut gl = Gles::with_caps(crate::device::GlCaps::w64sa());
     gl.viewport = [0, 0, 8, 8];
 
@@ -8865,6 +8950,7 @@ fn polygon_offset_scales_with_the_depth_slope() {
         egl.surfaces
             .insert(id, Surface::new(8, 8, SurfaceKind::Pbuffer));
         egl.current = Some(id);
+        egl.read = Some(id);
         let mut gl = Gles::new();
         gl.viewport = [0, 0, 8, 8];
         let mut mem = Mem::new();
@@ -9223,6 +9309,7 @@ fn a_profile_without_stencil_ignores_the_stencil_part_of_a_clear() {
         egl.surfaces
             .insert(id, Surface::new(8, 8, SurfaceKind::Pbuffer));
         egl.current = Some(id);
+        egl.read = Some(id);
         let mut gl = Gles::with_caps(caps);
         gl.viewport = [0, 0, 8, 8];
         let mut mem = Mem::new();
@@ -9319,6 +9406,7 @@ fn read_pixels_honours_the_pair_the_profile_names() {
         egl.surfaces
             .insert(id, Surface::new(8, 8, SurfaceKind::Pbuffer));
         egl.current = Some(id);
+        egl.read = Some(id);
         let mut gl = Gles::with_caps(caps);
         gl.viewport = [0, 0, 8, 8];
         let mut mem = Mem::new();
@@ -9363,6 +9451,7 @@ fn read_pixels_honours_the_pair_the_profile_names() {
             egl.surfaces
                 .insert(id, Surface::new(8, 8, SurfaceKind::Pbuffer));
             egl.current = Some(id);
+            egl.read = Some(id);
             let mut gl = Gles::with_caps(crate::device::GlCaps::w64sa());
             let mut mem = Mem::new();
             mem.set_heap(crate::layout::HEAP_BASE, crate::layout::HEAP_LIMIT);
@@ -9684,6 +9773,7 @@ fn a_profile_without_stencil_bits_ignores_the_stencil_test() {
         egl.surfaces
             .insert(id, Surface::new(8, 8, SurfaceKind::Pbuffer));
         egl.current = Some(id);
+        egl.read = Some(id);
         let mut gl = Gles::with_caps(caps);
         gl.viewport = [0, 0, 8, 8];
         let mut mem = Mem::new();
@@ -9747,6 +9837,7 @@ fn stencil_wrap_rolls_over_and_needs_the_extension() {
         surface.stencil.iter_mut().for_each(|v| *v = start);
         egl.surfaces.insert(id, surface);
         egl.current = Some(id);
+        egl.read = Some(id);
         let mut gl = Gles::with_caps(caps);
         gl.viewport = [0, 0, 8, 8];
         let mut mem = Mem::new();
@@ -9815,6 +9906,7 @@ fn a_combine_stage_can_read_another_units_texture() {
     egl.surfaces
         .insert(id, Surface::new(8, 8, SurfaceKind::Pbuffer));
     egl.current = Some(id);
+    egl.read = Some(id);
     let mut gl = Gles::with_caps(crate::device::GlCaps::w64sa());
     gl.viewport = [0, 0, 8, 8];
     let mut mem = Mem::new();
@@ -10337,6 +10429,7 @@ fn stencil_slots_accept_only_the_tables_they_name() {
         surface.stencil.iter_mut().for_each(|v| *v = start);
         egl.surfaces.insert(id, surface);
         egl.current = Some(id);
+        egl.read = Some(id);
         let mut gl = Gles::with_caps(crate::device::GlCaps::all());
         gl.viewport = [0, 0, 8, 8];
         let mut mem = Mem::new();

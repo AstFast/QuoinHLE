@@ -61,7 +61,7 @@ impl Runtime {
     /// of calling through a pointer that was never the app's to make. `Start` hands this same
     /// record to the dispatcher for the thread's first turn, exactly as the delivered
     /// `IThread_Start` calls `IShell::Resume` on it.
-    fn thread_resume_cbk(&mut self, idx: usize) -> Result<u32, Error> {
+    pub(crate) fn thread_resume_cbk(&mut self, idx: usize) -> Result<u32, Error> {
         let known = self.threads[idx].resume_cbk;
         if known != 0 {
             return Ok(known);
@@ -1557,6 +1557,7 @@ impl Runtime {
     }
 
     pub(crate) fn sys_cb_cancel_all(&mut self, owner: u32) -> Result<usize, Error> {
+        self.display_enable_cancel_owner(owner)?;
         let held: Vec<u32> = self
             .system_callbacks
             .iter()
