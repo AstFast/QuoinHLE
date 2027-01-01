@@ -13,6 +13,7 @@
 //! rather than a plausible zero, so a pack that needs one stops where a reader can see it.
 
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use glam::{Mat4, Vec3, Vec4};
 
@@ -27,14 +28,16 @@ mod dispatch;
 mod egl;
 mod enums;
 mod framebuffer;
+mod objects;
+use objects::{ObjectRef, ObjectStore};
 mod pipeline;
 /// The QEGL object family: which face answers which iid.
 pub(crate) mod qegl;
 mod state;
 mod surface;
 mod texture;
-pub use egl::Egl;
 pub use diag::GlDrawLog;
+pub use egl::Egl;
 pub(crate) use egl::PROC_NAMES;
 pub(crate) use enums::*;
 
@@ -84,12 +87,7 @@ impl Surface {
     /// Note that GL wrote the pixel at `x`, `y`, growing the pending rectangle.
     pub(crate) fn note_dirty(&mut self, x: i32, y: i32) {
         self.dirty = Some(match self.dirty {
-            Some([x0, y0, x1, y1]) => [
-                x0.min(x),
-                y0.min(y),
-                x1.max(x + 1),
-                y1.max(y + 1),
-            ],
+            Some([x0, y0, x1, y1]) => [x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1)],
             None => [x, y, x + 1, y + 1],
         });
     }
@@ -118,6 +116,12 @@ fn cube_face(target: u32) -> Option<usize> {
 
 #[derive(Clone)]
 struct Texture {
+    target: u32,
+    crop_rect: [i32; 4],
+    face_sizes: [Option<(u32, u32)>; 6],
+    face_formats: [Option<u32>; 6],
+    cube_level_formats: Vec<[Option<u32>; 6]>,
+    cube_level_sizes: Vec<[Option<(u32, u32)>; 6]>,
     width: u32,
     height: u32,
     rgba: Vec<u8>,
@@ -182,16 +186,18 @@ struct MatrixStack {
     current: Mat4,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Array {
     ptr: u32,
     size: i32,
     ty: u32,
     stride: i32,
+    buffer: Option<BufferRef>,
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone)]
 struct ClientArrays {
+    enabled: [bool; 6],
     vertex: Option<Array>,
     color: Option<Array>,
     normal: Option<Array>,
@@ -261,6 +267,7 @@ pub struct Gles {
     cull_face: u32,
     front_face: u32,
     texture_2d: [bool; 4],
+    texture_cube: [bool; 4],
     alpha_test: bool,
     alpha_func: u32,
     alpha_ref: f32,
@@ -299,7 +306,7 @@ pub struct Gles {
     point_fade_threshold: f32,
     point_distance_attenuation: [f32; 3],
     point_sprite: bool,
-    point_sprite_coord_replace: bool,
+    point_sprite_coord_replace: [bool; 4],
     local_viewer: bool,
     matrix_palette: bool,
     current_palette_matrix: usize,
@@ -326,17 +333,21 @@ pub struct Gles {
     /// Guest addresses of the four `glGetString` answers, filled on first use and handed out
     /// again afterwards: the string is the implementation's storage, not the caller's.
     string_cache: [u32; 4],
-    matrices: [MatrixStack; 3],
+    // Modelview, projection, then one texture stack for each texture unit.
+    matrices: [MatrixStack; 6],
     mode: usize,
     current: Vertex,
     vertices: Vec<Vertex>,
     primitive: u32,
     /// Texture objects are named globally, as in GL; each unit only remembers which name it
     /// has bound. A texture created in one unit is the same object in every other unit.
-    textures: HashMap<u32, Texture>,
+    textures: ObjectStore<Texture>,
     next_texture: u32,
     bound_texture: [u32; 4],
-    bound_target: [u32; 4],
+    bound_cube_texture: [u32; 4],
+    bound_texture_objects: [Option<ObjectRef<Texture>>; 4],
+    bound_cube_objects: [Option<ObjectRef<Texture>>; 4],
+    default_textures: [ObjectRef<Texture>; 2],
     tex_env_mode: [u32; 4],
     tex_env_color: [[f32; 4]; 4],
     combine_rgb: [u32; 4],
@@ -350,14 +361,16 @@ pub struct Gles {
     active_texture: usize,
     client_active_texture: usize,
     client_tex: [Option<Array>; 4],
+    client_tex_enabled: [bool; 4],
     client: ClientArrays,
     /// User clip planes, in eye space, as `IGLES11`'s `ClipPlanef`/`ClipPlanex` leave them.
     clip_planes: [[f32; 4]; 6],
     clip_plane_enabled: [bool; 6],
-    /// Buffer objects: the guest buffer id maps to the guest address `BufferData` copied the
-    /// bytes to, plus its size and usage. `bound_buffer` holds those addresses for the two
-    /// targets, or zero when the client arrays name guest memory directly.
-    buffers: HashMap<u32, Buffer>,
+    /// Names select shared objects; bindings and pointer arrays retain the selected object
+    /// independently of later name deletion or storage replacement.
+    buffers: HashMap<u32, BufferRef>,
+    bound_buffer_data: [Option<BufferRef>; 2],
+    retired_buffers: Arc<Mutex<Vec<BufferRef>>>,
     bound_buffer: [u32; 2],
     bound_buffer_id: [u32; 2],
     ati_mesh: AtiMesh,
@@ -368,10 +381,14 @@ pub struct Gles {
     bound_framebuffer: u32,
     next_framebuffer: u32,
     /// Renderbuffers are depth/stencil storage; the FBO maps its attachments to their ids.
-    renderbuffers: HashMap<u32, Renderbuffer>,
+    renderbuffers: ObjectStore<Renderbuffer>,
     bound_renderbuffer: u32,
+    bound_renderbuffer_object: Option<ObjectRef<Renderbuffer>>,
     next_renderbuffer: u32,
     error: u32,
+    diagnostic_errors: std::collections::VecDeque<String>,
+    diagnostic_draws: u64,
+    diagnostic_uploads: u64,
     /// The `--gl-log` probe for the draw being issued: what it was told, and what it wrote. `None`
     /// unless the flag named it, and taken back by the caller as soon as the draw returns.
     probe: Option<Box<diag::DrawProbe>>,
@@ -382,6 +399,34 @@ struct Buffer {
     addr: u32,
     size: u32,
     usage: u32,
+    initialized: bool,
+}
+
+/// A pointer array retains the object, not its name or its current allocation.
+/// Shared contexts can replace storage or delete a name while another still uses it.
+#[derive(Clone)]
+struct BufferRef {
+    id: u32,
+    data: Arc<Mutex<Buffer>>,
+}
+impl BufferRef {
+    fn new(id: u32) -> Self {
+        Self {
+            id,
+            data: Arc::new(Mutex::new(Buffer {
+                addr: 0,
+                size: 0,
+                usage: 0x88e4,
+                initialized: false,
+            })),
+        }
+    }
+    fn get(&self) -> Buffer {
+        *self.data.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.data, &other.data)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -400,15 +445,18 @@ struct AtiMesh {
 /// The object namespaces shared by contexts in one EGL share group. Bindings and
 /// framebuffers stay per-context; textures and buffers are the objects a share context shares.
 pub(crate) struct SharedGlObjects {
-    textures: HashMap<u32, Texture>,
+    textures: ObjectStore<Texture>,
     next_texture: u32,
-    buffers: HashMap<u32, Buffer>,
+    buffers: HashMap<u32, BufferRef>,
+    retired_buffers: Arc<Mutex<Vec<BufferRef>>>,
     next_buffer: u32,
-    renderbuffers: HashMap<u32, Renderbuffer>,
+    renderbuffers: ObjectStore<Renderbuffer>,
     next_renderbuffer: u32,
 }
 
 struct Framebuffer {
+    texture_objects: [Option<ObjectRef<Texture>>; 3],
+    renderbuffer_objects: [Option<ObjectRef<Renderbuffer>>; 2],
     /// Colour texture id, or zero when this framebuffer has no colour attachment.
     color: u32,
     /// The mip level the colour texture is attached at; zero for the base level.

@@ -19,7 +19,7 @@ exclude = ["third_party/rynarmic", "third_party/smaf"]
 # `cpal`, `winit`, `glutin` and the glyph crates are Apache-2.0 alone, which is
 # compatible with GPL-3.0 and not with GPL-2.0-only.
 [workspace.package]
-version = "0.0.2"
+version = "0.0.3"
 license = "GPL-2.0-or-later"
 
 [dependencies]
@@ -94,6 +94,8 @@ midly = { version = "0.5.3", default-features = false, features = ["std"] }
 # GL convention, so a guest's `LoadMatrixf` bytes go in without a transpose. Pure Rust and outside
 # the guest execution path: it decides what a vertex becomes, never what an instruction does.
 glam = "0.29"
+# Owned guards keep shared GL objects alive independently of their public names.
+parking_lot = { version = "0.12.5", features = ["arc_lock"] }
 
 # Shift-JIS, for the `FD FE`-marked strings the carrier containers carry. Turning one encoding into
 # another is a decoder's job and sits outside the guest execution path; the alternative was a
@@ -114,6 +116,13 @@ symphonia = { version = "0.5.4", default-features = false, features = [
     "wav",
     "isomp4",
 ] }
+
+# MP video demuxing and software codecs share one portable packet/frame API.
+# These MIT crates decode guest media without native libraries or host capture.
+oxideav-core = "0.3.0"
+oxideav-mp4 = "0.1.1"
+oxideav-mpeg4video = "0.1.13"
+oxideav-h263 = "0.0.13"
 
 # Optional second decoder backend. `ffmpeg-next` is the Rust binding formerly known as
 # rust-ffmpeg; it needs system FFmpeg development libraries (libavcodec/libavformat and

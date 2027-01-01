@@ -26,6 +26,12 @@ use crate::abi::generated as g;
 
 const REPLACEMENT: char = '\u{FFFD}';
 
+/// MP Unicode models carry UTF-16 independently of the device's legacy
+/// one-character-per-unit encoding. Keep that boundary here as well.
+pub fn utf16_text(units: &[u16]) -> String {
+    String::from_utf16_lossy(units)
+}
+
 /// `AEEDeviceInfo::wEncoding` as the encoding of an `AECHAR` unit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum TextEncoding {

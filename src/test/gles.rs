@@ -3,6 +3,10 @@ use crate::mem::Mem;
 
 #[path = "gles_abi_regressions.rs"]
 mod abi_regressions;
+#[path = "gles_review.rs"]
+mod review;
+#[path = "gles_completion.rs"]
+mod completion;
 
 fn fixture(w: u32, h: u32) -> (Gles, Egl, u32) {
     let mut egl = Egl::new();
@@ -923,9 +927,8 @@ fn a_lit_triangle_uses_the_material_diffuse_colour() {
     let mut mem = Mem::new();
     gl.lighting = true;
     gl.lights[0].enabled = true;
-    // A directional light pointing down +z, so the eye-space light vector is (0, 0, 1) and a
-    // vertex whose normal is (0, 0, 1) is lit head-on.
-    gl.lights[0].position = [0.0, 0.0, -1.0, 0.0];
+    // A light at positive Z at infinity illuminates a positive-Z normal head-on.
+    gl.lights[0].position = [0.0, 0.0, 1.0, 0.0];
     gl.material.diffuse = [1.0, 0.0, 0.0, 1.0];
     gl.material.ambient = [0.0, 0.0, 0.0, 1.0];
     gl.material.emission = [0.0, 0.0, 0.0, 1.0];
@@ -1858,8 +1861,8 @@ fn the_is_queries_answer_through_a_one_byte_pointer_and_return_zero() {
     );
     assert_eq!(
         mem.read_u8(out).unwrap(),
-        1,
-        "a generated name is a texture"
+        0,
+        "a generated name has not yet established a texture object"
     );
     assert_eq!(after(&mem, out), vec![0xaa, 0xbb, 0xcc]);
     let out = flag(&mut mem);
@@ -2183,6 +2186,7 @@ fn boolean_and_pointer_queries_read_the_state_back() {
         ty: GL_FLOAT,
         stride: 0,
         ptr: 0x1234,
+        buffer: None,
     });
     call(
         &mut gl,
@@ -2253,6 +2257,7 @@ fn point_size_pointer_sets_the_size_per_vertex() {
         "PointSizePointerOES",
         &[GL_FLOAT, 0, sizes],
     );
+    call(&mut gl, &mut egl, &mut mem, "EnableClientState", &[GL_POINT_SIZE_ARRAY_OES]);
     let verts = mem.alloc(8, 4).unwrap();
     mem.write_u32(verts, bits(0.0)).unwrap();
     mem.write_u32(verts + 4, bits(0.0)).unwrap();
@@ -2423,6 +2428,7 @@ fn draw_texture_paints_the_bound_texture_on_screen() {
             px,
         ],
     );
+    call(&mut gl, &mut egl, &mut mem, "Enable", &[GL_TEXTURE_2D]);
     call(
         &mut gl,
         &mut egl,
@@ -4284,7 +4290,7 @@ fn colour_material_replaces_the_diffuse_colour() {
     let mut mem = Mem::new();
     gl.lighting = true;
     gl.lights[0].enabled = true;
-    gl.lights[0].position = [0.0, 0.0, -1.0, 0.0];
+    gl.lights[0].position = [0.0, 0.0, 1.0, 0.0];
     gl.material.diffuse = [0.8, 0.8, 0.8, 1.0];
     gl.material.ambient = [0.0, 0.0, 0.0, 1.0];
     gl.light_model_ambient = [0.0, 0.0, 0.0, 1.0];
@@ -4586,7 +4592,7 @@ fn two_sided_lighting_flips_a_back_facing_normal() {
     let mut mem = Mem::new();
     gl.lighting = true;
     gl.lights[0].enabled = true;
-    gl.lights[0].position = [0.0, 0.0, -1.0, 0.0];
+    gl.lights[0].position = [0.0, 0.0, 1.0, 0.0];
     gl.material.diffuse = [1.0, 1.0, 1.0, 1.0];
     gl.material.ambient = [0.0, 0.0, 0.0, 1.0];
     gl.material.emission = [0.0, 0.0, 0.0, 1.0];
@@ -5290,7 +5296,7 @@ fn point_sprite_replaces_point_colour_with_the_texture() {
     call(&mut gl, &mut egl, &mut mem, "End", &[]);
     let s = egl.surfaces.get(&id).unwrap();
     assert_eq!(s.pixel(4, 4), [255, 0, 0, 255]);
-    assert_eq!(s.pixel(7, 7), [255, 0, 0, 255]);
+    assert_eq!(s.pixel(2, 2), [255, 0, 0, 255]);
 
     call(
         &mut gl,
@@ -5310,7 +5316,7 @@ fn point_sprite_replaces_point_colour_with_the_texture() {
     );
     call(&mut gl, &mut egl, &mut mem, "End", &[]);
     let s = egl.surfaces.get(&id).unwrap();
-    assert_eq!(s.pixel(4, 4), [255, 255, 255, 255]);
+    assert_eq!(s.pixel(4, 4), [255, 0, 0, 255]);
 }
 
 #[test]
@@ -5651,8 +5657,8 @@ fn point_size_parameters_clamp_the_brush() {
     call(&mut gl, &mut egl, &mut mem, "End", &[]);
     let s = egl.surfaces.get(&id).unwrap();
     assert_eq!(s.pixel(4, 4), [255, 255, 255, 255]);
-    assert_eq!(s.pixel(5, 5), [255, 255, 255, 255]);
-    assert_eq!(s.pixel(6, 4), [0, 0, 0, 0]);
+    assert_eq!(s.pixel(3, 3), [255, 255, 255, 255]);
+    assert_eq!(s.pixel(5, 4), [0, 0, 0, 0]);
 
     let out = mem.alloc(4, 4).unwrap();
     call(
@@ -5702,8 +5708,8 @@ fn point_distance_attenuation_shrinks_a_distant_point() {
     );
     call(&mut gl, &mut egl, &mut mem, "End", &[]);
     let s = egl.surfaces.get(&id).unwrap();
-    assert_eq!(s.pixel(6, 4), [255, 255, 255, 255]);
-    assert_eq!(s.pixel(7, 4), [0, 0, 0, 0]);
+    assert_eq!(s.pixel(3, 4), [255, 255, 255, 255]);
+    assert_eq!(s.pixel(6, 4), [0, 0, 0, 0]);
 }
 
 #[test]
@@ -6283,7 +6289,7 @@ fn color_material_face_selects_back_material() {
     let mut mem = Mem::new();
     gl.lighting = true;
     gl.lights[0].enabled = true;
-    gl.lights[0].position = [0.0, 0.0, -1.0, 0.0];
+    gl.lights[0].position = [0.0, 0.0, 1.0, 0.0];
     gl.two_sided = true;
     gl.color_material = true;
     gl.color_material_face = GL_BACK;
@@ -6489,24 +6495,32 @@ fn a_cube_map_is_sampled_from_the_major_axis_face() {
     );
     let pixel = mem.alloc(4, 4).unwrap();
     mem.write_bytes(pixel, &[255, 0, 0, 255]).unwrap();
+    for face in 0..6 {
+        call(
+            &mut gl,
+            &mut egl,
+            &mut mem,
+            "TexImage2D",
+            &[
+                GL_TEXTURE_CUBE_MAP_POSITIVE_X + face,
+                0,
+                GL_RGBA,
+                1,
+                1,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                pixel,
+            ],
+        );
+    }
     call(
         &mut gl,
         &mut egl,
         &mut mem,
-        "TexImage2D",
-        &[
-            GL_TEXTURE_CUBE_MAP_POSITIVE_Z,
-            0,
-            GL_RGBA,
-            1,
-            1,
-            0,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
-            pixel,
-        ],
+        "Enable",
+        &[GL_TEXTURE_CUBE_MAP],
     );
-    call(&mut gl, &mut egl, &mut mem, "Enable", &[GL_TEXTURE_2D]);
     call(&mut gl, &mut egl, &mut mem, "Begin", &[GL_TRIANGLES]);
     for vertex in [
         (-1.0, -1.0),
@@ -6653,24 +6667,32 @@ fn cube_generate_mipmap_builds_all_faces() {
         mem.write_bytes(pixel + i as u32 * 4, &[255, 0, 0, 255])
             .unwrap();
     }
+    for face in 0..6 {
+        call(
+            &mut gl,
+            &mut egl,
+            &mut mem,
+            "TexImage2D",
+            &[
+                GL_TEXTURE_CUBE_MAP_POSITIVE_X + face,
+                0,
+                GL_RGBA,
+                2,
+                2,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                pixel,
+            ],
+        );
+    }
     call(
         &mut gl,
         &mut egl,
         &mut mem,
-        "TexImage2D",
-        &[
-            GL_TEXTURE_CUBE_MAP_POSITIVE_Z,
-            0,
-            GL_RGBA,
-            2,
-            2,
-            0,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
-            pixel,
-        ],
+        "GenerateMipmapOES",
+        &[GL_TEXTURE_CUBE_MAP],
     );
-    call(&mut gl, &mut egl, &mut mem, "GenerateMipmapOES", &[]);
     let t = gl.textures.get(&cube).unwrap();
     assert_eq!(t.cube_levels.len(), 1);
     assert_eq!(t.cube_levels[0].len(), 6);
@@ -6772,7 +6794,7 @@ fn copy_tex_updates_the_requested_cube_face() {
         "CopyTexImage2D",
         &[GL_TEXTURE_CUBE_MAP_POSITIVE_Z, 0, GL_RGBA, 0, 0, 4, 4],
     );
-    let face = &gl.textures.get(&cube).unwrap().faces[4];
+    let face = gl.textures.get(&cube).unwrap().faces[4].clone();
     assert_eq!(&face[0..4], &[255, 0, 0, 255]);
 
     call(
@@ -6790,7 +6812,7 @@ fn copy_tex_updates_the_requested_cube_face() {
         "CopyTexSubImage2D",
         &[GL_TEXTURE_CUBE_MAP_POSITIVE_Z, 0, 0, 0, 0, 0, 1, 1],
     );
-    let face = &gl.textures.get(&cube).unwrap().faces[4];
+    let face = gl.textures.get(&cube).unwrap().faces[4].clone();
     assert_eq!(&face[0..4], &[0, 255, 0, 255]);
 }
 
@@ -7872,6 +7894,7 @@ fn draw_texture_is_not_fogged_at_depth_zero() {
     gl.fog_color = [0.0, 0.0, 1.0, 1.0];
     // DrawTex has no eye-space position; fog factor 1 is the only value that leaves the texel
     // untouched. A factor of 0 would paint the fog colour over the whole rectangle.
+    call(&mut gl, &mut egl, &mut mem, "Enable", &[GL_TEXTURE_2D]);
     call(
         &mut gl,
         &mut egl,
@@ -8255,8 +8278,8 @@ fn specular_highlight_uses_the_half_angle_vector() {
     gl.lighting = true;
     gl.local_viewer = true;
     gl.lights[0].enabled = true;
-    // Directional light travelling along +x: lvec = -position, so position is -x.
-    gl.lights[0].position = [-1.0, 0.0, 0.0, 0.0];
+    // A light at positive X at infinity supplies the eye-space vector (1, 0, 0).
+    gl.lights[0].position = [1.0, 0.0, 0.0, 0.0];
     gl.lights[0].ambient = [0.0; 4];
     gl.lights[0].diffuse = [0.0; 4];
     gl.lights[0].specular = [1.0; 4];
@@ -8285,7 +8308,7 @@ fn two_sided_lighting_selects_material_by_triangle_winding() {
     gl.lights[0].enabled = true;
     // Light comes from behind the supplied normal. A winding-selected back face flips the
     // normal and is lit; the old normal-derived front classification leaves it dark.
-    gl.lights[0].position = [0.0, 0.0, 1.0, 0.0];
+    gl.lights[0].position = [0.0, 0.0, -1.0, 0.0];
     gl.lights[0].ambient = [0.0; 4];
     gl.lights[0].diffuse = [1.0; 4];
     gl.lights[0].specular = [0.0; 4];
@@ -8348,7 +8371,7 @@ fn two_sided_lighting_selects_material_by_triangle_winding() {
     // Control: the same winding is front-facing once GL_FRONT_FACE is GL_CW. Put the light back
     // on that side so the front material is the lit one.
     call(&mut gl, &mut egl, &mut mem, "Clear", &[0x4000]);
-    gl.lights[0].position = [0.0, 0.0, -1.0, 0.0];
+    gl.lights[0].position = [0.0, 0.0, 1.0, 0.0];
     gl.front_face = GL_CW;
     draw(&mut gl, &mut egl, &mut mem);
     assert_eq!(
@@ -8790,13 +8813,19 @@ fn a_cube_face_attachment_reports_the_face_it_was_given() {
     );
 
     let out = mem.alloc(4, 4).unwrap();
-    let attach = |gl: &mut Gles, egl: &mut Egl, mem: &mut Mem, target: u32| {
+    let attach = |gl: &mut Gles, egl: &mut Egl, mem: &mut Mem, target: u32, name: u32| {
         call(
             gl,
             egl,
             mem,
             "FramebufferTexture2DOES",
-            &[GL_FRAMEBUFFER_OES, GL_COLOR_ATTACHMENT0_OES, target, texture, 0],
+            &[
+                GL_FRAMEBUFFER_OES,
+                GL_COLOR_ATTACHMENT0_OES,
+                target,
+                name,
+                0,
+            ],
         );
         call(
             gl,
@@ -8814,11 +8843,44 @@ fn a_cube_face_attachment_reports_the_face_it_was_given() {
     };
 
     assert_eq!(
-        attach(&mut gl, &mut egl, &mut mem, GL_TEXTURE_CUBE_MAP_POSITIVE_X),
+        attach(
+            &mut gl,
+            &mut egl,
+            &mut mem,
+            GL_TEXTURE_CUBE_MAP_POSITIVE_X,
+            texture
+        ),
         GL_TEXTURE_CUBE_MAP_POSITIVE_X
     );
-    // A 2D attachment has no face, so the answer is zero rather than a stale one.
-    assert_eq!(attach(&mut gl, &mut egl, &mut mem, GL_TEXTURE_2D), 0);
+    call(
+        &mut gl,
+        &mut egl,
+        &mut mem,
+        "BindTexture",
+        &[GL_TEXTURE_2D, texture + 1],
+    );
+    call(
+        &mut gl,
+        &mut egl,
+        &mut mem,
+        "TexImage2D",
+        &[
+            GL_TEXTURE_2D,
+            0,
+            GL_RGBA,
+            4,
+            4,
+            0,
+            GL_RGBA,
+            GL_UNSIGNED_BYTE,
+            0,
+        ],
+    );
+    // A separate 2D object has no cube face, so its attachment reports zero.
+    assert_eq!(
+        attach(&mut gl, &mut egl, &mut mem, GL_TEXTURE_2D, texture + 1),
+        0
+    );
 }
 
 #[test]
@@ -9084,7 +9146,10 @@ fn a_cube_map_unit_is_enabled_by_its_own_target_and_advertised() {
             .unwrap(),
         GL_NO_ERROR
     );
-    assert!(gl.texture_2d[0], "the unit is on after its own target enables it");
+    assert!(
+        gl.texture_cube[0],
+        "the unit is on after its own target enables it"
+    );
 
     call(
         &mut gl,
@@ -9093,7 +9158,7 @@ fn a_cube_map_unit_is_enabled_by_its_own_target_and_advertised() {
         "Disable",
         &[GL_TEXTURE_CUBE_MAP],
     );
-    assert!(!gl.texture_2d[0]);
+    assert!(!gl.texture_cube[0]);
 
     // The extension is only worth advertising once that name is accepted, so both live together.
     let at = gl

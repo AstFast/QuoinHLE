@@ -110,6 +110,7 @@ impl Gles {
             cull_face: GL_BACK,
             front_face: GL_CCW,
             texture_2d: [false; 4],
+            texture_cube: [false; 4],
             alpha_test: false,
             alpha_func: GL_ALWAYS,
             alpha_ref: 0.0,
@@ -155,7 +156,7 @@ impl Gles {
             point_fade_threshold: 1.0,
             point_distance_attenuation: [1.0, 0.0, 0.0],
             point_sprite: false,
-            point_sprite_coord_replace: false,
+            point_sprite_coord_replace: [false; 4],
             local_viewer: false,
             matrix_palette: false,
             current_palette_matrix: 0,
@@ -172,7 +173,7 @@ impl Gles {
             unpack_alignment: 4,
             hints: [GL_DONT_CARE; 5],
             string_cache: [0; 4],
-            matrices: [MatrixStack::new(), MatrixStack::new(), MatrixStack::new()],
+            matrices: std::array::from_fn(|_| MatrixStack::new()),
             mode: 0,
             current: Vertex {
                 pos: Vec3::ZERO,
@@ -189,10 +190,21 @@ impl Gles {
             },
             vertices: Vec::new(),
             primitive: 0,
-            textures: HashMap::new(),
+            textures: ObjectStore::new(),
             next_texture: 1,
             bound_texture: [0; 4],
-            bound_target: [GL_TEXTURE_2D; 4],
+            bound_cube_texture: [0; 4],
+            bound_texture_objects: std::array::from_fn(|_| None),
+            bound_cube_objects: std::array::from_fn(|_| None),
+            default_textures: std::array::from_fn(|i| {
+                let mut t = Texture::white();
+                t.target = if i == 0 {
+                    GL_TEXTURE_2D
+                } else {
+                    GL_TEXTURE_CUBE_MAP
+                };
+                ObjectRef::new(t)
+            }),
             tex_env_mode: [GL_MODULATE; 4],
             tex_env_color: [[0.0; 4]; 4],
             combine_rgb: [GL_MODULATE; 4],
@@ -205,11 +217,14 @@ impl Gles {
             alpha_scale: [1.0; 4],
             active_texture: 0,
             client_active_texture: 0,
-            client_tex: [None; 4],
+            client_tex: std::array::from_fn(|_| None),
+            client_tex_enabled: [false; 4],
             client: ClientArrays::default(),
             clip_planes: [[0.0; 4]; 6],
             clip_plane_enabled: [false; 6],
             buffers: HashMap::new(),
+            bound_buffer_data: [None, None],
+            retired_buffers: Arc::new(Mutex::new(Vec::new())),
             bound_buffer: [0; 2],
             bound_buffer_id: [0; 2],
             ati_mesh: AtiMesh::default(),
@@ -217,10 +232,14 @@ impl Gles {
             framebuffers: HashMap::new(),
             bound_framebuffer: 0,
             next_framebuffer: 0x2000,
-            renderbuffers: HashMap::new(),
+            renderbuffers: ObjectStore::new(),
             bound_renderbuffer: 0,
+            bound_renderbuffer_object: None,
             next_renderbuffer: 0x3000,
             error: GL_NO_ERROR,
+            diagnostic_errors: std::collections::VecDeque::new(),
+            diagnostic_draws: 0,
+            diagnostic_uploads: 0,
             probe: None,
         }
     }

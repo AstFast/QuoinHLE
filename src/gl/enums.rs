@@ -69,6 +69,9 @@ pub(crate) const GL_TEXTURE_2D: u32 = 0x0DE1;
 pub(crate) const GL_TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FE;
 pub(crate) const GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT: u32 = 0x84FF;
 pub(crate) const GL_TEXTURE_CUBE_MAP: u32 = 0x8513;
+pub(crate) const GL_TEXTURE_BINDING_CUBE_MAP: u32 = 0x8514;
+pub(crate) const GL_TEXTURE_CROP_RECT_OES: u32 = 0x8B9D;
+pub(crate) const GL_INVALID_FRAMEBUFFER_OPERATION_OES: u32 = 0x0506;
 pub(crate) const GL_TEXTURE_CUBE_MAP_POSITIVE_X: u32 = 0x8515;
 #[cfg(test)]
 pub(crate) const GL_TEXTURE_CUBE_MAP_POSITIVE_Z: u32 = 0x8519;
@@ -315,6 +318,7 @@ pub(crate) const GL_NO_ERROR: u32 = 0;
 pub(crate) const GL_INVALID_ENUM: u32 = 0x0500;
 pub(crate) const GL_INVALID_VALUE: u32 = 0x0501;
 pub(crate) const GL_INVALID_OPERATION: u32 = 0x0502;
+pub(crate) const GL_OUT_OF_MEMORY: u32 = 0x0505;
 pub(crate) const GL_STACK_OVERFLOW: u32 = 0x0503;
 pub(crate) const GL_STACK_UNDERFLOW: u32 = 0x0504;
 pub(crate) const MAX_GENERATED_OBJECTS: u32 = 4096;

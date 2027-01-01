@@ -84,6 +84,7 @@ mod media;
 mod networking;
 mod shell;
 mod services;
+mod mp;
 mod surface;
 pub mod wifi;
 
@@ -1716,7 +1717,7 @@ pub(crate) mod sensor_request {
 /// kind of absence as `ENOTSUP` for SAF. AMR is a published codec this host has no reference vectors
 /// for: a decoder written against the spec would be a decoder nothing could check, which is a
 /// different thing from not having written it. SAF/HVS/PMD are formats whose description this host has
-/// never seen. MPEG4 is a frame pipeline it does not have. And the two MIDI-out classes are in the
+/// never seen. The two MIDI-out classes are in the
 /// headers with no method list at all.
 ///
 /// What makes the list worth writing down is the census behind it: every class here is **declared** by
@@ -1753,11 +1754,6 @@ pub(crate) const UNSERVED_MEDIA: &[(u32, &str, &str)] = &[
         g::AEECLSID_MEDIAPMD,
         "MEDIAPMD",
         "PMD is a video container with no published description and no frame pipeline here",
-    ),
-    (
-        g::AEECLSID_MEDIAMPEG4,
-        "MEDIAMPEG4",
-        "MPEG-4 video: this host has no frame pipeline to hand decoded pictures to",
     ),
     (
         g::AEECLSID_MEDIAMIDIOUTMSG,
@@ -2330,6 +2326,10 @@ pub(crate) const HOST_SERVICES: &[(&str, u32)] = &[
 /// A pack can still take a row away — `RegisterHandler(base, name, 0)` is the header's own update
 /// path, and it removes from this map like anything else filed there.
 pub(crate) const BUILTIN_HANDLERS: &[((u32, &str), u32)] = &[
+    ((g::AEECLSID_MEDIA, "video/mp4"), g::AEECLSID_MEDIAMPEG4),
+    ((g::AEECLSID_MEDIA, "video/mpeg4"), g::AEECLSID_MEDIAMPEG4),
+    ((g::AEECLSID_MEDIA, "video/3gp"), g::AEECLSID_MEDIAMPEG4),
+    ((g::AEECLSID_MEDIA, "video/3gpp"), g::AEECLSID_MEDIAMPEG4),
     ((g::AEECLSID_MEDIA, audio::MIME_MIDI), g::AEECLSID_MEDIAMIDI),
     // The same class under BREW 1.x's spelling of the same type — the header's
     // `MT_MIDI "snd/midi"`, which is the string a module built against that constant asks with.
@@ -5118,6 +5118,12 @@ pub enum HostFn {
     TextModelCancelListener,
     /// The same unregister leg for an `IInterfaceModel`'s listener, against its own map.
     InterfaceModelCancelListener,
+    MpCancelListener,
+    MpWidgetBaseEvent,
+    MpWidgetChanged,
+    MpRedraw,
+    MpFreeBuffer,
+    MpVideoTick,
     /// `CancelRetryCB` (68 bytes): take an `AEECallback` off its session's retry list.
     QosCancelRetry,
     /// `HandleLowRAMEvent` (68 bytes): the low-RAM notice an SSL record arms for
@@ -5380,6 +5386,7 @@ pub struct Runtime {
     pub host_fns: FxHashMap<u32, HostFn>,
     /// The address already minted for each host function, so a block rewritten twice keeps one.
     pub(crate) host_fn_addr: HashMap<HostFn, u32>,
+    mp: mp::State,
     /// The `IDialog*` the shell currently considers active, or 0.
     ///
     /// Firmware `CShell_GetActiveDialog` returns the word at app-context offset `0x10`; that is the
@@ -6781,6 +6788,7 @@ impl Runtime {
             old_spp: HashMap::new(),
             host_fns: FxHashMap::default(),
             host_fn_addr: HashMap::new(),
+            mp: mp::State::default(),
             active_dialog: 0,
             copyright: None,
             applet_layout: AppletLayout::CLASSIC,
@@ -8181,6 +8189,7 @@ impl Runtime {
                 abi::KTF_OEM_IFACE => self.ktf_oem_call(id)?,
                 abi::KTF_FC_IFACE => self.ktf_fc_call(id)?,
                 abi::UNICODESJIS_IFACE => self.unicodesjis_call(id)?,
+                index if abi::mp::owns(index) => self.mp_call(id)?,
                 // The registry and this match are joined by the index, and this is the half the
                 // compiler cannot check against a runtime table. An entry with no arm is a registry
                 // mistake rather than a guest's: name it the way an unknown slot is named, instead
@@ -9462,6 +9471,9 @@ impl Runtime {
                         if cls == AEECLSID_CVECTORMODEL {
                             return self.create_vectormodel(ppv);
                         }
+                        if mp::class_interface(cls).is_some() {
+                            return self.mp_create(cls, ppv);
+                        }
                         // The value model: one datum, one free routine, and the listeners a widget
                         // binds to. See [`Runtime::valuemodel_call`].
                         if cls == AEECLSID_VALUE_MODEL {
@@ -9890,18 +9902,13 @@ impl Runtime {
                 let obj = self
                     .hle
                     .new_object(&mut self.cpu.mem, "IImage", cls, 8, 4, &[])?;
-                // The raster op the header says the decoder chooses on the caller's behalf, seeded
-                // before the applet gets a chance to name its own: "The raster operation is
-                // automatically set when an image is loaded to the most appropriate value for that
-                // image", and the header gives the three cases — COPY for
-                // opaque, TRANSPARENT or BLEND for a transparent image depending on its transparency
-                // type. A pack that never asks (measured: one pack sets only SIZE and OFFSET) is
-                // therefore not left drawing alpha art with a plain copy, and `IPARM_GETROP` reads
-                // back exactly this value.
+                // Seed the resolved generation's loading-time default before the applet can name
+                // its own ROP. Older viewers promise COPY; newer viewers select the operation from
+                // the decoded image's transparency. IPARM_GETROP reports the same choice.
                 self.image_parm.insert(
                     obj,
                     ImageParm {
-                        rop: self.display.default_rop(src),
+                        rop: self.image_default_rop(src),
                         ..Default::default()
                     },
                 );
@@ -11458,6 +11465,15 @@ impl Runtime {
             HostFn::ValueModelCancelListener => self.valuemodel_cancel_listener_stub(),
             HostFn::TextModelCancelListener => self.textmodel_cancel_listener_stub(),
             HostFn::InterfaceModelCancelListener => self.interfacemodel_cancel_listener_stub(),
+            HostFn::MpCancelListener => self.mp_cancel_listener(),
+            HostFn::MpWidgetBaseEvent => self.mp_widget_base_event(),
+            HostFn::MpWidgetChanged => self.mp_widget_changed(),
+            HostFn::MpRedraw => self.mp_redraw(),
+            HostFn::MpVideoTick => self.mp_video_tick(),
+            HostFn::MpFreeBuffer => {
+                self.cpu.mem.free(self.cpu.r[0]);
+                Ok(0)
+            }
             HostFn::QosCancelRetry => self.qos_cancel_retry_stub(),
             HostFn::SslLowRam => self.ssl_low_ram_stub(),
             HostFn::SslSockCloser => self.ssl_sock_closer_stub(),
@@ -12783,7 +12799,9 @@ impl Runtime {
             }
             valuemodel::QUERY_INTERFACE => {
                 let [iid, ppi] = self.args()?;
+                if ppi == 0 { return Ok(g::AEE_EBADPARM); }
                 if iid == AEEIID_IVALUEMODEL || iid == AEEIID_IMODEL || iid == g::AEEIID_IQI {
+                    self.hle.change_refs(&mut self.cpu.mem, this, 1)?;
                     self.cpu.mem.write_u32(ppi, this)?;
                     Ok(g::AEE_SUCCESS)
                 } else {
@@ -12879,6 +12897,10 @@ impl Runtime {
     /// `pCancelData`, and cancelling through a model that no longer exists answers for a record
     /// this host has already forgotten.
     fn textmodel_drop(&mut self, this: u32) {
+        self.mp_drop_rich(this);
+        if let Err(error) = self.mp_forget(this) {
+            self.display.note(format!("text model cleanup: {error}"));
+        }
         if let Some(model) = self.text_models.remove(&this) {
             if model.guest != 0 {
                 self.hle.dealloc(&mut self.cpu.mem, model.guest);
@@ -13010,6 +13032,7 @@ impl Runtime {
         next.extend_from_slice(&incoming);
         next.extend_from_slice(&text[end as usize..]);
         let caret = start + incoming.len() as i32;
+        self.mp_edit_tags(this, start as usize, end as usize, incoming.len());
         if let Some(model) = self.text_models.get_mut(&this) {
             model.text = next;
             model.sel_start = caret;
@@ -13138,7 +13161,12 @@ impl Runtime {
             }
             textmodel::QUERY_INTERFACE => {
                 let [iid, ppi] = self.args()?;
+                if iid == abi::mp::IID_RICH {
+                    return self.mp_rich_view(this, ppi);
+                }
                 if iid == AEEIID_ITEXTMODEL || iid == AEEIID_IMODEL || iid == g::AEEIID_IQI {
+                    if ppi == 0 { return Ok(g::AEE_EBADPARM); }
+                    self.hle.change_refs(&mut self.cpu.mem, this, 1)?;
                     self.cpu.mem.write_u32(ppi, this)?;
                     Ok(g::AEE_SUCCESS)
                 } else {
@@ -13326,7 +13354,9 @@ impl Runtime {
             }
             interfacemodel::QUERY_INTERFACE => {
                 let [iid, ppi] = self.args()?;
+                if ppi == 0 { return Ok(g::AEE_EBADPARM); }
                 if iid == AEEIID_IINTERFACEMODEL || iid == AEEIID_IMODEL || iid == g::AEEIID_IQI {
+                    self.hle.change_refs(&mut self.cpu.mem, this, 1)?;
                     self.cpu.mem.write_u32(ppi, this)?;
                     Ok(g::AEE_SUCCESS)
                 } else {
@@ -14614,6 +14644,7 @@ impl Runtime {
         cls == g::AEECLSID_SHELL
             || cls == g::AEECLSID_DISPLAY
             || HOST_SERVICES.iter().any(|(_, served)| *served == cls)
+            || mp::class_interface(cls).is_some()
             || self.virtual_iface(cls).is_some()
             || self.premium_served()
                 && (cls == crate::auth::AEECLSID_KDDIPREMIUM

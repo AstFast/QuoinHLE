@@ -13,6 +13,22 @@ use std::cell::Cell;
 
 use super::*;
 
+impl Gles {
+    /// Bounded metadata for fault reports. Reading it never consumes the guest's GL error.
+    pub fn diagnostic_state(&self) -> String {
+        let mut report = format!("gl draws={} uploads={} error={:#06x} viewport={:?} textures={} buffers={} framebuffer={} arrayBuffer={} elementBuffer={} textureUnits={:?}\n",
+            self.diagnostic_draws, self.diagnostic_uploads, self.error, self.viewport,
+            self.textures.len(), self.buffers.len(), self.bound_framebuffer,
+            self.bound_buffer_id[0], self.bound_buffer_id[1], self.bound_texture);
+        for error in &self.diagnostic_errors {
+            report.push_str("gl_error ");
+            report.push_str(error);
+            report.push('\n');
+        }
+        report
+    }
+}
+
 /// The first fragment a draw wrote, with the pixel it replaced.
 #[derive(Clone, Copy)]
 pub(crate) struct Frag {
@@ -265,38 +281,47 @@ impl Gles {
             "\n  | col={} raw=({}) carr={} light={} cm={} flat={}",
             colour(self.current.color),
             raw.join(","),
-            if self.client.color.is_some() { "on" } else { "off" },
+            if self.client.enabled[1] { "on" } else { "off" },
             if self.lighting { "on" } else { "off" },
             if self.color_material { "on" } else { "off" },
-            if self.shade_model == GL_FLAT { "on" } else { "off" },
+            if self.shade_model == GL_FLAT {
+                "on"
+            } else {
+                "off"
+            },
         ));
         head.push_str("\n  |");
         for unit in 0..4 {
-            let id = self.bound_texture[unit];
-            let object = self.textures.get(&id);
-            let named = self.texture_2d[unit] || id != 0;
+            let target = self.sampling_target(unit).unwrap_or(GL_TEXTURE_2D);
+            let id = self.texture_name(unit, target);
+            let object = Some(self.api_texture(unit, target));
+            let named = self.sampling_target(unit).is_some() || id != 0;
             if unit > 0 && !named {
                 head.push_str(&format!(" tex{unit}=off |"));
                 continue;
             }
-            let size = match object {
+            let size = match object.as_ref() {
                 Some(t) => format!("{}x{}", t.width, t.height),
                 None => "none".to_string(),
             };
             head.push_str(&format!(
                 " tex{unit}={} id={:#x} {size} img={} min={} mag={} env={} |",
-                if self.texture_2d[unit] { "on" } else { "off" },
+                if self.sampling_target(unit).is_some() {
+                    "on"
+                } else {
+                    "off"
+                },
                 id,
-                match object {
+                match object.as_ref() {
                     Some(t) if t.uploaded => "yes",
                     Some(_) => "NO",
                     None => "none",
                 },
-                match object {
+                match object.as_ref() {
                     Some(t) => filter(t.min),
                     None => "-".to_string(),
                 },
-                match object {
+                match object.as_ref() {
                     Some(t) => filter(t.mag),
                     None => "-".to_string(),
                 },

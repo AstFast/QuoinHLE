@@ -3721,3 +3721,143 @@ fn a_pixel_alias_never_shadows_a_live_bitmap_or_outlives_its_owner() {
         "a zero-sized DIB's px is another object's address, not a pixel base"
     );
 }
+
+#[test]
+fn a_compatible_sprite_canvas_starts_in_its_inherited_key_not_opaque_black() {
+    let mut mem = Mem::new();
+    mem.set_heap(layout::HEAP_BASE, layout::HEAP_LIMIT);
+    let mut hle = Hle::new();
+    let mut d = Display::new(&mut mem, &mut hle, 4, 2, 32).unwrap();
+    for depth in [1, 4, 8, 16, 32] {
+        let parent = d.new_bitmap(&mut mem, &mut hle, 5, 2, depth).unwrap();
+        // A duplicate palette colour must not turn the inherited index into another index.
+        let p = d.bitmap(parent).unwrap();
+        if depth <= 8 {
+            for i in 0..u32::from(p.cnt_rgb) {
+                mem.write_u32(p.rgb + i * 4, 0).unwrap();
+            }
+        }
+        let key = match depth {
+            1 => 1,
+            4 => 3,
+            8 => 19,
+            16 => 0x07e0,
+            _ => 0x123456,
+        };
+        d.transparency(&mut mem, parent, key).unwrap();
+        let canvas = d
+            .create_compatible(&mut mem, &mut hle, parent, 5, 2)
+            .unwrap();
+        let made = d.bitmap(canvas).unwrap();
+        assert_eq!(made.trans, key);
+        for y in 0..2 {
+            for x in 0..5 {
+                assert_eq!(
+                    read_stored(&mem, &made, x, y).unwrap(),
+                    Some(key),
+                    "{depth} bpp blank pixel ({x},{y}) must be a key pixel"
+                );
+            }
+        }
+        // Creating a canvas must neither clear the parent nor change its key.
+        assert_eq!(d.bitmap(parent).unwrap().trans, key);
+        assert_eq!(read_stored(&mem, &p, 0, 0).unwrap(), Some(0));
+    }
+}
+
+#[test]
+fn compatible_sprite_staging_keeps_real_black_and_leaves_only_the_background_keyed() {
+    let mut mem = Mem::new();
+    mem.set_heap(layout::HEAP_BASE, layout::HEAP_LIMIT);
+    let mut hle = Hle::new();
+    let mut d = Display::new(&mut mem, &mut hle, 4, 1, 16).unwrap();
+    let disp = d.create_display(&mut mem, &mut hle).unwrap();
+    let screen = d.device_bitmap();
+    let stage = d
+        .create_compatible(&mut mem, &mut hle, screen, 4, 1)
+        .unwrap();
+    let image = d.new_bitmap(&mut mem, &mut hle, 4, 1, 16).unwrap();
+    let pixels = d.bitmap(image).unwrap();
+    for (x, value) in [0xf81f, 0, 0xf800, 0xf81f].into_iter().enumerate() {
+        mem.write_u16(pixels.at(x as u32, 0), value).unwrap();
+    }
+    d.set_alpha(image, AlphaMap::new(vec![0, 255, 255, 0], 4))
+        .unwrap();
+    d.set_destination(&mut mem, &mut hle, disp, stage).unwrap();
+    d.bit_blt(
+        &mut mem,
+        disp,
+        0,
+        0,
+        4,
+        1,
+        image,
+        0,
+        0,
+        g::AEE_RO_TRANSPARENT,
+    )
+    .unwrap();
+    let staged = d.bitmap(stage).unwrap();
+    let raw: Vec<u32> = (0..4)
+        .map(|x| mem.read_u16(staged.at(x, 0)).unwrap())
+        .collect();
+    assert_eq!(raw, [staged.trans, 0, 0xf800, staged.trans], "a guest that builds its own sprite from raw pixels must see the transparency key around the art");
+    d.set_destination(&mut mem, &mut hle, disp, screen).unwrap();
+    for x in 0..4 {
+        mem.write_u16(d.device.at(x, 0), 0x001f).unwrap();
+    }
+    d.bit_blt(
+        &mut mem,
+        disp,
+        0,
+        0,
+        4,
+        1,
+        stage,
+        0,
+        0,
+        g::AEE_RO_TRANSPARENT,
+    )
+    .unwrap();
+    let out: Vec<u32> = (0..4)
+        .map(|x| mem.read_u16(d.device.at(x, 0)).unwrap())
+        .collect();
+    assert_eq!(
+        out,
+        [0x001f, 0, 0xf800, 0x001f],
+        "black sprite pixels survive and the background shows through"
+    );
+}
+
+#[test]
+fn compatible_sprite_canvases_keep_zero_keys_and_report_unrepresentable_keys() {
+    let mut mem = Mem::new();
+    mem.set_heap(layout::HEAP_BASE, layout::HEAP_LIMIT);
+    let mut hle = Hle::new();
+    let mut d = Display::new(&mut mem, &mut hle, 4, 1, 16).unwrap();
+    let parent = d.new_bitmap(&mut mem, &mut hle, 3, 1, 8).unwrap();
+    for key in [0, 0x100] {
+        d.transparency(&mut mem, parent, key).unwrap();
+        let canvas = d
+            .create_compatible(&mut mem, &mut hle, parent, 3, 1)
+            .unwrap();
+        let made = d.bitmap(canvas).unwrap();
+        assert_eq!(
+            made.trans, key,
+            "an invalid key is still inherited, never rewritten"
+        );
+        for x in 0..3 {
+            assert_eq!(read_stored(&mem, &made, x, 0).unwrap(), Some(0));
+        }
+        for (w, h) in [(0, 0), (0, 2), (2, 0)] {
+            let empty = d
+                .create_compatible(&mut mem, &mut hle, parent, w, h)
+                .unwrap();
+            assert_eq!(d.bitmap(empty).unwrap().trans, key);
+        }
+    }
+    assert!(d
+        .quiet
+        .iter()
+        .any(|n| n.contains("no representable transparency key")));
+}

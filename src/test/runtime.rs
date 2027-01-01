@@ -12,6 +12,9 @@ mod abi_regressions;
 #[path = "runtime_services.rs"]
 mod service_tests;
 
+#[path = "runtime_mp.rs"]
+mod mp_tests;
+
 #[test]
 fn wsprintf_joins_wide_arguments_in_a_byte_sized_buffer_without_breaking_the_heap() {
     let mut rt = Runtime::new();
@@ -25126,12 +25129,9 @@ fn the_host_ships_only_the_handlers_it_can_stand_behind() {
     // a registry entry naming a refused class is a caller that asks, gets a class id, creates it,
     // and takes the `ECLASSNOTSUPPORT` in a place it never expected one.
     for &((base, mime), cls) in BUILTIN_HANDLERS {
-        assert!(
-            HOST_SERVICES
-                .iter()
-                .any(|(_, served)| *served == cls),
-            "the handler for {base:#010x}/{mime:?} names {cls:#010x}, which this host does not serve"
-        );
+        let object = service(&mut rt, cls);
+        assert!(rt.hle.object(object).is_some(),
+            "the handler for {base:#010x}/{mime:?} names {cls:#010x}, which this host does not serve");
     }
 
     // A pack may still take the row away, the same call that deletes anything else in the table.
@@ -28753,7 +28753,7 @@ fn open_shipped_file(rt: &mut Runtime, name: &str) -> (u32, u32) {
 /// `SetParm` calls are `IPARM_SIZE` or `IPARM_OFFSET`. Its background entry is
 /// white, so a host that reads no `tRNS` paints a white box behind every sprite.
 #[test]
-fn a_see_through_pixel_of_a_loaded_picture_leaves_the_screen_as_it_was() {
+fn a_loaded_picture_uses_default_transparency_but_honors_a_copy_override() {
     use crate::display::pack565;
     fn tile() -> Vec<u8> {
         let mut out = Vec::new();
@@ -28798,10 +28798,9 @@ fn a_see_through_pixel_of_a_loaded_picture_leaves_the_screen_as_it_was() {
     let d = rt.display.device;
     let draw = abi::method_of("IImage", "Draw").unwrap();
     let setparm = abi::method_of("IImage", "SetParm").unwrap();
-    // Drawn twice: once under the op the decoder chose, once after the pack overrode it with a plain
-    // COPY. The file's own coverage is not something an op switches off, and a pack that asks for
-    // COPY is not asking to paint the background.
-    for rop in [None, Some(g::AEE_RO_COPY)] {
+    // The modern viewer selects transparency by default. COPY explicitly requests SRC, so even
+    // a transparent entry copies its stored white; TRANSPARENT restores coverage-based drawing.
+    for rop in [None, Some(g::AEE_RO_COPY), Some(g::AEE_RO_TRANSPARENT)] {
         for i in 0..2u32 {
             rt.cpu
                 .mem
@@ -28814,8 +28813,8 @@ fn a_see_through_pixel_of_a_loaded_picture_leaves_the_screen_as_it_was() {
         call_many(&mut rt, draw, image, &[0, 0]).unwrap();
         assert_eq!(
             device_pixel(&rt, 0, 0),
-            pack565(0, 255, 0),
-            "the see-through pixel left the screen alone (rop {:?})",
+            if rop == Some(g::AEE_RO_COPY) { pack565(255, 255, 255) } else { pack565(0, 255, 0) },
+            "the selected op decides whether the stored background copies (rop {:?})",
             rop
         );
         assert_eq!(
@@ -50358,4 +50357,107 @@ fn an_unserved_media_class_is_refused_with_its_reason() {
         0,
         "a served class still hands back an object"
     );
+}
+
+
+#[test]
+fn image_sdk_generation_selects_default_rop_and_preserves_explicit_override() {
+    use crate::display::pack565;
+    use crate::spec::SpecId;
+    let mut encoded = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut encoded, 3, 1);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&[255, 0, 255, 0, 0, 0, 0, 255, 255, 0, 0, 128])
+            .unwrap();
+    }
+    for generation in [
+        SpecId::Classic1_1,
+        SpecId::Classic1_2,
+        SpecId::Classic2_0,
+        SpecId::Classic3_1,
+        SpecId::Classic4_0,
+        SpecId::Mp7_12,
+    ] {
+        let modern = matches!(generation, SpecId::Classic4_0 | SpecId::Mp7_12);
+        let mut rt = Runtime::new();
+        rt.device.service_spec = generation;
+        new_display(&mut rt);
+        let bytes = rt.cpu.mem.alloc(encoded.len() as u32, 1).unwrap();
+        rt.cpu.mem.write_bytes(bytes, &encoded).unwrap();
+        let stream = new_service(&mut rt, g::AEECLSID_MEMASTREAM);
+        call_many(
+            &mut rt,
+            abi::method_of("IMemAStream", "Set").unwrap(),
+            stream,
+            &[bytes, encoded.len() as u32, 0, 0],
+        )
+        .unwrap();
+        let image = new_service(&mut rt, g::AEECLSID_PNG);
+        call_many(
+            &mut rt,
+            abi::method_of("IImage", "SetStream").unwrap(),
+            image,
+            &[stream],
+        )
+        .unwrap();
+        let get = rt.cpu.mem.alloc_zeroed(8).unwrap();
+        let set_parm = abi::method_of("IImage", "SetParm").unwrap();
+        call_many(&mut rt, set_parm, image, &[g::IPARM_GETROP, get, get + 4]).unwrap();
+        assert_eq!(
+            rt.cpu.mem.read_u32(get).unwrap(),
+            if modern {
+                g::AEE_RO_BLEND
+            } else {
+                g::AEE_RO_COPY
+            },
+            "{generation:?} default"
+        );
+        assert_eq!(rt.cpu.mem.read_u32(get + 4).unwrap(), g::AEE_SUCCESS);
+        for (override_rop, alpha_expected) in [
+            (None, modern),
+            (Some(g::AEE_RO_COPY), false),
+            (Some(g::AEE_RO_TRANSPARENT), true),
+        ] {
+            if let Some(rop) = override_rop {
+                call_many(&mut rt, set_parm, image, &[g::IPARM_ROP, rop, 0]).unwrap();
+            }
+            for x in 0..3 {
+                rt.cpu
+                    .mem
+                    .write_u16(rt.display.device.px + x * 2, u32::from(pack565(0, 255, 0)))
+                    .unwrap();
+            }
+            call_many(
+                &mut rt,
+                abi::method_of("IImage", "Draw").unwrap(),
+                image,
+                &[0, 0],
+            )
+            .unwrap();
+            assert_eq!(
+                device_pixel(&rt, 0, 0),
+                if alpha_expected {
+                    pack565(0, 255, 0)
+                } else {
+                    pack565(255, 0, 255)
+                },
+                "{generation:?} {override_rop:?} transparent pixel"
+            );
+            assert_eq!(device_pixel(&rt, 1, 0), 0, "opaque black survives");
+            assert_eq!(
+                device_pixel(&rt, 2, 0),
+                if alpha_expected {
+                    pack565(128, 127, 0)
+                } else {
+                    pack565(255, 0, 0)
+                },
+                "{generation:?} {override_rop:?} partial alpha"
+            );
+        }
+    }
 }

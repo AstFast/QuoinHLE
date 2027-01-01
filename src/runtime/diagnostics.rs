@@ -48,9 +48,27 @@ impl Runtime {
     /// Keep the normal error first so existing error classifiers keep working.
     pub fn error_with_diagnostics(&self, error: &str) -> String {
         match self.debug_report() {
-            Some(report) => format!("{error}\n\n{report}"),
-            None => error.to_owned(),
+            Some(report) => format!("{error}\n\n{report}\n{}", self.gl.diagnostic_state()),
+            None => format!("{error}\n\n{}", self.fault_context_report()),
         }
+    }
+
+    /// Release builds also need enough context to distinguish a GL refusal, an
+    /// exhausted heap and a guest fault after an error-cleanup path.
+    pub fn fault_context_report(&self) -> String {
+        use std::fmt::Write;
+        let mut report = String::from("QuoinHLE diagnostics v1\n");
+        let (pc, regs, cpsr) = self.crash.as_ref().map(|c|(c.pc, &c.regs, c.cpsr)).unwrap_or((self.cpu.pc, &self.cpu.r, self.cpu.cpsr));
+        let _ = writeln!(report, "backend={} clock_ms={} steps={} pc={pc:#010x} cpsr={cpsr:#010x} registers={regs:08x?}", self.cpu.backend_name(), self.clock_ms, self.cpu.steps);
+        let (capacity, available, largest) = self.cpu.mem.heap_ram_stats();
+        let _ = writeln!(report, "heap capacity={capacity} available={available} largest={largest} failures={} max_refused={} audit={:?}", self.cpu.mem.alloc_fails, self.cpu.mem.alloc_fail_max, self.cpu.mem.heap_audit());
+        report.push_str(&self.gl.diagnostic_state());
+        let calls = self.hle.calls();
+        let _ = writeln!(report, "recent_hle={} retained={}", calls.len().min(64), calls.len());
+        for call in calls.iter().rev().take(64).rev() {
+            let _ = writeln!(report, "{} this={:#010x} args={:08x?} retval={:#010x} steps={}", call.label, call.this, call.args.as_slice(), call.retval, call.steps);
+        }
+        report
     }
 
     /// A bounded debug report, assembled only when a host asks for a fault report.
@@ -417,10 +435,9 @@ mod tests {
         let rt = Runtime::new();
         assert_eq!(rt.debug_report().is_some(), cfg!(debug_assertions));
         if !cfg!(debug_assertions) {
-            assert_eq!(
-                rt.error_with_diagnostics("original error"),
-                "original error"
-            );
+            let report = rt.error_with_diagnostics("original error");
+            assert!(report.starts_with("original error\n"));
+            assert!(report.contains("heap capacity=") && report.contains("gl draws="));
         }
     }
 

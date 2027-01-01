@@ -10,6 +10,9 @@ use super::*;
 /// reader means the two queries cannot contradict each other about the host's own state.
 /// `None` is "not an enum this host models"; the caller decides what that means for its API.
 fn enabled_state(gl: &Gles, cap: u32) -> Option<bool> {
+    if let Some(enabled) = gl.client_array_enabled(cap) {
+        return Some(enabled);
+    }
     Some(match cap {
         GL_DEPTH_TEST => gl.depth_test,
         GL_BLEND => gl.blend,
@@ -21,6 +24,7 @@ fn enabled_state(gl: &Gles, cap: u32) -> Option<bool> {
         GL_CULL_FACE => gl.cull,
         GL_SCISSOR_TEST => gl.scissor_test,
         GL_TEXTURE_2D => gl.texture_2d[gl.active_texture],
+        GL_TEXTURE_CUBE_MAP => gl.texture_cube[gl.active_texture],
         GL_ALPHA_TEST => gl.alpha_test,
         GL_SAMPLE_COVERAGE => gl.sample_coverage,
         GL_SAMPLE_COVERAGE_INVERT => gl.sample_coverage_invert,
@@ -65,6 +69,7 @@ fn is_switchable_cap(cap: u32) -> bool {
             | GL_CULL_FACE
             | GL_SCISSOR_TEST
             | GL_TEXTURE_2D
+            | GL_TEXTURE_CUBE_MAP
             | GL_ALPHA_TEST
             | GL_LIGHTING
             | GL_NORMALIZE
@@ -89,17 +94,41 @@ impl Gles {
         mem: &mut Mem,
         egl: &mut Egl,
     ) -> HResult<u32> {
+        self.collect_buffers(mem);
         let draw = name == "Clear" || name == "End" || name.starts_with("Draw");
+        if draw {
+            self.diagnostic_draws = self.diagnostic_draws.saturating_add(1);
+        }
+        if name.contains("TexImage") || name.contains("TexSubImage") || name == "BufferData" {
+            self.diagnostic_uploads = self.diagnostic_uploads.saturating_add(1);
+        }
         let access = draw || name == "ReadPixels" || name.starts_with("CopyTex");
         let surface = if access && self.bound_framebuffer == 0 {
-            if draw { egl.current } else { egl.read }
+            if draw {
+                egl.current
+            } else {
+                egl.read
+            }
         } else {
             None
         };
         if let Some(surface) = surface {
             egl.read_native_buffer(surface, mem)?;
         }
+        let previous_error = self.error;
         let result = self.method_inner(iface, name, args, mem, egl);
+        if result.is_err() || previous_error == GL_NO_ERROR && self.error != GL_NO_ERROR {
+            self.diagnostic_errors.push_back(format!(
+                "{iface}::{name} error={:#06x} args={:08x?} failure={:?}",
+                self.error,
+                &args[..args.len().min(8)],
+                result.as_ref().err()
+            ));
+            if self.diagnostic_errors.len() > 8 {
+                self.diagnostic_errors.pop_front();
+            }
+        }
+        self.collect_buffers(mem);
         if result.is_ok() && draw {
             if let Some(surface) = surface {
                 egl.write_native_buffer(surface, mem)?;
@@ -119,6 +148,22 @@ impl Gles {
         let a = |n: usize| args.get(n).copied().unwrap_or(0);
         let f = |n: usize| f32::from_bits(a(n));
         let fx = |n: usize| (a(n) as i32) as f32 / 65536.0;
+        if (name == "ReadPixels" || name.starts_with("CopyTex"))
+            && self.framebuffer_status(self.bound_framebuffer) != GL_FRAMEBUFFER_COMPLETE_OES
+        {
+            self.set_error(GL_INVALID_FRAMEBUFFER_OPERATION_OES);
+            return Ok(0);
+        }
+        if matches!(
+            name,
+            "TexImage2D" | "TexSubImage2D" | "CompressedTexImage2D" | "CompressedTexSubImage2D"
+        ) && a(0) != GL_TEXTURE_2D
+            && cube_face(a(0)).is_none()
+        {
+            self.set_error(GL_INVALID_ENUM);
+            return Ok(0);
+        }
+        let matrix_index = self.matrix_index();
         // The Imageon face spells the same entry points with QUALCOMM/EXT suffixes.
         let name = match name {
             "BlendEquationSeparateEXT" => "BlendEquationSeparate",
@@ -141,6 +186,72 @@ impl Gles {
             "IsBufferQUALCOMM" => "IsBuffer",
             _ => name,
         };
+        if matches!(
+            name,
+            "TexParameterf"
+                | "TexParameterx"
+                | "TexParameteri"
+                | "TexParameterfv"
+                | "TexParameterxv"
+                | "TexParameteriv"
+                | "GetTexParameterfv"
+                | "GetTexParameteriv"
+                | "GetTexParameterxv"
+                | "GenerateMipmapOES"
+        ) {
+            let target = args.first().copied().unwrap_or(0);
+            if !matches!(target, GL_TEXTURE_2D | GL_TEXTURE_CUBE_MAP) {
+                self.set_error(GL_INVALID_ENUM);
+                return Ok(0);
+            }
+            if args.get(1) == Some(&GL_TEXTURE_CROP_RECT_OES) {
+                if target != GL_TEXTURE_2D {
+                    self.set_error(GL_INVALID_ENUM);
+                    return Ok(0);
+                }
+                let ptr = args.get(2).copied().unwrap_or(0);
+                let get = name.starts_with("Get");
+                if !name.ends_with('v') {
+                    self.set_error(GL_INVALID_ENUM);
+                    return Ok(0);
+                }
+                if ptr == 0 {
+                    return Ok(0);
+                }
+                let mut values = [0i32; 4];
+                let t = self.api_texture(self.active_texture, target);
+                for i in 0..4 {
+                    let at = ptr.saturating_add(i as u32 * 4);
+                    if get {
+                        let v = t.crop_rect[i];
+                        mem.write_u32(
+                            at,
+                            if name == "GetTexParameterfv" {
+                                (v as f32).to_bits()
+                            } else if name == "GetTexParameterxv" {
+                                v.saturating_mul(65536) as u32
+                            } else {
+                                v as u32
+                            },
+                        )?;
+                    } else {
+                        let raw = mem.read_u32(at)?;
+                        values[i] = if name == "TexParameterfv" {
+                            f32::from_bits(raw).round() as i32
+                        } else if name == "TexParameterxv" {
+                            ((raw as i32) as f64 / 65536.0).round() as i32
+                        } else {
+                            raw as i32
+                        };
+                    }
+                }
+                drop(t);
+                if !get {
+                    self.api_texture(self.active_texture, target).crop_rect = values;
+                }
+                return Ok(0);
+            }
+        }
         match name {
             // ---- state ----
             // The fixed-point pipeline stores colours clamped to [0, 1]; a clear colour is the
@@ -258,8 +369,7 @@ impl Gles {
             }
             "BlendFunc" => {
                 let (src, dst) = (a(0), a(1));
-                if !is_blend_factor(src) || !is_blend_factor(dst) || dst == GL_SRC_ALPHA_SATURATE
-                {
+                if !is_blend_factor(src) || !is_blend_factor(dst) || dst == GL_SRC_ALPHA_SATURATE {
                     self.set_error(GL_INVALID_ENUM);
                     return Ok(0);
                 }
@@ -343,11 +453,8 @@ impl Gles {
                     self.set_error(GL_INVALID_VALUE);
                     return Ok(0);
                 }
-                self.line_width = clamp_to_size_range(
-                    width,
-                    self.caps.line_width_min,
-                    self.caps.line_width_max,
-                );
+                self.line_width =
+                    clamp_to_size_range(width, self.caps.line_width_min, self.caps.line_width_max);
                 Ok(0)
             }
             "PointSize" | "PointSizex" => {
@@ -356,11 +463,8 @@ impl Gles {
                     self.set_error(GL_INVALID_VALUE);
                     return Ok(0);
                 }
-                self.point_size = clamp_to_size_range(
-                    size,
-                    self.caps.point_size_min,
-                    self.caps.point_size_max,
-                );
+                self.point_size =
+                    clamp_to_size_range(size, self.caps.point_size_min, self.caps.point_size_max);
                 Ok(0)
             }
             "PolygonOffset" | "PolygonOffsetx" => {
@@ -443,11 +547,8 @@ impl Gles {
                     GL_SAMPLE_COVERAGE => self.sample_coverage = on,
                     GL_CULL_FACE => self.cull = on,
                     GL_SCISSOR_TEST => self.scissor_test = on,
-                    // A cube map unit is switched on by its own target name. The lookup itself is
-                    // chosen from what is bound, so both names drive the same per-unit switch.
-                    GL_TEXTURE_2D | GL_TEXTURE_CUBE_MAP => {
-                        self.texture_2d[self.active_texture] = on
-                    }
+                    GL_TEXTURE_2D => self.texture_2d[self.active_texture] = on,
+                    GL_TEXTURE_CUBE_MAP => self.texture_cube[self.active_texture] = on,
                     GL_ALPHA_TEST => self.alpha_test = on,
                     GL_LIGHTING => self.lighting = on,
                     GL_NORMALIZE => self.normalize = on,
@@ -476,8 +577,10 @@ impl Gles {
                         self.tex_gen_enabled[(x - GL_TEXTURE_GEN_S) as usize] = on;
                     }
                     GL_VERTEX_ARRAY | GL_COLOR_ARRAY | GL_NORMAL_ARRAY | GL_TEXTURE_COORD_ARRAY => {
-                        if !on {
-                            self.clear_client(a(0));
+                        if iface == "IGL" {
+                            self.set_client_enabled(a(0), on);
+                        } else {
+                            self.set_error(GL_INVALID_ENUM);
                         }
                     }
                     _ => self.set_error(GL_INVALID_ENUM),
@@ -499,9 +602,7 @@ impl Gles {
                     self.set_error(GL_INVALID_ENUM);
                     return Ok(0);
                 }
-                if name == "DisableClientState" {
-                    self.clear_client(cap);
-                }
+                self.set_client_enabled(cap, name == "EnableClientState");
                 Ok(0)
             }
             "VertexPointer" | "ColorPointer" | "NormalPointer" | "TexCoordPointer" => {
@@ -528,6 +629,7 @@ impl Gles {
                     size,
                     ty,
                     stride,
+                    buffer: self.bound_buffer_data[0].clone(),
                 };
                 match name {
                     "VertexPointer" => self.client.vertex = Some(arr),
@@ -606,10 +708,18 @@ impl Gles {
                     }
                     return Ok(0);
                 }
+                if name == "GetIntegerv" {
+                    if let Some(values) = self.integer_state(pname) {
+                        for (i, value) in values.iter().enumerate() {
+                            mem.write_u32(dst + i as u32 * 4, *value)?;
+                        }
+                        return Ok(0);
+                    }
+                }
                 let matrix = match pname {
                     GL_MODELVIEW_MATRIX => Some(self.matrices[0].current),
                     GL_PROJECTION_MATRIX => Some(self.matrices[1].current),
-                    GL_TEXTURE_MATRIX => Some(self.matrices[2].current),
+                    GL_TEXTURE_MATRIX => Some(self.matrices[2 + self.active_texture].current),
                     _ => None,
                 };
                 if let Some(m) = matrix {
@@ -673,6 +783,12 @@ impl Gles {
                         self.current.normal.x,
                         self.current.normal.y,
                         self.current.normal.z,
+                        0.0,
+                    ],
+                    GL_TEXTURE_BINDING_CUBE_MAP => [
+                        self.bound_cube_texture[self.active_texture] as f32,
+                        0.0,
+                        0.0,
                         0.0,
                     ],
                     GL_TEXTURE_BINDING_2D => [
@@ -772,29 +888,114 @@ impl Gles {
                         [self.current_palette_matrix as f32, 0.0, 0.0, 0.0]
                     }
                     // GL_OES_matrix_palette state: the current weight and the bound weight
-                    // array's size/type/stride. No weight buffer is bound by this pipeline, so
-                    // the two buffer-binding enums answer zero.
+                    // array's size/type/stride and the object captured with its pointer.
                     0x8846 => [self.current.weights[0], 0.0, 0.0, 0.0], // GL_CURRENT_WEIGHT_OES
                     0x8847 | 0x86AB => [
-                        self.client.weight.map(|a| a.size as f32).unwrap_or(0.0),
+                        self.client
+                            .weight
+                            .as_ref()
+                            .map(|a| a.size as f32)
+                            .unwrap_or(0.0),
                         0.0,
                         0.0,
                         0.0,
                     ], // GL_WEIGHT_ARRAY_SIZE_OES
                     0x8848 | 0x86A9 => [
-                        self.client.weight.map(|a| a.ty as f32).unwrap_or(0.0),
+                        self.client
+                            .weight
+                            .as_ref()
+                            .map(|a| a.ty as f32)
+                            .unwrap_or(0.0),
                         0.0,
                         0.0,
                         0.0,
                     ], // GL_WEIGHT_ARRAY_TYPE_OES
                     0x86AA => [
-                        self.client.weight.map(|a| a.stride as f32).unwrap_or(0.0),
+                        self.client
+                            .weight
+                            .as_ref()
+                            .map(|a| a.stride as f32)
+                            .unwrap_or(0.0),
                         0.0,
                         0.0,
                         0.0,
                     ], // GL_WEIGHT_ARRAY_STRIDE_OES
-                    0x889E => [0.0, 0.0, 0.0, 0.0], // GL_WEIGHT_ARRAY_BUFFER_BINDING_OES
-                    0x8B9E => [0.0, 0.0, 0.0, 0.0], // GL_MATRIX_INDEX_ARRAY_BUFFER_BINDING_OES
+                    0x8896 => [
+                        self.client
+                            .vertex
+                            .as_ref()
+                            .and_then(|a| a.buffer.as_ref())
+                            .map(|b| b.id)
+                            .unwrap_or(0) as f32,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ],
+                    0x8897 => [
+                        self.client
+                            .normal
+                            .as_ref()
+                            .and_then(|a| a.buffer.as_ref())
+                            .map(|b| b.id)
+                            .unwrap_or(0) as f32,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ],
+                    0x8898 => [
+                        self.client
+                            .color
+                            .as_ref()
+                            .and_then(|a| a.buffer.as_ref())
+                            .map(|b| b.id)
+                            .unwrap_or(0) as f32,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ],
+                    0x889A => [
+                        self.client_tex[self.client_active_texture]
+                            .as_ref()
+                            .and_then(|a| a.buffer.as_ref())
+                            .map(|b| b.id)
+                            .unwrap_or(0) as f32,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ],
+                    0x8B9F => [
+                        self.client
+                            .point_size
+                            .as_ref()
+                            .and_then(|a| a.buffer.as_ref())
+                            .map(|b| b.id)
+                            .unwrap_or(0) as f32,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ],
+                    0x889E => [
+                        self.client
+                            .weight
+                            .as_ref()
+                            .and_then(|a| a.buffer.as_ref())
+                            .map(|b| b.id)
+                            .unwrap_or(0) as f32,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ],
+                    0x8B9E => [
+                        self.client
+                            .matrix_index
+                            .as_ref()
+                            .and_then(|a| a.buffer.as_ref())
+                            .map(|b| b.id)
+                            .unwrap_or(0) as f32,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ],
                     // Pixel-format queries. Q3D answers these from the display object it was
                     // handed: the 16bpp path is 5/6/5/0 with a 16-bit depth buffer.
                     0x0D50 => [self.caps.subpixel_bits as f32, 0.0, 0.0, 0.0], // GL_SUBPIXEL_BITS
@@ -836,7 +1037,11 @@ impl Gles {
                 if dst != 0 {
                     // Three fixed-point 4x4 matrices back to back, then a bitmask of which ones
                     // were written: GL_MODELVIEW | GL_PROJECTION | GL_TEXTURE.
-                    for (i, stack) in self.matrices.iter().enumerate() {
+                    for (i, stack) in [0, 1, 2 + self.active_texture]
+                        .into_iter()
+                        .map(|i| &self.matrices[i])
+                        .enumerate()
+                    {
                         for (j, v) in stack.current.to_cols_array().iter().enumerate() {
                             let fixed = (v * 65536.0) as i32;
                             mem.write_u32(dst + ((i * 16 + j) as u32) * 4, fixed as u32)?;
@@ -847,7 +1052,11 @@ impl Gles {
             }
             "QueryMatrixxOES" => {
                 let (fixed, exponents, out) = (a(0), a(1), a(2));
-                for (i, stack) in self.matrices.iter().enumerate() {
+                for (i, stack) in [0, 1, 2 + self.active_texture]
+                    .into_iter()
+                    .map(|i| &self.matrices[i])
+                    .enumerate()
+                {
                     for (j, v) in stack.current.to_cols_array().iter().enumerate() {
                         let at = ((i * 16 + j) as u32) * 4;
                         if fixed != 0 {
@@ -884,12 +1093,19 @@ impl Gles {
                     return Ok(0);
                 }
                 let ptr = match pname {
-                    GL_VERTEX_ARRAY_POINTER => self.client.vertex.map(|a| a.ptr),
-                    GL_COLOR_ARRAY_POINTER => self.client.color.map(|a| a.ptr),
-                    GL_NORMAL_ARRAY_POINTER => self.client.normal.map(|a| a.ptr),
-                    GL_TEXTURE_COORD_ARRAY_POINTER => self.client_tex[0].map(|a| a.ptr),
-                    GL_POINT_SIZE_ARRAY_POINTER_OES => self.client.point_size.map(|a| a.ptr),
-                    _ => None,
+                    GL_VERTEX_ARRAY_POINTER => self.client.vertex.as_ref().map(|a| a.ptr),
+                    GL_COLOR_ARRAY_POINTER => self.client.color.as_ref().map(|a| a.ptr),
+                    GL_NORMAL_ARRAY_POINTER => self.client.normal.as_ref().map(|a| a.ptr),
+                    GL_TEXTURE_COORD_ARRAY_POINTER => self.client_tex[self.client_active_texture]
+                        .as_ref()
+                        .map(|a| a.ptr),
+                    GL_POINT_SIZE_ARRAY_POINTER_OES => {
+                        self.client.point_size.as_ref().map(|a| a.ptr)
+                    }
+                    _ => {
+                        self.set_error(GL_INVALID_ENUM);
+                        return Ok(0);
+                    }
                 }
                 .unwrap_or(0);
                 mem.write_u32(dst, ptr)?;
@@ -897,6 +1113,24 @@ impl Gles {
             }
             "GetTexEnvfv" | "GetTexEnviv" | "GetTexEnvxv" => {
                 let (target, pname, ptr) = (a(0), a(1), a(2));
+                if target == GL_POINT_SPRITE_OES {
+                    if pname != GL_COORD_REPLACE_OES {
+                        self.set_error(GL_INVALID_ENUM);
+                    } else if ptr != 0 {
+                        let v = u32::from(self.point_sprite_coord_replace[self.active_texture]);
+                        mem.write_u32(
+                            ptr,
+                            if name == "GetTexEnvfv" {
+                                (v as f32).to_bits()
+                            } else if name == "GetTexEnvxv" {
+                                v * 65536
+                            } else {
+                                v
+                            },
+                        )?;
+                    }
+                    return Ok(0);
+                }
                 if ptr == 0 || target != GL_TEXTURE_ENV {
                     return Ok(0);
                 }
@@ -950,9 +1184,7 @@ impl Gles {
                     return Ok(0);
                 }
                 let unit = self.active_texture;
-                let Some(t) = self.textures.get(&self.bound_texture[unit]) else {
-                    return Ok(0);
-                };
+                let t = self.api_texture(unit, a(0));
                 let v = match pname {
                     GL_TEXTURE_MIN_FILTER => t.min,
                     GL_TEXTURE_MAG_FILTER => t.mag,
@@ -1055,11 +1287,7 @@ impl Gles {
                     self.set_error(GL_INVALID_VALUE);
                     return Ok(0);
                 }
-                let ty = if is_fixed(name) {
-                    GL_FIXED
-                } else {
-                    GL_FLOAT
-                };
+                let ty = if is_fixed(name) { GL_FIXED } else { GL_FLOAT };
                 match pname {
                     GL_POINT_SIZE_MIN => {
                         self.point_size_min = read_component(mem, ptr, ty)?.max(0.0)
@@ -1088,7 +1316,7 @@ impl Gles {
                 // merged: adding `set_error(GL_INVALID_ENUM)` here would make caps this host does
                 // not model suddenly raise a GL error in code that checks `glGetError`.
                 let cap = a(0);
-                let on = if is_switchable_cap(cap) {
+                let on = if is_switchable_cap(cap) || self.client_array_enabled(cap).is_some() {
                     enabled_state(self, cap).unwrap_or(false)
                 } else {
                     false
@@ -1108,7 +1336,12 @@ impl Gles {
             "IsTexture" => {
                 let out = a(1);
                 if out != 0 {
-                    mem.write_u8(out, u8::from(self.textures.contains_key(&a(0))))?;
+                    mem.write_u8(
+                        out,
+                        u8::from(
+                            a(0) != 0 && self.textures.get(&a(0)).is_some_and(|t| t.target != 0),
+                        ),
+                    )?;
                 }
                 Ok(0)
             }
@@ -1154,14 +1387,14 @@ impl Gles {
                     && !(self.caps.read_format == GL_RGBA
                         && self.caps.read_type == GL_UNSIGNED_BYTE);
                 let baseline = format == GL_RGBA && ty == GL_UNSIGNED_BYTE;
-                let profile_pair =
-                    format == self.caps.read_format && ty == self.caps.read_type;
+                let profile_pair = format == self.caps.read_format && ty == self.caps.read_type;
                 if names_a_pair && !baseline && !profile_pair {
                     // The device answers a pair it cannot produce with a name error, not an
                     // operation error: the format/type combination is simply not one of its enum.
                     self.set_error(GL_INVALID_ENUM);
                     return Ok(0);
                 }
+                self.sync_framebuffer_color();
                 let Some(s) = self.read_surface(&*egl) else {
                     return Ok(0);
                 };
@@ -1325,7 +1558,7 @@ impl Gles {
                     return Ok(0);
                 }
                 self.stencil_func = func;
-                self.stencil_ref = a(1) as i32;
+                self.stencil_ref = (a(1) as i32).clamp(0, 255);
                 self.stencil_value_mask = a(2);
                 Ok(0)
             }
@@ -1374,11 +1607,7 @@ impl Gles {
                     return Ok(0);
                 }
                 if pname == GL_FOG_COLOR {
-                    let ty = if is_fixed(name) {
-                        GL_FIXED
-                    } else {
-                        GL_FLOAT
-                    };
+                    let ty = if is_fixed(name) { GL_FIXED } else { GL_FLOAT };
                     for i in 0..4 {
                         self.fog_color[i] = read_component(mem, ptr + i as u32 * 4, ty)?;
                     }
@@ -1421,11 +1650,7 @@ impl Gles {
                 if ptr == 0 {
                     return Ok(0);
                 }
-                let ty = if is_fixed(name) {
-                    GL_FIXED
-                } else {
-                    GL_FLOAT
-                };
+                let ty = if is_fixed(name) { GL_FIXED } else { GL_FLOAT };
                 let n = if pname == GL_SPOT_DIRECTION { 3 } else { 4 };
                 let mut v = [0.0f32; 4];
                 for (i, slot) in v.iter_mut().enumerate().take(n) {
@@ -1475,11 +1700,7 @@ impl Gles {
                 if ptr == 0 {
                     return Ok(0);
                 }
-                let ty = if is_fixed(name) {
-                    GL_FIXED
-                } else {
-                    GL_FLOAT
-                };
+                let ty = if is_fixed(name) { GL_FIXED } else { GL_FLOAT };
                 match pname {
                     GL_LIGHT_MODEL_AMBIENT => {
                         for i in 0..4 {
@@ -1535,11 +1756,7 @@ impl Gles {
                 if ptr == 0 {
                     return Ok(0);
                 }
-                let ty = if is_fixed(name) {
-                    GL_FIXED
-                } else {
-                    GL_FLOAT
-                };
+                let ty = if is_fixed(name) { GL_FIXED } else { GL_FLOAT };
                 let mut v = [0.0f32; 4];
                 for (i, slot) in v.iter_mut().enumerate() {
                     *slot = read_component(mem, ptr + i as u32 * 4, ty)?;
@@ -1582,7 +1799,7 @@ impl Gles {
                 if target == GL_POINT_SPRITE_OES {
                     if pname == GL_COORD_REPLACE_OES {
                         let raw = mem.read_u32(ptr)?;
-                        self.point_sprite_coord_replace = if is_fixed(name) {
+                        self.point_sprite_coord_replace[self.active_texture] = if is_fixed(name) {
                             raw != 0
                         } else {
                             f32::from_bits(raw) != 0.0
@@ -1591,11 +1808,7 @@ impl Gles {
                     return Ok(0);
                 }
                 if pname == GL_TEXTURE_ENV_COLOR {
-                    let ty = if is_fixed(name) {
-                        GL_FIXED
-                    } else {
-                        GL_FLOAT
-                    };
+                    let ty = if is_fixed(name) { GL_FIXED } else { GL_FLOAT };
                     for i in 0..4 {
                         self.tex_env_color[self.active_texture][i] =
                             read_component(mem, ptr + i as u32 * 4, ty)?;
@@ -1643,7 +1856,7 @@ impl Gles {
                         value as u32
                     }
                 };
-                self.set_tex_parameter(pname, value);
+                self.set_tex_parameter(a(0), pname, value);
                 Ok(0)
             }
             "CompressedTexImage2D" => {
@@ -1661,8 +1874,7 @@ impl Gles {
                 if width == 0 || height == 0 || data == 0 {
                     return Ok(0);
                 }
-                let paletted =
-                    (GL_PALETTE4_RGB8_OES..=GL_PALETTE8_RGB5_A1_OES).contains(&internal);
+                let paletted = (GL_PALETTE4_RGB8_OES..=GL_PALETTE8_RGB5_A1_OES).contains(&internal);
                 if !self.caps.compressed_texture_formats.contains(&internal) {
                     // The profile's list is the answer to "which formats exist here"; a format it
                     // does not name is a name error, not a silent unsupported call.
@@ -1688,14 +1900,12 @@ impl Gles {
                         GL_ATC_RGBA_EXPLICIT_ALPHA_AMD => {
                             decode_atc_rgba_explicit(&bytes, width, height, &mut pixels)
                         }
-                        GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD => {
-                            texture2ddecoder::decode_atc_rgba8(
-                                &bytes,
-                                width as usize,
-                                height as usize,
-                                &mut pixels,
-                            )
-                        }
+                        GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD => texture2ddecoder::decode_atc_rgba8(
+                            &bytes,
+                            width as usize,
+                            height as usize,
+                            &mut pixels,
+                        ),
                         GL_COMPRESSED_RGB_PVRTC_4BPPV1_IMG
                         | GL_COMPRESSED_RGBA_PVRTC_4BPPV1_IMG => {
                             texture2ddecoder::decode_pvrtc_4bpp(
@@ -1737,18 +1947,32 @@ impl Gles {
                     rgba
                 };
                 let unit = self.active_texture;
-                let id = self.bound_texture[unit];
-                let mut tex = self
-                    .textures
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(Texture::white);
+                let id = self.texture_name(unit, a(0));
+                let mut tex = self.api_texture(unit, a(0)).clone();
+                tex.internal = internal;
+                if let Some(face) = cube_face(a(0)) {
+                    if width != height {
+                        self.set_error(GL_INVALID_VALUE);
+                        return Ok(0);
+                    }
+                    tex.define_cube_face(face, level, internal, width, height, rgba);
+                    self.store_texture(unit, a(0), tex);
+                    return Ok(0);
+                }
                 if level == 0 {
                     tex.width = width;
                     tex.height = height;
                     tex.uploaded = true;
                     Gles::note_upload(
-                        egl, "CompressedTexImage2D", id, level, width, height, internal, 0, data,
+                        egl,
+                        "CompressedTexImage2D",
+                        id,
+                        level,
+                        width,
+                        height,
+                        internal,
+                        0,
+                        data,
                         &rgba,
                     );
                     tex.rgba = rgba;
@@ -1759,7 +1983,7 @@ impl Gles {
                     }
                     tex.levels[level as usize - 1] = rgba;
                 }
-                self.textures.insert(id, tex);
+                self.store_texture(unit, a(0), tex);
                 Ok(0)
             }
             "CompressedTexSubImage2D" => {
@@ -1801,14 +2025,12 @@ impl Gles {
                         GL_ATC_RGBA_EXPLICIT_ALPHA_AMD => {
                             decode_atc_rgba_explicit(&bytes, width, height, &mut pixels)
                         }
-                        GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD => {
-                            texture2ddecoder::decode_atc_rgba8(
-                                &bytes,
-                                width as usize,
-                                height as usize,
-                                &mut pixels,
-                            )
-                        }
+                        GL_ATC_RGBA_INTERPOLATED_ALPHA_AMD => texture2ddecoder::decode_atc_rgba8(
+                            &bytes,
+                            width as usize,
+                            height as usize,
+                            &mut pixels,
+                        ),
                         GL_ETC1_RGB8_OES => texture2ddecoder::decode_etc1(
                             &bytes,
                             width as usize,
@@ -1849,10 +2071,8 @@ impl Gles {
                     rgba
                 };
                 let unit = self.active_texture;
-                let Some(tex) = self.textures.get_mut(&self.bound_texture[unit]) else {
-                    return Ok(0);
-                };
-                let Some((target_w, target_h, target)) = tex.level_storage(level) else {
+                let mut tex = self.api_texture(unit, a(0));
+                let Some((target_w, target_h, target)) = tex.face_storage(a(0), level) else {
                     return Ok(0);
                 };
                 for row in 0..height {
@@ -1874,6 +2094,14 @@ impl Gles {
             }
             "CopyTexImage2D" => {
                 let target = a(0);
+                let internal = a(2);
+                if !matches!(
+                    internal,
+                    GL_RGBA | GL_RGB | GL_LUMINANCE | GL_ALPHA | GL_LUMINANCE_ALPHA
+                ) {
+                    self.set_error(GL_INVALID_ENUM);
+                    return Ok(0);
+                }
                 if target != GL_TEXTURE_2D && cube_face(target).is_none() {
                     self.set_error(GL_INVALID_ENUM);
                     return Ok(0);
@@ -1891,6 +2119,7 @@ impl Gles {
                 if width == 0 || height == 0 {
                     return Ok(0);
                 }
+                self.sync_framebuffer_color();
                 let Some(s) = self.read_surface(&*egl) else {
                     return Ok(0);
                 };
@@ -1911,46 +2140,15 @@ impl Gles {
                     }
                 }
                 let unit = self.active_texture;
-                let id = self.bound_texture[unit];
-                let mut tex = self
-                    .textures
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(Texture::white);
+                let id = self.texture_name(unit, a(0));
+                let mut tex = self.api_texture(unit, a(0)).clone();
+                tex.internal = internal;
                 if let Some(face) = cube_face(target) {
-                    if level == 0 {
-                        tex.width = width;
-                        tex.height = height;
-                        let count = (width * height * 4) as usize;
-                        tex.faces = vec![vec![0u8; count]; 6];
-                        tex.faces[face] = rgba.clone();
-                        tex.uploaded = true;
-                        if face == 0 {
-                            tex.rgba = rgba;
-                        }
-                        tex.levels.clear();
-                        tex.cube_levels.clear();
-                    } else {
-                        if tex.faces.len() < 6 {
-                            self.set_error(GL_INVALID_OPERATION);
-                            return Ok(0);
-                        }
-                        if width != (tex.width >> level).max(1)
-                            || height != (tex.height >> level).max(1)
-                        {
-                            self.set_error(GL_INVALID_VALUE);
-                            return Ok(0);
-                        }
-                        let index = level as usize - 1;
-                        if tex.cube_levels.len() <= index {
-                            tex.cube_levels.resize(index + 1, Vec::new());
-                        }
-                        let faces = &mut tex.cube_levels[index];
-                        if faces.len() < 6 {
-                            faces.resize(6, vec![0u8; (width * height * 4) as usize]);
-                        }
-                        faces[face] = rgba;
+                    if width != height {
+                        self.set_error(GL_INVALID_VALUE);
+                        return Ok(0);
                     }
+                    tex.define_cube_face(face, level, internal, width, height, rgba);
                 } else if level == 0 {
                     tex.width = width;
                     tex.height = height;
@@ -1969,7 +2167,7 @@ impl Gles {
                     }
                     tex.levels[level as usize - 1] = rgba;
                 }
-                self.textures.insert(id, tex);
+                self.store_texture(unit, a(0), tex);
                 Ok(0)
             }
             "CopyTexSubImage2D" => {
@@ -1989,14 +2187,13 @@ impl Gles {
                     self.set_error(GL_INVALID_VALUE);
                     return Ok(0);
                 }
+                self.sync_framebuffer_color();
                 let Some(s) = self.read_surface(&*egl) else {
                     return Ok(0);
                 };
                 let (sw, sh, src_rgba) = (s.width, s.height, s.rgba.clone());
                 let unit = self.active_texture;
-                let Some(tex) = self.textures.get_mut(&self.bound_texture[unit]) else {
-                    return Ok(0);
-                };
+                let mut tex = self.api_texture(unit, a(0));
                 let Some((target_w, target_h, target)) = tex.face_storage(target, level) else {
                     return Ok(0);
                 };
@@ -2056,22 +2253,25 @@ impl Gles {
                     GL_MODELVIEW => 0,
                     GL_PROJECTION => 1,
                     GL_TEXTURE => 2,
-                    _ => 0,
+                    _ => {
+                        self.set_error(GL_INVALID_ENUM);
+                        return Ok(0);
+                    }
                 };
                 Ok(0)
             }
             "LoadIdentity" => {
-                self.matrices[self.mode].current = Mat4::IDENTITY;
+                self.matrices[matrix_index].current = Mat4::IDENTITY;
                 Ok(0)
             }
             "LoadMatrixf" | "LoadMatrixx" => {
                 let m = self.read_matrix(a(0), is_fixed(name), mem)?;
-                self.matrices[self.mode].current = m;
+                self.matrices[matrix_index].current = m;
                 Ok(0)
             }
             "MultMatrixf" | "MultMatrixx" => {
                 let m = self.read_matrix(a(0), is_fixed(name), mem)?;
-                self.matrices[self.mode].current *= m;
+                self.matrices[matrix_index].current *= m;
                 Ok(0)
             }
             "PushMatrix" => {
@@ -2080,20 +2280,20 @@ impl Gles {
                     1 => self.caps.max_projection_stack_depth,
                     _ => self.caps.max_texture_stack_depth,
                 } as usize;
-                if self.matrices[self.mode].stack.len() >= limit {
+                if self.matrices[matrix_index].stack.len() + 1 >= limit.max(1) {
                     self.set_error(GL_STACK_OVERFLOW);
                     return Ok(0);
                 }
-                let s = &mut self.matrices[self.mode];
+                let s = &mut self.matrices[matrix_index];
                 s.stack.push(s.current);
                 Ok(0)
             }
             "PopMatrix" => {
-                if self.matrices[self.mode].stack.is_empty() {
+                if self.matrices[matrix_index].stack.is_empty() {
                     self.set_error(GL_STACK_UNDERFLOW);
                     return Ok(0);
                 }
-                let s = &mut self.matrices[self.mode];
+                let s = &mut self.matrices[matrix_index];
                 if let Some(m) = s.stack.pop() {
                     s.current = m;
                 }
@@ -2105,7 +2305,7 @@ impl Gles {
                 } else {
                     Vec3::new(f(0), f(1), f(2))
                 };
-                self.matrices[self.mode].current *= Mat4::from_translation(v);
+                self.matrices[matrix_index].current *= Mat4::from_translation(v);
                 Ok(0)
             }
             "Scalef" | "Scalex" => {
@@ -2114,7 +2314,7 @@ impl Gles {
                 } else {
                     Vec3::new(f(0), f(1), f(2))
                 };
-                self.matrices[self.mode].current *= Mat4::from_scale(v);
+                self.matrices[matrix_index].current *= Mat4::from_scale(v);
                 Ok(0)
             }
             "Rotatef" | "Rotatex" => {
@@ -2124,7 +2324,7 @@ impl Gles {
                     (f(0).to_radians(), Vec3::new(f(1), f(2), f(3)))
                 };
                 if axis.length_squared() > 0.0 {
-                    self.matrices[self.mode].current *=
+                    self.matrices[matrix_index].current *=
                         Mat4::from_axis_angle(axis.normalize(), angle);
                 }
                 Ok(0)
@@ -2135,8 +2335,12 @@ impl Gles {
                 } else {
                     [f(0), f(1), f(2), f(3), f(4), f(5)]
                 };
+                if v[0] == v[1] || v[2] == v[3] || v[4] == v[5] || v[4] <= 0.0 || v[5] <= 0.0 {
+                    self.set_error(GL_INVALID_VALUE);
+                    return Ok(0);
+                }
                 let m = frustum(v[0], v[1], v[2], v[3], v[4], v[5]);
-                self.matrices[self.mode].current *= m;
+                self.matrices[matrix_index].current *= m;
                 Ok(0)
             }
             "Orthof" | "Orthox" => {
@@ -2145,8 +2349,12 @@ impl Gles {
                 } else {
                     [f(0), f(1), f(2), f(3), f(4), f(5)]
                 };
+                if v[0] == v[1] || v[2] == v[3] || v[4] == v[5] {
+                    self.set_error(GL_INVALID_VALUE);
+                    return Ok(0);
+                }
                 let m = ortho(v[0], v[1], v[2], v[3], v[4], v[5]);
-                self.matrices[self.mode].current *= m;
+                self.matrices[matrix_index].current *= m;
                 Ok(0)
             }
 
@@ -2226,9 +2434,13 @@ impl Gles {
                     return Ok(0);
                 }
                 for i in 0..n {
-                    let id = self.next_texture;
-                    self.next_texture += 1;
-                    self.textures.insert(id, Texture::white());
+                    let Some(id) = self
+                        .textures
+                        .generate(&mut self.next_texture, Texture::white)
+                    else {
+                        self.set_error(GL_OUT_OF_MEMORY);
+                        return Ok(0);
+                    };
                     Gles::note_row(egl, format!("tex GenTextures id={id:#x} img=NO"));
                     if ptr != 0 {
                         mem.write_u32(ptr + i * 4, id)?;
@@ -2241,49 +2453,29 @@ impl Gles {
                 if !self.check_count(n, MAX_GENERATED_OBJECTS) {
                     return Ok(0);
                 }
-                let mut rebound = false;
                 for i in 0..n {
                     if ptr != 0 {
-                        let id = mem.read_u32(ptr + i * 4)?;
-                        self.textures.remove(&id);
-                        for unit in 0..self.bound_texture.len() {
-                            if self.bound_texture[unit] == id {
-                                self.bound_texture[unit] = 0;
-                                rebound = true;
-                            }
-                        }
+                        self.delete_texture(mem.read_u32(ptr + i * 4)?);
                     }
-                }
-                if rebound {
-                    self.textures.entry(0).or_insert_with(Texture::white);
                 }
                 Ok(0)
             }
             "BindTexture" => {
-                if !matches!(a(0), GL_TEXTURE_2D | GL_TEXTURE_CUBE_MAP) {
-                    self.set_error(GL_INVALID_ENUM);
+                if !self.bind_texture(a(0), a(1)) {
                     return Ok(0);
                 }
                 let unit = self.active_texture;
-                self.bound_texture[unit] = a(1);
-                self.bound_target[unit] = a(0);
-                // Name 0 is the default texture object, not a hole: it gets the same incomplete
-                // placeholder as a generated name so an upload can make it complete.
-                if !self.textures.contains_key(&self.bound_texture[unit]) {
-                    self.textures
-                        .insert(self.bound_texture[unit], Texture::white());
-                }
-                let img = match self.textures.get(&self.bound_texture[unit]) {
-                    Some(t) if t.uploaded => "yes",
-                    Some(_) => "NO",
-                    None => "none",
+                let img = if self.api_texture(unit, a(0)).uploaded {
+                    "yes"
+                } else {
+                    "NO"
                 };
                 Gles::note_row(
                     egl,
                     format!(
                         "tex BindTexture unit={unit} target={:#x} id={:#x} img={img}",
                         a(0),
-                        self.bound_texture[unit]
+                        a(1)
                     ),
                 );
                 Ok(0)
@@ -2305,28 +2497,25 @@ impl Gles {
                 } else {
                     param
                 };
-                self.set_tex_parameter(pname, v);
+                self.set_tex_parameter(a(0), pname, v);
                 Ok(0)
             }
             "TexEnvf" | "TexEnvi" | "TexEnvx" => {
                 if a(0) == GL_POINT_SPRITE_OES {
                     if a(1) == GL_COORD_REPLACE_OES {
-                        self.point_sprite_coord_replace = if name.ends_with('f') {
-                            f(2) != 0.0
-                        } else {
-                            a(2) != 0
-                        };
+                        self.point_sprite_coord_replace[self.active_texture] =
+                            if name.ends_with('f') {
+                                f(2) != 0.0
+                            } else {
+                                a(2) != 0
+                            };
                     }
                     return Ok(0);
                 }
                 // `TexEnvf` takes its enum as a float carrying the constant's numeric value;
                 // `TexEnvx`/`TexEnvi` carry the word itself.
                 let (pname, raw) = (a(1), a(2));
-                let value = if name == "TexEnvf" {
-                    f(2) as u32
-                } else {
-                    raw
-                };
+                let value = if name == "TexEnvf" { f(2) as u32 } else { raw };
                 let scalar = if name == "TexEnvf" {
                     f(2)
                 } else if is_fixed(name) {
@@ -2380,13 +2569,10 @@ impl Gles {
                         return Ok(0);
                     }
                     let unit = self.active_texture;
-                    let id = self.bound_texture[unit];
-                    let mut tex = self
-                        .textures
-                        .get(&id)
-                        .cloned()
-                        .unwrap_or_else(Texture::white);
-                    if level > 0
+                    let mut tex = self.api_texture(unit, a(0)).clone();
+                    tex.internal = internal;
+                    if face.is_none()
+                        && level > 0
                         && (width != (tex.width >> level).max(1)
                             || height != (tex.height >> level).max(1))
                     {
@@ -2394,19 +2580,13 @@ impl Gles {
                         return Ok(0);
                     }
                     let level = level as usize;
-                    if level == 0 {
+                    if level == 0 && face.is_none() {
                         tex.width = width;
                         tex.height = height;
                         tex.rgba = vec![0u8; (width * height * 4) as usize];
                         tex.levels.clear();
                         tex.depth.clear();
                         tex.stencil.clear();
-                        if face.is_some() {
-                            tex.faces.clear();
-                            tex.cube_levels.clear();
-                            tex.cube_depth.clear();
-                            tex.cube_stencil.clear();
-                        }
                     }
                     let count = (width * height) as usize;
                     let mut depth = vec![1.0f32; count];
@@ -2450,38 +2630,30 @@ impl Gles {
                         }
                     }
                     if let Some(face) = face {
-                        if level == 0 {
-                            tex.cube_depth = vec![vec![depth; 6]];
-                            tex.cube_stencil = if depth_stencil {
-                                vec![vec![stencil; 6]]
-                            } else {
-                                Vec::new()
-                            };
-                        } else {
-                            if tex.cube_depth.is_empty() {
-                                self.set_error(GL_INVALID_OPERATION);
-                                return Ok(0);
-                            }
-                            if tex.cube_depth.len() <= level {
-                                tex.cube_depth.resize(level + 1, Vec::new());
-                            }
-                            let faces = &mut tex.cube_depth[level];
-                            if faces.len() < 6 {
-                                faces.resize(6, Vec::new());
-                            }
-                            faces[face] = depth;
-                            if depth_stencil {
-                                if tex.cube_stencil.len() <= level {
-                                    tex.cube_stencil.resize(level + 1, Vec::new());
-                                }
-                                let faces = &mut tex.cube_stencil[level];
-                                if faces.len() < 6 {
-                                    faces.resize(6, Vec::new());
-                                }
-                                faces[face] = stencil;
-                            }
+                        if width != height {
+                            self.set_error(GL_INVALID_VALUE);
+                            return Ok(0);
                         }
-                        self.textures.insert(id, tex);
+                        tex.define_cube_face(
+                            face,
+                            level as u32,
+                            internal,
+                            width,
+                            height,
+                            vec![0; (width * height * 4) as usize],
+                        );
+                        if tex.cube_depth.len() <= level {
+                            tex.cube_depth.resize(level + 1, Vec::new());
+                        }
+                        tex.cube_depth[level].resize(6, Vec::new());
+                        tex.cube_depth[level][face] = depth;
+                        if tex.cube_stencil.len() <= level {
+                            tex.cube_stencil.resize(level + 1, Vec::new());
+                        }
+                        tex.cube_stencil[level].resize(6, Vec::new());
+                        tex.cube_stencil[level][face] = stencil;
+                        tex.internal = internal;
+                        self.store_texture(unit, a(0), tex);
                         return Ok(0);
                     }
                     if tex.depth.len() <= level {
@@ -2492,7 +2664,7 @@ impl Gles {
                         tex.stencil.resize(level + 1, Vec::new());
                     }
                     tex.stencil[level] = stencil;
-                    self.textures.insert(id, tex);
+                    self.store_texture(unit, a(0), tex);
                     return Ok(0);
                 }
                 if !is_pixel_format(format, ty) {
@@ -2525,54 +2697,17 @@ impl Gles {
                     )?;
                 }
                 let unit = self.active_texture;
-                let id = self.bound_texture[unit];
-                let old = self
-                    .textures
-                    .get(&id)
-                    .cloned()
-                    .unwrap_or_else(Texture::white);
+                let id = self.texture_name(unit, a(0));
+                let old = self.api_texture(unit, a(0)).clone();
                 let mut tex = old;
                 tex.internal = internal;
                 if let Some(face) = face {
-                    if level == 0 {
-                        tex.width = width;
-                        tex.height = height;
-                        let count = (width * height * 4) as usize;
-                        tex.faces = vec![vec![0u8; count]; 6];
-                        tex.faces[face] = rgba.clone();
-                        tex.uploaded = true;
-                        if face == 0 {
-                            Gles::note_upload(
-                                egl, "TexImage2D", id, level as u32, width, height, format, ty, pixels,
-                                &rgba,
-                            );
-                            tex.rgba = rgba;
-                        }
-                        tex.levels.clear();
-                        tex.cube_levels.clear();
-                    } else {
-                        if tex.faces.len() < 6 {
-                            self.set_error(GL_INVALID_OPERATION);
-                            return Ok(0);
-                        }
-                        if width != (tex.width >> level).max(1)
-                            || height != (tex.height >> level).max(1)
-                        {
-                            self.set_error(GL_INVALID_VALUE);
-                            return Ok(0);
-                        }
-                        let index = level as usize - 1;
-                        if tex.cube_levels.len() <= index {
-                            tex.cube_levels.resize(index + 1, Vec::new());
-                        }
-                        let count = (width * height * 4) as usize;
-                        let faces = &mut tex.cube_levels[index];
-                        if faces.len() < 6 {
-                            faces.resize(6, vec![0u8; count]);
-                        }
-                        faces[face] = rgba;
+                    if width != height {
+                        self.set_error(GL_INVALID_VALUE);
+                        return Ok(0);
                     }
-                    self.textures.insert(id, tex);
+                    tex.define_cube_face(face, level as u32, internal, width, height, rgba);
+                    self.store_texture(unit, a(0), tex);
                     return Ok(0);
                 }
                 if level > 0
@@ -2587,7 +2722,16 @@ impl Gles {
                     tex.height = height;
                     tex.uploaded = true;
                     Gles::note_upload(
-                        egl, "TexImage2D", id, level as u32, width, height, format, ty, pixels, &rgba,
+                        egl,
+                        "TexImage2D",
+                        id,
+                        level as u32,
+                        width,
+                        height,
+                        format,
+                        ty,
+                        pixels,
+                        &rgba,
                     );
                     tex.rgba = rgba;
                     tex.levels.clear();
@@ -2597,7 +2741,7 @@ impl Gles {
                     }
                     tex.levels[level - 1] = rgba;
                 }
-                self.textures.insert(id, tex);
+                self.store_texture(unit, a(0), tex);
                 Ok(0)
             }
             "TexSubImage2D" => {
@@ -2635,11 +2779,8 @@ impl Gles {
                     self.unpack_alignment,
                 )?;
                 let unit = self.active_texture;
-                let id = self.bound_texture[unit];
-                let Some(tex) = self.textures.get_mut(&id) else {
-                    self.set_error(GL_INVALID_OPERATION);
-                    return Ok(0);
-                };
+                let id = self.texture_name(unit, a(0));
+                let mut tex = self.api_texture(unit, a(0));
                 let Some((target_w, target_h, target)) = tex.face_storage(target, level) else {
                     self.set_error(GL_INVALID_OPERATION);
                     return Ok(0);
@@ -2683,8 +2824,12 @@ impl Gles {
                 if !self.check_count(count, MAX_DRAW_COUNT) {
                     return Ok(0);
                 }
-                if first.checked_add(count).is_none() {
+                if (first as i32) < 0 || first.checked_add(count).is_none() {
                     self.set_error(GL_INVALID_VALUE);
+                    return Ok(0);
+                }
+                if !self.array_ranges_valid(first, count) {
+                    self.set_error(GL_INVALID_OPERATION);
                     return Ok(0);
                 }
                 let vertices = self.read_arrays(first, count, mem)?;
@@ -2707,13 +2852,20 @@ impl Gles {
                 if !self.check_count(count, MAX_DRAW_COUNT) {
                     return Ok(0);
                 }
+                if !self.client.enabled[0] || count == 0 {
+                    return Ok(0);
+                }
                 let index_size = if ty == GL_UNSIGNED_BYTE { 1 } else { 2 };
                 let Some(span) = count.checked_mul(index_size) else {
                     self.set_error(GL_INVALID_VALUE);
                     return Ok(0);
                 };
+                if index_ptr.checked_add(span).is_none() {
+                    self.set_error(GL_INVALID_OPERATION);
+                    return Ok(0);
+                }
                 if self.bound_buffer_id[1] != 0 {
-                    let Some(b) = self.buffers.get(&self.bound_buffer_id[1]).copied() else {
+                    let Some(b) = self.bound_buffer_data[1].as_ref().map(BufferRef::get) else {
                         self.set_error(GL_INVALID_OPERATION);
                         return Ok(0);
                     };
@@ -2722,8 +2874,12 @@ impl Gles {
                         return Ok(0);
                     }
                 }
-                let indices = if self.bound_buffer[1] != 0 {
-                    self.bound_buffer[1] + index_ptr
+                let index_base = self.bound_buffer_data[1]
+                    .as_ref()
+                    .map(|b| b.get().addr)
+                    .unwrap_or(0);
+                let indices = if index_base != 0 {
+                    index_base + index_ptr
                 } else {
                     index_ptr
                 };
@@ -2739,6 +2895,10 @@ impl Gles {
                     } else {
                         mem.read_u16(at)? as u32
                     };
+                    if !self.array_ranges_valid(idx, 1) {
+                        self.set_error(GL_INVALID_OPERATION);
+                        return Ok(0);
+                    }
                     verts.extend(self.read_arrays(idx, 1, mem)?);
                 }
                 self.arm_probe(egl, "DrawElements", mode, verts.len());
@@ -2761,6 +2921,15 @@ impl Gles {
             "TexEnviv" => {
                 let (pname, ptr) = (a(1), a(2));
                 if ptr == 0 {
+                    return Ok(0);
+                }
+                if a(0) == GL_POINT_SPRITE_OES {
+                    if pname == GL_COORD_REPLACE_OES {
+                        self.point_sprite_coord_replace[self.active_texture] =
+                            mem.read_u32(ptr)? != 0;
+                    } else {
+                        self.set_error(GL_INVALID_ENUM);
+                    }
                     return Ok(0);
                 }
                 let v = mem.read_u32(ptr)?;
@@ -2804,7 +2973,7 @@ impl Gles {
                     return Ok(0);
                 }
                 let value = mem.read_u32(ptr)?;
-                self.set_tex_parameter(pname, value);
+                self.set_tex_parameter(a(0), pname, value);
                 Ok(0)
             }
             "PointSizePointerOES" => {
@@ -2813,6 +2982,7 @@ impl Gles {
                     ty: a(0),
                     stride: a(1) as i32,
                     ptr: a(2),
+                    buffer: self.bound_buffer_data[0].clone(),
                 });
                 Ok(0)
             }
@@ -2828,11 +2998,7 @@ impl Gles {
                     self.set_error(GL_INVALID_VALUE);
                     return Ok(0);
                 }
-                let ty = if is_fixed(name) {
-                    GL_FIXED
-                } else {
-                    GL_FLOAT
-                };
+                let ty = if is_fixed(name) { GL_FIXED } else { GL_FLOAT };
                 for i in 0..4 {
                     self.clip_planes[plane][i] = read_component(mem, ptr + i as u32 * 4, ty)?;
                 }
@@ -2870,7 +3036,20 @@ impl Gles {
                     _ => return Ok(0),
                 };
                 self.bound_buffer_id[slot] = buffer;
-                self.bound_buffer[slot] = self.buffers.get(&buffer).map(|b| b.addr).unwrap_or(0);
+                self.bound_buffer_data[slot] = if buffer == 0 {
+                    None
+                } else {
+                    Some(
+                        self.buffers
+                            .entry(buffer)
+                            .or_insert_with(|| BufferRef::new(buffer))
+                            .clone(),
+                    )
+                };
+                self.bound_buffer[slot] = self.bound_buffer_data[slot]
+                    .as_ref()
+                    .map(|b| b.get().addr)
+                    .unwrap_or(0);
                 Ok(0)
             }
             "BufferData" => {
@@ -2880,20 +3059,51 @@ impl Gles {
                     GL_ELEMENT_ARRAY_BUFFER => 1,
                     _ => return Ok(0),
                 };
-                let id = self.bound_buffer_id[slot];
-                if id == 0 {
+                let Some(buffer) = self.bound_buffer_data[slot].clone() else {
+                    self.set_error(GL_INVALID_OPERATION);
                     return Ok(0);
-                }
+                };
                 if !self.check_count(size, MAX_BUFFER_BYTES) {
                     return Ok(0);
                 }
-                let addr = mem.alloc(size, 4)?;
+                let addr = if size == 0 {
+                    0
+                } else {
+                    match mem.alloc(size, 4) {
+                        Ok(addr) => addr,
+                        Err(crate::mem::Fault::HeapExhausted { .. }) => {
+                            self.set_error(0x0505);
+                            return Ok(0);
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                };
                 if data != 0 {
-                    let bytes = mem.read_bytes(data, size as usize)?;
+                    let bytes = match mem.read_bytes(data, size as usize) {
+                        Ok(bytes) => bytes,
+                        Err(error) => {
+                            mem.free(addr);
+                            return Err(error.into());
+                        }
+                    };
                     mem.write_bytes(addr, &bytes)?;
                 }
-                self.buffers.insert(id, Buffer { addr, size, usage });
-                self.bound_buffer[slot] = addr;
+                let old = std::mem::replace(
+                    &mut *buffer.data.lock().unwrap_or_else(|e| e.into_inner()),
+                    Buffer {
+                        addr,
+                        size,
+                        usage,
+                        initialized: true,
+                    },
+                );
+                mem.free(old.addr);
+                for slot in 0..2 {
+                    self.bound_buffer[slot] = self.bound_buffer_data[slot]
+                        .as_ref()
+                        .map(|b| b.get().addr)
+                        .unwrap_or(0);
+                }
                 Ok(0)
             }
             "BufferSubData" => {
@@ -2906,11 +3116,14 @@ impl Gles {
                         return Ok(0);
                     }
                 };
-                let id = self.bound_buffer_id[slot];
-                let Some(b) = self.buffers.get(&id).copied() else {
+                let Some(b) = self.bound_buffer_data[slot].as_ref().map(BufferRef::get) else {
                     self.set_error(GL_INVALID_OPERATION);
                     return Ok(0);
                 };
+                if !b.initialized {
+                    self.set_error(GL_INVALID_OPERATION);
+                    return Ok(0);
+                }
                 if data == 0 || offset.checked_add(size).map_or(true, |end| end > b.size) {
                     self.set_error(GL_INVALID_VALUE);
                     return Ok(0);
@@ -2925,8 +3138,10 @@ impl Gles {
                     return Ok(0);
                 }
                 for i in 0..n {
-                    let id = self.next_buffer;
-                    self.next_buffer += 1;
+                    let Some(id) = Self::unused_name(&mut self.next_buffer, &self.buffers) else {
+                        self.set_error(GL_OUT_OF_MEMORY);
+                        return Ok(0);
+                    };
                     mem.write_u32(out + i * 4, id)?;
                 }
                 Ok(0)
@@ -2938,12 +3153,26 @@ impl Gles {
                 }
                 for i in 0..n {
                     let id = mem.read_u32(list + i * 4)?;
-                    self.buffers.remove(&id);
+                    let Some(buffer) = self.buffers.remove(&id) else {
+                        continue;
+                    };
                     for s in 0..2 {
-                        if self.bound_buffer_id[s] == id {
+                        if self.bound_buffer_data[s]
+                            .as_ref()
+                            .is_some_and(|b| b.same(&buffer))
+                        {
+                            self.bound_buffer_data[s] = None;
                             self.bound_buffer_id[s] = 0;
                             self.bound_buffer[s] = 0;
                         }
+                    }
+                    self.detach_buffer_arrays(&buffer);
+                    let addr = buffer.get().addr;
+                    if addr != 0 {
+                        self.retired_buffers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .push(buffer.clone());
                     }
                 }
                 Ok(0)
@@ -2965,8 +3194,7 @@ impl Gles {
                     GL_ELEMENT_ARRAY_BUFFER => 1,
                     _ => return Ok(0),
                 };
-                let id = self.bound_buffer_id[slot];
-                let Some(b) = self.buffers.get(&id).copied() else {
+                let Some(b) = self.bound_buffer_data[slot].as_ref().map(BufferRef::get) else {
                     return Ok(0);
                 };
                 let v = match pname {
@@ -3012,6 +3240,7 @@ impl Gles {
                     size,
                     ty,
                     stride,
+                    buffer: self.bound_buffer_data[0].clone(),
                 });
                 Ok(0)
             }
@@ -3031,6 +3260,7 @@ impl Gles {
                     size,
                     ty,
                     stride,
+                    buffer: self.bound_buffer_data[0].clone(),
                 });
                 Ok(0)
             }
@@ -3079,23 +3309,13 @@ impl Gles {
                 Ok(0)
             }
             "DrawTexfOES" | "DrawTexxOES" | "DrawTexiOES" | "DrawTexsOES" => {
-                let (x, y, w, h) = match name {
-                    "DrawTexfOES" => (f(0), f(1), f(3), f(4)),
-                    "DrawTexxOES" => (fx(0), fx(1), fx(3), fx(4)),
-                    "DrawTexiOES" => (
-                        a(0) as i32 as f32,
-                        a(1) as i32 as f32,
-                        a(3) as i32 as f32,
-                        a(4) as i32 as f32,
-                    ),
-                    _ => (
-                        a(0) as i16 as f32,
-                        a(1) as i16 as f32,
-                        a(3) as i16 as f32,
-                        a(4) as i16 as f32,
-                    ),
-                };
-                self.draw_texture(x, y, w, h, egl)?;
+                let values: [f32; 5] = std::array::from_fn(|i| match name {
+                    "DrawTexfOES" => f(i),
+                    "DrawTexxOES" => fx(i),
+                    "DrawTexiOES" => a(i) as i32 as f32,
+                    _ => a(i) as i16 as f32,
+                });
+                self.draw_texture(values[0], values[1], values[2], values[3], values[4], egl)?;
                 Ok(0)
             }
             "DrawTexfvOES" | "DrawTexxvOES" | "DrawTexivOES" | "DrawTexsvOES" => {
@@ -3106,22 +3326,26 @@ impl Gles {
                     "DrawTexivOES" => GL_INT,
                     _ => GL_SHORT,
                 };
-                let x = read_component(mem, ptr, ty)?;
-                let y = read_component(mem, ptr + 4, ty)?;
-                let w = read_component(mem, ptr + 12, ty)?;
-                let h = read_component(mem, ptr + 16, ty)?;
-                self.draw_texture(x, y, w, h, egl)?;
+                let mut values = [0.0; 5];
+                for i in 0..5 {
+                    values[i] =
+                        read_component(mem, ptr.saturating_add(i as u32 * type_size(ty)), ty)?;
+                }
+                self.draw_texture(values[0], values[1], values[2], values[3], values[4], egl)?;
                 Ok(0)
             }
 
             "GenerateMipmapOES" => {
                 let unit = self.active_texture;
-                if let Some(tex) = self.textures.get_mut(&self.bound_texture[unit]) {
-                    if tex.faces.len() == 6 {
-                        tex.generate_cube_mipmaps();
+                let mut tex = self.api_texture(unit, a(0));
+                if a(0) == GL_TEXTURE_CUBE_MAP {
+                    if !tex.cube_complete(0) {
+                        self.set_error(GL_INVALID_OPERATION);
                     } else {
-                        tex.generate_mipmaps();
+                        tex.generate_cube_mipmaps();
                     }
+                } else {
+                    tex.generate_mipmaps();
                 }
                 Ok(0)
             }
@@ -3190,36 +3414,26 @@ impl Gles {
                     return Ok(0);
                 }
                 for i in 0..n {
-                    let id = self.next_renderbuffer;
-                    self.next_renderbuffer += 1;
-                    self.renderbuffers.insert(
-                        id,
-                        Renderbuffer {
-                            format: 0,
-                            width: 0,
-                            height: 0,
-                            depth: Vec::new(),
-                            stencil: Vec::new(),
-                        },
-                    );
+                    let Some(id) = self
+                        .renderbuffers
+                        .generate(&mut self.next_renderbuffer, Renderbuffer::empty)
+                    else {
+                        self.set_error(GL_OUT_OF_MEMORY);
+                        return Ok(0);
+                    };
+
                     mem.write_u32(out + i * 4, id)?;
                 }
                 Ok(0)
             }
             "BindRenderbufferOES" => {
                 if a(0) != GL_RENDERBUFFER_OES {
+                    self.set_error(GL_INVALID_ENUM);
                     return Ok(0);
                 }
                 let id = a(1);
-                if id != 0 {
-                    self.renderbuffers.entry(id).or_insert(Renderbuffer {
-                        format: 0,
-                        width: 0,
-                        height: 0,
-                        depth: Vec::new(),
-                        stencil: Vec::new(),
-                    });
-                }
+                self.bound_renderbuffer_object =
+                    (id != 0).then(|| self.renderbuffers.ensure(id, Renderbuffer::empty));
                 self.bound_renderbuffer = id;
                 Ok(0)
             }
@@ -3230,18 +3444,7 @@ impl Gles {
                 }
                 for i in 0..n {
                     let id = mem.read_u32(list + i * 4)?;
-                    self.renderbuffers.remove(&id);
-                    for fb in self.framebuffers.values_mut() {
-                        if fb.depth == Some(id) {
-                            fb.depth = None;
-                        }
-                        if fb.stencil == Some(id) {
-                            fb.stencil = None;
-                        }
-                    }
-                    if self.bound_renderbuffer == id {
-                        self.bound_renderbuffer = 0;
-                    }
+                    self.delete_renderbuffer(id);
                 }
                 Ok(0)
             }
@@ -3258,9 +3461,13 @@ impl Gles {
                     self.set_error(GL_INVALID_ENUM);
                     return Ok(0);
                 }
+                if w > self.caps.max_texture_size || h > self.caps.max_texture_size {
+                    self.set_error(GL_INVALID_VALUE);
+                    return Ok(0);
+                }
                 let id = self.bound_renderbuffer;
                 if id != 0 {
-                    let (w, h) = (w.max(1), h.max(1));
+                    let (w, h) = (w, h);
                     let n = (w * h) as usize;
                     let (depth, stencil) = match format {
                         GL_DEPTH_COMPONENT16_OES => (vec![1.0; n], Vec::new()),
@@ -3268,16 +3475,15 @@ impl Gles {
                         GL_DEPTH24_STENCIL8_OES => (vec![1.0; n], vec![0; n]),
                         _ => (vec![1.0; n], vec![0; n]),
                     };
-                    self.renderbuffers.insert(
-                        id,
-                        Renderbuffer {
+                    if let Some(object) = self.renderbuffer_object() {
+                        *object.lock() = Renderbuffer {
                             format,
                             width: w,
                             height: h,
                             depth,
                             stencil,
-                        },
-                    );
+                        };
+                    }
                 }
                 Ok(0)
             }
@@ -3297,16 +3503,29 @@ impl Gles {
                 if fb == 0 {
                     return Ok(0);
                 }
+                let object = if rb == 0 {
+                    None
+                } else {
+                    self.renderbuffers.object(rb)
+                };
+                if rb != 0 && object.is_none() {
+                    self.set_error(GL_INVALID_OPERATION);
+                    return Ok(0);
+                }
                 let Some(entry) = self.framebuffers.get_mut(&fb) else {
                     return Ok(0);
                 };
                 match attachment {
                     GL_DEPTH_ATTACHMENT_OES => {
+                        entry.renderbuffer_objects[0] = object.clone();
+                        entry.texture_objects[1] = None;
                         entry.depth = (rb != 0).then_some(rb);
                         entry.depth_texture = None;
                         entry.depth_target = GL_TEXTURE_2D;
                     }
                     GL_STENCIL_ATTACHMENT_OES => {
+                        entry.renderbuffer_objects[1] = object;
+                        entry.texture_objects[2] = None;
                         entry.stencil = (rb != 0).then_some(rb);
                         entry.stencil_texture = None;
                         entry.stencil_target = GL_TEXTURE_2D;
@@ -3339,7 +3558,7 @@ impl Gles {
             }
             "GetRenderbufferParameterivOES" => {
                 let (pname, out) = (a(1), a(2));
-                let Some(rb) = self.renderbuffers.get(&self.bound_renderbuffer) else {
+                let Some(rb) = self.renderbuffer_object().map(|o| o.lock()) else {
                     return Ok(0);
                 };
                 let v = match pname {
@@ -3358,8 +3577,12 @@ impl Gles {
                     return Ok(0);
                 }
                 for i in 0..n {
-                    let id = self.next_framebuffer;
-                    self.next_framebuffer += 1;
+                    let Some(id) =
+                        Self::unused_name(&mut self.next_framebuffer, &self.framebuffers)
+                    else {
+                        self.set_error(GL_OUT_OF_MEMORY);
+                        return Ok(0);
+                    };
                     self.framebuffers.insert(id, Framebuffer::empty());
                     mem.write_u32(out + i * 4, id)?;
                 }
@@ -3413,109 +3636,52 @@ impl Gles {
                     self.set_error(GL_INVALID_ENUM);
                     return Ok(0);
                 }
-                if texture == 0 {
-                    if let Some(fb) = self.framebuffers.get_mut(&id) {
-                        match attachment {
-                            GL_COLOR_ATTACHMENT0_OES => {
-                                fb.color = 0;
-                                fb.color_level = 0;
-                                fb.color_target = GL_TEXTURE_2D;
-                            }
-                            GL_DEPTH_ATTACHMENT_OES => {
-                                fb.depth = None;
-                                fb.depth_texture = None;
-                                fb.depth_target = GL_TEXTURE_2D;
-                            }
-                            GL_STENCIL_ATTACHMENT_OES => {
-                                fb.stencil = None;
-                                fb.stencil_texture = None;
-                                fb.stencil_target = GL_TEXTURE_2D;
-                            }
-                            _ => {}
-                        }
-                    }
-                    return Ok(0);
-                }
-                let Some((w, h)) = self
-                    .textures
-                    .get(&texture)
-                    .and_then(|t| t.level_size(level))
-                else {
-                    self.set_error(GL_INVALID_OPERATION);
-                    return Ok(0);
+                let slot = match attachment {
+                    GL_COLOR_ATTACHMENT0_OES => 0,
+                    GL_DEPTH_ATTACHMENT_OES => 1,
+                    _ => 2,
                 };
-                match attachment {
-                    GL_COLOR_ATTACHMENT0_OES => {
-                        let Some(rgba) = self
-                            .textures
-                            .get(&texture)
-                            .and_then(|t| t.face_rgba(textarget, level))
-                        else {
-                            self.set_error(GL_INVALID_OPERATION);
-                            return Ok(0);
-                        };
-                        let Some(fb) = self.framebuffers.get_mut(&id) else {
-                            return Ok(0);
-                        };
-                        fb.color = texture;
-                        fb.color_level = level;
-                        fb.color_target = textarget;
-                        fb.surface = Surface {
-                            width: w,
-                            height: h,
-                            rgba,
-                            depth: vec![1.0; (w * h) as usize],
-                            kind: SurfaceKind::Pbuffer,
-                            target: None,
-                            stencil: vec![0u8; (w * h) as usize],
-                            swap_behavior: EGL_BUFFER_DESTROYED,
-                            texture_format: EGL_TEXTURE_RGBA,
-                            texture_target: EGL_TEXTURE_2D,
-                            dirty: None,
-                        };
+                let object = if texture == 0 {
+                    None
+                } else {
+                    let Some(object) = self.textures.object(texture) else {
+                        self.set_error(GL_INVALID_OPERATION);
+                        return Ok(0);
+                    };
+                    let expected = if textarget == GL_TEXTURE_2D {
+                        GL_TEXTURE_2D
+                    } else {
+                        GL_TEXTURE_CUBE_MAP
+                    };
+                    if object.lock().target != expected {
+                        self.set_error(GL_INVALID_OPERATION);
+                        return Ok(0);
                     }
-                    GL_DEPTH_ATTACHMENT_OES => {
-                        if self
-                            .textures
-                            .get(&texture)
-                            .and_then(|t| t.face_depth(textarget, level))
-                            .is_none()
-                        {
-                            self.set_error(GL_INVALID_OPERATION);
-                            return Ok(0);
+                    Some(object)
+                };
+                if let Some(fb) = self.framebuffers.get_mut(&id) {
+                    fb.texture_objects[slot] = object;
+                    match slot {
+                        0 => {
+                            fb.color = texture;
+                            fb.color_level = level;
+                            fb.color_target = textarget;
                         }
-                        let Some(fb) = self.framebuffers.get_mut(&id) else {
-                            return Ok(0);
-                        };
-                        fb.depth = None;
-                        fb.depth_texture = Some((texture, level));
-                        fb.depth_target = textarget;
-                        if fb.color == 0 && (fb.surface.width, fb.surface.height) != (w, h) {
-                            fb.surface = Surface::new(w, h, SurfaceKind::Pbuffer);
+                        1 => {
+                            fb.depth = None;
+                            fb.depth_texture = (texture != 0).then_some((texture, level));
+                            fb.depth_target = textarget;
+                            fb.renderbuffer_objects[0] = None;
+                        }
+                        _ => {
+                            fb.stencil = None;
+                            fb.stencil_texture = (texture != 0).then_some((texture, level));
+                            fb.stencil_target = textarget;
+                            fb.renderbuffer_objects[1] = None;
                         }
                     }
-                    GL_STENCIL_ATTACHMENT_OES => {
-                        if self
-                            .textures
-                            .get(&texture)
-                            .and_then(|t| t.face_stencil(textarget, level))
-                            .is_none()
-                        {
-                            self.set_error(GL_INVALID_OPERATION);
-                            return Ok(0);
-                        }
-                        let Some(fb) = self.framebuffers.get_mut(&id) else {
-                            return Ok(0);
-                        };
-                        fb.stencil = None;
-                        fb.stencil_texture = Some((texture, level));
-                        fb.stencil_target = textarget;
-                        if fb.color == 0 && (fb.surface.width, fb.surface.height) != (w, h) {
-                            fb.surface = Surface::new(w, h, SurfaceKind::Pbuffer);
-                        }
-                    }
-                    _ => {}
                 }
+                self.sync_framebuffer_color();
                 Ok(0)
             }
             // `int IsFramebufferOES(IGLES11ExtPak*, AEEGLuint framebuffer, AEEGLboolean *ret)`
@@ -3595,70 +3761,7 @@ impl Gles {
                 if a(0) != GL_FRAMEBUFFER_OES {
                     return Ok(0);
                 }
-                if self.bound_framebuffer == 0 {
-                    return Ok(GL_FRAMEBUFFER_COMPLETE_OES);
-                }
-                let Some(fb) = self.framebuffers.get(&self.bound_framebuffer) else {
-                    return Ok(GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT_OES);
-                };
-                if fb.color == 0
-                    && fb.depth.is_none()
-                    && fb.stencil.is_none()
-                    && fb.depth_texture.is_none()
-                    && fb.stencil_texture.is_none()
-                {
-                    return Ok(GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT_OES);
-                }
-                let mut sizes = Vec::new();
-                if fb.color != 0 {
-                    let Some(t) = self.textures.get(&fb.color) else {
-                        return Ok(GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES);
-                    };
-                    let Some((w, h)) = t.level_size(fb.color_level) else {
-                        return Ok(GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES);
-                    };
-                    if t.face_rgba(fb.color_target, fb.color_level).is_none() {
-                        return Ok(GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES);
-                    }
-                    sizes.push((w, h));
-                }
-                if let Some((texture, level)) = fb.depth_texture {
-                    let Some(t) = self.textures.get(&texture) else {
-                        return Ok(GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES);
-                    };
-                    let Some((w, h)) = t.level_size(level) else {
-                        return Ok(GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES);
-                    };
-                    if t.face_depth(fb.depth_target, level).is_none() {
-                        return Ok(GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES);
-                    }
-                    sizes.push((w, h));
-                }
-                if let Some((texture, level)) = fb.stencil_texture {
-                    let Some(t) = self.textures.get(&texture) else {
-                        return Ok(GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES);
-                    };
-                    let Some((w, h)) = t.level_size(level) else {
-                        return Ok(GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES);
-                    };
-                    if t.face_stencil(fb.stencil_target, level).is_none() {
-                        return Ok(GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES);
-                    }
-                    sizes.push((w, h));
-                }
-                for rb in [fb.depth, fb.stencil].into_iter().flatten() {
-                    let Some(r) = self.renderbuffers.get(&rb) else {
-                        return Ok(GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES);
-                    };
-                    if r.width == 0 || r.height == 0 {
-                        return Ok(GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT_OES);
-                    }
-                    sizes.push((r.width, r.height));
-                }
-                if sizes.windows(2).any(|w| w[0] != w[1]) {
-                    return Ok(GL_FRAMEBUFFER_INCOMPLETE_DIMENSIONS_OES);
-                }
-                Ok(GL_FRAMEBUFFER_COMPLETE_OES)
+                Ok(self.framebuffer_status(self.bound_framebuffer))
             }
 
             // ---- things not implemented yet, answered by name ----
@@ -3806,12 +3909,7 @@ fn is_fixed(name: &str) -> bool {
 fn is_tex_env_source(pname: u32) -> bool {
     matches!(
         pname,
-        GL_SRC0_RGB
-            | GL_SRC1_RGB
-            | GL_SRC2_RGB
-            | GL_SRC0_ALPHA
-            | GL_SRC1_ALPHA
-            | GL_SRC2_ALPHA
+        GL_SRC0_RGB | GL_SRC1_RGB | GL_SRC2_RGB | GL_SRC0_ALPHA | GL_SRC1_ALPHA | GL_SRC2_ALPHA
     )
 }
 

@@ -1738,8 +1738,9 @@ impl Runtime {
                         }
                         self.drop_image_raster(this)?;
                         self.images.insert(this, rasters[0]);
+                        let rop = self.image_default_rop(rasters[0]);
                         let parm = self.image_parm.entry(this).or_default();
-                        parm.rop = self.display.default_rop(rasters[0]);
+                        parm.rop = rop;
                         parm.frames = Some(animation.frames.len() as i32);
                         parm.cx_frame = Some(animation.frames[0].width as i32);
                         self.image_frames.insert(
@@ -1762,8 +1763,8 @@ impl Runtime {
                         // here; reusing it keeps `SetStream` from inflating it a second time.
                         if let Some(frame) = animation.frames.into_iter().next() {
                             let src = self.raster(&frame)?;
-                            self.image_parm.entry(this).or_default().rop =
-                                self.display.default_rop(src);
+                            let rop = self.image_default_rop(src);
+                            self.image_parm.entry(this).or_default().rop = rop;
                             self.drop_image_raster(this)?;
                             self.images.insert(this, src);
                             self.queue_image_notify(this);
@@ -1780,8 +1781,8 @@ impl Runtime {
                         // creation, so this is where its default raster op is chosen — and it is
                         // chosen the same way, from what the file named. Other parameters the caller
                         // already set (a portion of a sheet, a display) are kept.
-                        self.image_parm.entry(this).or_default().rop =
-                            self.display.default_rop(src);
+                        let rop = self.image_default_rop(src);
+                        self.image_parm.entry(this).or_default().rop = rop;
                         self.drop_image_raster(this)?;
                         self.images.insert(this, src);
                         self.queue_image_notify(this);

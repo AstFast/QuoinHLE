@@ -38,6 +38,7 @@ pub use generated::{
 /// `generated/` — that directory is owned by the other generator, which deletes every `.rs` in it
 /// that it did not just write. See the module's own header for what it does *not* claim.
 pub mod generations;
+pub mod mp;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ConstRef {
@@ -140,11 +141,12 @@ pub fn iface_index(name: &str) -> Option<usize> {
 }
 
 pub fn iface(name: &str) -> Option<&'static IfaceInfo> {
-    IFACES.iter().find(|i| i.name == resolve_alias(name))
+    let name = resolve_alias(name);
+    IFACES.iter().find(|i| i.name == name).or_else(|| mp::info_named(name))
 }
 
 pub fn iface_at(index: usize) -> Option<&'static IfaceInfo> {
-    IFACES.get(index)
+    IFACES.get(index).or_else(|| mp::info(index))
 }
 
 /// The vtable slot for a method by name, following inheritance.
@@ -664,6 +666,7 @@ pub const fn host_fn_id(index: u32) -> u32 {
 /// a block in `label_table`, a `vtable_*` builder in `hle`, its call site, and the entry in this
 /// file — and nothing checked that the five agreed. The checks in `HOST_BY_INDEX` are compile-time,
 /// so a sixth interface can now only be added *consistently*.
+#[derive(Clone, Copy)]
 pub struct HostIface {
     /// Where this table's slots live: `(index << 12) | slot`.
     pub index: usize,
@@ -680,6 +683,21 @@ pub struct HostIface {
 /// `label` writes each entry to its own row. The indices still descend from `PROC_IFACE` because
 /// the stub page is 16 MiB and the reserved ranges sit at the top of it — see the assert above.
 pub static HOST_IFACES: &[HostIface] = &[
+    mp::INTERFACES[0],
+    mp::INTERFACES[1],
+    mp::INTERFACES[2],
+    mp::INTERFACES[3],
+    mp::INTERFACES[4],
+    mp::INTERFACES[5],
+    mp::INTERFACES[6],
+    mp::INTERFACES[7],
+    mp::INTERFACES[8],
+    mp::INTERFACES[9],
+    mp::INTERFACES[10],
+    mp::INTERFACES[11],
+    mp::INTERFACES[12],
+    mp::INTERFACES[13],
+    mp::INTERFACES[14],
     HostIface {
         index: PORT1_IFACE,
         names: &["IPort1"],
@@ -950,8 +968,7 @@ pub fn iface_name_of(id: u32) -> Option<&'static str> {
 }
 
 pub fn method(id: u32) -> Option<&'static MethodInfo> {
-    IFACES
-        .get(iface_of_method_id(id))?
+    iface_at(iface_of_method_id(id))?
         .methods
         .get(slot_of_method_id(id) as usize)
 }

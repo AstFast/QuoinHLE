@@ -1448,6 +1448,20 @@ impl Runtime {
         state.current.min(count - 1)
     }
 
+    pub(crate) fn image_default_rop(&self, source: u32) -> u32 {
+        // Older image viewers promise COPY; newer viewers select from the decoded transparency.
+        // The resolved SDK generation includes the carrier profile's choice, independently of the
+        // firmware identity. A caller's later IPARM_ROP still overrides this loading-time default.
+        match self.device.service_spec {
+            crate::spec::SpecId::Classic1_1
+            | crate::spec::SpecId::Classic1_2
+            | crate::spec::SpecId::Classic2_0
+            | crate::spec::SpecId::Classic3_1 => g::AEE_RO_COPY,
+            crate::spec::SpecId::Classic4_0 | crate::spec::SpecId::Mp7_12 =>
+                self.display.default_rop(source),
+        }
+    }
+
     /// Copy an image onto the applet's screen, which is all `IImage::Draw` asks for.
     ///
     /// `frame` is the `nFrame` of `IImage::DrawFrame`; plain `Draw` is frame 0. The frame is picked

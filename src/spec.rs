@@ -17,9 +17,8 @@
 //! `1.2.3` on a carrier handset and `2.0` on a carrier one are both real combinations, so a single enum
 //! would have to spell out every pair; two axes keep the table linear.
 //!
-//! **Nothing here changes behaviour yet.** This module resolves names and reports them; the
-//! generation's structure sizes, published-interface set and semantics are filled in by the stages
-//! that consume them, and a run that names no generation keeps every answer it gives today.
+//! Consumers use the resolved generation for structure sizes, interface layouts and SDK semantics.
+//! Carrier extensions remain a separate axis; an unspecified generation uses the default spec.
 //!
 //! ```json
 //! { "version": "1.2", "platform": "classic-1.2.3", "carrier": "ktf" }

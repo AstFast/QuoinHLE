@@ -125,12 +125,12 @@ pub(crate) fn mix_clip(a: &ClipVertex, b: &ClipVertex, t: f32) -> ClipVertex {
 pub(crate) fn stencil_pass(func: u32, value: u32, reference: u32) -> bool {
     match func {
         GL_NEVER => false,
-        GL_LESS => value < reference,
+        GL_LESS => reference < value,
         GL_EQUAL => value == reference,
-        GL_LEQUAL => value <= reference,
-        GL_GREATER => value > reference,
+        GL_LEQUAL => reference <= value,
+        GL_GREATER => reference > value,
         GL_NOTEQUAL => value != reference,
-        GL_GEQUAL => value >= reference,
+        GL_GEQUAL => reference >= value,
         GL_ALWAYS => true,
         _ => false,
     }

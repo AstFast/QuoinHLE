@@ -362,7 +362,7 @@ impl<'a> Container<'a> {
         let raw = self.bytes.get(start..stop).ok_or_else(|| {
             Error::Malformed(format!("resource {kind}/{id} lies outside the file"))
         })?;
-        if kind != RESTYPE_STRING && kind != RESTYPE_IMAGE {
+        if (kind != RESTYPE_STRING && kind != RESTYPE_IMAGE) || raw.len() < 2 {
             // A binary resource is its payload from the first byte — the sample set shows the property
             // block belongs to the two kinds the shell hands back as objects and as text.
             return Ok(Resource {

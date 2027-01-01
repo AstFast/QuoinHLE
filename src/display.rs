@@ -414,7 +414,7 @@ impl AlphaMap {
     }
 
     /// The alpha of one pixel; a coordinate the map does not cover is opaque, not invisible.
-    fn at(&self, x: usize, y: usize) -> u8 {
+    pub(crate) fn at(&self, x: usize, y: usize) -> u8 {
         self.bytes
             .get(y * self.width + x)
             .copied()
@@ -1838,6 +1838,27 @@ impl Display {
         prc: u32,
         flags: u32,
     ) -> HResult<u32> {
+        self.draw_hfont_text_into(mem, face, dst, text, nchars, x, y, fg, bg, prc, flags, 0)
+    }
+
+    /// IHFont can override the caller's native foreground with an RGBA colour.
+    /// Keeping this in the glyph pass preserves clipping and indexed destinations.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_hfont_text_into(
+        &mut self,
+        mem: &mut Mem,
+        face: &Face,
+        dst: u32,
+        text: u32,
+        nchars: i32,
+        x: i32,
+        y: i32,
+        fg: u32,
+        bg: u32,
+        prc: u32,
+        flags: u32,
+        rgba: u32,
+    ) -> HResult<u32> {
         let font = face;
         let b = self
             .bitmap(dst)
@@ -1882,7 +1903,13 @@ impl Display {
         // whose glyphs fall wholly outside `area`, draws nothing — and a call that draws nothing must
         // not fault on a table entry it never used, which is the rule `draw_pixel`, `fill_rect`,
         // `h_scanline` and `set_pixels` already keep at their doors.
-        let mut ink = Ink::stored(fg);
+        let mut ink = if rgba == 0 {
+            Ink::stored(fg)
+        } else {
+            let mut ink = Ink::colour(rgb_to_native(rgba));
+            ink.opacity = rgba as u8;
+            ink
+        };
         // "When `IFONT_DRAW_TRANSPARENT` is specified, only the foreground (the glyph) is drawn and the
         // background is not filled. Otherwise, the background area of each character cell is also drawn."
         // Undefined flag bits are ignored rather than refused.
@@ -2013,8 +2040,20 @@ impl Display {
                 }
                 // Resolved here, not at the call's door: a cell with no ink never reaches this
                 // line, and on an indexed destination resolving the ink is a read of `pRGB`.
-                let ink = ink.of(dest, mem)?;
-                self.put(mem, dest, px, py, ink, g::AEE_RO_COPY, Some(&mut *memo))?;
+                let opacity = ink.opacity;
+                if opacity != 0 {
+                    let colour = ink.of(dest, mem)?;
+                    self.lay(
+                        mem,
+                        dest,
+                        px,
+                        py,
+                        colour,
+                        opacity,
+                        g::AEE_RO_COPY,
+                        Some(&mut *memo),
+                    )?;
+                }
             }
         }
         Ok(())
@@ -2301,8 +2340,20 @@ impl Display {
                     // Resolved at the first pixel that survives the clip. A blank row, or one
                     // wholly outside the area, never gets here — and on an indexed destination
                     // resolving the ink is a read of `pRGB` the call does not need.
-                    let ink = ink.of(dest, mem)?;
-                    self.put(mem, dest, px, py, ink, g::AEE_RO_COPY, Some(&mut *memo))?;
+                    let opacity = ink.opacity;
+                    if opacity != 0 {
+                        let colour = ink.of(dest, mem)?;
+                        self.lay(
+                            mem,
+                            dest,
+                            px,
+                            py,
+                            colour,
+                            opacity,
+                            g::AEE_RO_COPY,
+                            Some(&mut *memo),
+                        )?;
+                    }
                 }
             }
         }
@@ -3042,7 +3093,11 @@ impl Display {
         // Read once per blit: the map belongs to the source picture, and holding an `Arc` here is
         // what lets the loops below consult it while `self` is busy writing. It is also what decides
         // whether `AEE_RO_BLEND` can be carried out at all — see the gate below.
-        let alpha = self.picture_alpha(src.obj, src.width as usize);
+        let alpha = if rop == g::AEE_RO_COPY {
+            None
+        } else {
+            self.picture_alpha(src.obj, src.width as usize)
+        };
         // `rop_supported` is the word-level table: ops that combine two packed 565 words. BLEND is
         // not one of those — it composites by the source's coverage, which lives in `alpha` — so it
         // is allowed exactly when the source names a coverage, and still said out loud when the
@@ -3739,12 +3794,44 @@ impl Display {
         if made.width > 0 && made.height > 0 {
             self.pixel_owner.insert(made.px, addr);
         }
-        // `DIB_NewEx` carries `ncTransparent` across. The **field** is what gets copied, not the
-        // record's colour: a pack reads this number back through `GetTransparencyColor`, and an index
+        // The header requires the compatible surface to inherit `ncTransparent`. The field is
+        // copied, not its colour: a pack reads it back through `GetTransparencyColor`, and an index
         // that went out through `NativeToRGB`/`RGBToNative` does not always come back as itself.
         let at = abi::offset_of("IDIB", "ncTransparent").expect("IDIB is in the tables");
         let trans = mem.read_u32(obj + at)?;
         self.transparency(mem, addr, trans)?;
+        let made = self.bitmap(addr).ok_or(HleError::NotAnObject { addr })?;
+        // A new compatible bitmap is also a scratch target for transparent image draws. Start
+        // it in the inherited key, so skipped pixels remain transparent when a caller reads the
+        // raw buffer and builds another keyed sprite. Zeroing it leaves an opaque black rectangle.
+        // These are stored values, not colours: duplicate palette colours may name distinct keys.
+        if made.width != 0 && made.height != 0 && made.depth != 0 && made.trans != 0 {
+            let mask = if made.depth == 32 { u32::MAX } else { (1u32 << made.depth) - 1 };
+            if made.trans <= mask {
+                let mut row = vec![0u8; row_bytes(made.width, made.depth) as usize];
+                match made.depth {
+                    1 => row.fill(0xff),
+                    4 => row.fill((made.trans as u8) * 0x11),
+                    8 => row.fill(made.trans as u8),
+                    16 => {
+                        for pixel in row.chunks_exact_mut(2) {
+                            pixel.copy_from_slice(&(made.trans as u16).to_le_bytes());
+                        }
+                    }
+                    32 => {
+                        for pixel in row.chunks_exact_mut(4) {
+                            pixel.copy_from_slice(&made.trans.to_le_bytes());
+                        }
+                    }
+                    _ => unreachable!("new bitmap depth was validated"),
+                }
+                for y in 0..u32::from(made.height) {
+                    mem.write_bytes(made.row_start(y), &row)?;
+                }
+            } else {
+                self.note(format!("compatible bitmap has no representable transparency key: depth={} key={:#x}", made.depth, made.trans));
+            }
+        }
         Ok(addr)
     }
 
@@ -4300,6 +4387,7 @@ struct Ink {
     raw: Native,
     /// The colour it stands for, once something has asked.
     resolved: Option<Native>,
+    opacity: u8,
 }
 
 impl Ink {
@@ -4308,6 +4396,7 @@ impl Ink {
         Self {
             raw: colour,
             resolved: Some(colour),
+            opacity: 255,
         }
     }
 
@@ -4316,6 +4405,7 @@ impl Ink {
         Self {
             raw: value,
             resolved: None,
+            opacity: 255,
         }
     }
 
@@ -4519,15 +4609,17 @@ fn source_pixel(
     let Some(stored) = read_stored(mem, src, sx, sy)? else {
         return Ok(None);
     };
-    // Coverage first, and it is the authority when the picture has one. The colour key is a *separate*
+    // COPY transfers stored colours even when the decoder supplied coverage. Other image drawing
+    // modes consult that coverage; this also keeps an explicit COPY override meaningful.
+    // The colour key is a *separate*
     // claim the pack makes (`IBitmap::SetTransparencyColor`, `IDIB::ncTransparent`) and it stays in
     // force for every picture without a map — sprites keyed on magenta, usually.
     // Keying on top of a map would drop pixels the file never said were transparent, and a rastered
     // picture's key defaults to magenta, so any exact-magenta pixel in alpha art would vanish the
     // moment the decoder's default op became `AEE_RO_TRANSPARENT`.
     let a = match alpha {
-        Some(map) => map.at(sx.max(0) as usize, sy.max(0) as usize),
-        None => {
+        Some(map) if rop != g::AEE_RO_COPY => map.at(sx.max(0) as usize, sy.max(0) as usize),
+        _ => {
             // The header source bitmap of a transparent bit blit operation." The key therefore belongs to `src`,
             // even when the destination's `ncTransparent` names a different value in its own table.
             if rop == g::AEE_RO_TRANSPARENT && stored == src.trans {

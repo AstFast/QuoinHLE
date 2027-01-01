@@ -144,6 +144,9 @@ impl Runtime {
 
     /// `DetectType(buf, &size, 0, &mime)` followed by `GetHandler(AEECLSID_MEDIA, mime)`, or 0.
     pub(crate) fn media_util_class_of(&mut self, bytes: &[u8]) -> u32 {
+        if self.mp_video_probe(bytes) {
+            return g::AEECLSID_MEDIAMPEG4;
+        }
         match crate::resource::sniff(bytes).or_else(|| crate::audio::sniff(bytes)) {
             Some(mime) => self.reg_lookup(g::AEECLSID_MEDIA, mime).unwrap_or(0),
             None => 0,
@@ -186,6 +189,19 @@ impl Runtime {
                 let found = self.media_util_find_class(pmd)?;
                 if found >= MM_EBADMEDIADATA && found < 0x0100_0000 {
                     return Ok(found);
+                }
+                if found == g::AEECLSID_MEDIAMPEG4 {
+                    let result = self.mp_create(found, ppm)?;
+                    if result != 0 {
+                        return Ok(result);
+                    }
+                    let object = self.cpu.mem.read_u32(ppm)?;
+                    let result = self.mp_video_data(object, pmd)?;
+                    if result != 0 {
+                        self.mp_invoke(object, 1, &[])?;
+                        self.cpu.mem.write_u32(ppm, 0)?;
+                    }
+                    return Ok(result);
                 }
                 let obj = if found == 0 {
                     0

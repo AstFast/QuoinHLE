@@ -4,6 +4,51 @@ use super::helpers::*;
 use super::*;
 
 impl Gles {
+    // Explicitly bound object names share the namespace with generated names.
+    // Probe at most the occupied count plus one, even when the counter wraps.
+    pub(super) fn unused_name<T>(next: &mut u32, objects: &HashMap<u32, T>) -> Option<u32> {
+        for _ in 0..=objects.len() {
+            let candidate = (*next).max(1);
+            *next = candidate.wrapping_add(1).max(1);
+            if !objects.contains_key(&candidate) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+    pub(super) fn collect_buffers(&mut self, mem: &mut Mem) {
+        self.retired_buffers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|buffer| {
+                if Arc::strong_count(&buffer.data) == 1 {
+                    mem.free(buffer.get().addr);
+                    false
+                } else {
+                    true
+                }
+            });
+    }
+
+    pub(super) fn detach_buffer_arrays(&mut self, buffer: &BufferRef) {
+        for array in [
+            &mut self.client.vertex,
+            &mut self.client.color,
+            &mut self.client.normal,
+            &mut self.client.point_size,
+            &mut self.client.matrix_index,
+            &mut self.client.weight,
+        ]
+        .into_iter()
+        .chain(self.client_tex.iter_mut())
+        {
+            if let Some(array) = array.as_mut() {
+                if array.buffer.as_ref().is_some_and(|b| b.same(buffer)) {
+                    array.buffer = None;
+                }
+            }
+        }
+    }
     /// Record the first error a call raises. GL reports the earliest unread one, so a later
     /// call must not overwrite a value the guest has not read yet.
     pub(super) fn set_error(&mut self, code: u32) {
@@ -39,7 +84,7 @@ impl Gles {
 
     /// Apply one `glTexParameter*` value. The scalar and vector entry points differ only in
     /// how they read the value; the state they write is the same four enums.
-    pub(super) fn set_tex_parameter(&mut self, pname: u32, value: u32) {
+    pub(super) fn set_tex_parameter(&mut self, target: u32, pname: u32, value: u32) {
         let valid = match pname {
             // The anisotropic extension makes a ratio outside the supported range a value error,
             // not a name the enum does not contain.
@@ -50,7 +95,8 @@ impl Gles {
                 }
                 true
             }
-            GL_TEXTURE_MAG_FILTER | GL_TEXTURE_MIN_FILTER => is_filter(value),
+            GL_TEXTURE_MAG_FILTER => matches!(value, GL_NEAREST | GL_LINEAR),
+            GL_TEXTURE_MIN_FILTER => is_filter(value),
             GL_TEXTURE_WRAP_S | GL_TEXTURE_WRAP_T => is_wrap(value),
             _ => false,
         };
@@ -59,7 +105,8 @@ impl Gles {
             return;
         }
         let unit = self.active_texture;
-        if let Some(t) = self.textures.get_mut(&self.bound_texture[unit]) {
+        {
+            let mut t = self.api_texture(unit, target);
             match pname {
                 GL_TEXTURE_MAG_FILTER => t.mag = value,
                 GL_TEXTURE_MIN_FILTER => t.min = value,
@@ -72,17 +119,69 @@ impl Gles {
     }
 
     /// One `IGLES10`/`IGLES11` slot. `egl` is the surface state the draw calls land in.
-    pub(super) fn clear_client(&mut self, cap: u32) {
+    pub(super) fn matrix_index(&self) -> usize {
+        if self.mode == 2 {
+            2 + self.active_texture
+        } else {
+            self.mode
+        }
+    }
+
+    pub(super) fn client_array_enabled(&self, cap: u32) -> Option<bool> {
+        Some(match cap {
+            GL_VERTEX_ARRAY => self.client.enabled[0],
+            GL_COLOR_ARRAY => self.client.enabled[1],
+            GL_NORMAL_ARRAY => self.client.enabled[2],
+            GL_POINT_SIZE_ARRAY_OES => self.client.enabled[3],
+            GL_MATRIX_INDEX_ARRAY_OES => self.client.enabled[4],
+            GL_WEIGHT_ARRAY_OES => self.client.enabled[5],
+            GL_TEXTURE_COORD_ARRAY => self.client_tex_enabled[self.client_active_texture],
+            _ => return None,
+        })
+    }
+
+    pub(super) fn set_client_enabled(&mut self, cap: u32, on: bool) {
         match cap {
-            GL_VERTEX_ARRAY => self.client.vertex = None,
-            GL_COLOR_ARRAY => self.client.color = None,
-            GL_NORMAL_ARRAY => self.client.normal = None,
-            GL_TEXTURE_COORD_ARRAY => self.client_tex[self.client_active_texture] = None,
-            GL_POINT_SIZE_ARRAY_OES => self.client.point_size = None,
-            GL_MATRIX_INDEX_ARRAY_OES => self.client.matrix_index = None,
-            GL_WEIGHT_ARRAY_OES => self.client.weight = None,
+            GL_VERTEX_ARRAY => self.client.enabled[0] = on,
+            GL_COLOR_ARRAY => self.client.enabled[1] = on,
+            GL_NORMAL_ARRAY => self.client.enabled[2] = on,
+            GL_POINT_SIZE_ARRAY_OES => self.client.enabled[3] = on,
+            GL_MATRIX_INDEX_ARRAY_OES => self.client.enabled[4] = on,
+            GL_WEIGHT_ARRAY_OES => self.client.enabled[5] = on,
+            GL_TEXTURE_COORD_ARRAY => self.client_tex_enabled[self.client_active_texture] = on,
             _ => {}
         }
+    }
+
+    // Object names and signed integer state must not pass through f32: names
+    // above 2^24 lose bits, and an unsigned cast discards negative coordinates.
+    pub(super) fn integer_state(&self, pname: u32) -> Option<Vec<u32>> {
+        let binding = |a: Option<&Array>| a.and_then(|a| a.buffer.as_ref()).map_or(0, |b| b.id);
+        let value = match pname {
+            GL_VIEWPORT => return Some(self.viewport.map(|n| n as u32).to_vec()),
+            GL_SCISSOR_BOX => return Some(self.scissor.map(|n| n as u32).to_vec()),
+            GL_TEXTURE_BINDING_2D => self.bound_texture[self.active_texture],
+            GL_TEXTURE_BINDING_CUBE_MAP => self.bound_cube_texture[self.active_texture],
+            GL_ARRAY_BUFFER_BINDING => self.bound_buffer_id[0],
+            GL_ELEMENT_ARRAY_BUFFER_BINDING => self.bound_buffer_id[1],
+            GL_FRAMEBUFFER_BINDING_OES => self.bound_framebuffer,
+            GL_RENDERBUFFER_BINDING_OES => self.bound_renderbuffer,
+            0x8896 => binding(self.client.vertex.as_ref()),
+            0x8897 => binding(self.client.normal.as_ref()),
+            0x8898 => binding(self.client.color.as_ref()),
+            0x889a => binding(self.client_tex[self.client_active_texture].as_ref()),
+            0x8b9f => binding(self.client.point_size.as_ref()),
+            0x889e => binding(self.client.weight.as_ref()),
+            0x8b9e => binding(self.client.matrix_index.as_ref()),
+            0x0ba3 => self.matrices[0].stack.len() as u32 + 1,
+            0x0ba4 => self.matrices[1].stack.len() as u32 + 1,
+            0x0ba5 => self.matrices[2 + self.active_texture].stack.len() as u32 + 1,
+            0x0b97 => self.stencil_ref as u32,
+            0x0b93 => self.stencil_value_mask,
+            0x0b98 => self.stencil_write_mask,
+            cap => return self.client_array_enabled(cap).map(|v| vec![v as u32]),
+        };
+        Some(vec![value])
     }
 
     pub(super) fn read_matrix(&self, ptr: u32, fixed: bool, mem: &Mem) -> HResult<Mat4> {
@@ -117,12 +216,91 @@ impl Gles {
         });
     }
 
+    // Validate captured buffer stores before any guest read. Otherwise an array
+    // running past its VBO can silently read the neighbouring heap node instead.
+    pub(super) fn array_ranges_valid(&self, first: u32, count: u32) -> bool {
+        if count == 0 {
+            return true;
+        }
+        let Some(last) = first.checked_add(count - 1) else {
+            return false;
+        };
+        let arrays = [
+            self.client.vertex.as_ref(),
+            self.client.color.as_ref(),
+            self.client.normal.as_ref(),
+            self.client.point_size.as_ref(),
+            self.client.matrix_index.as_ref(),
+            self.client.weight.as_ref(),
+        ];
+        let arrays = arrays.into_iter().zip(self.client.enabled).chain(
+            self.client_tex
+                .iter()
+                .map(Option::as_ref)
+                .zip(self.client_tex_enabled),
+        );
+        for (array, enabled) in arrays {
+            if !enabled {
+                continue;
+            }
+            let Some(array) = array else {
+                return false;
+            };
+            let Some(width) = (array.size as u32).checked_mul(type_size(array.ty)) else {
+                return false;
+            };
+            let stride = if array.stride > 0 {
+                array.stride as u32
+            } else {
+                width
+            };
+            let end = last
+                .checked_mul(stride)
+                .and_then(|n| array.ptr.checked_add(n))
+                .and_then(|n| n.checked_add(width));
+            let Some(end) = end else {
+                return false;
+            };
+            if let Some(buffer) = &array.buffer {
+                let buffer = buffer.get();
+                if end > buffer.size || buffer.addr.checked_add(end).is_none() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     pub(super) fn read_arrays(&self, first: u32, count: u32, mem: &Mem) -> HResult<Vec<Vertex>> {
-        let Some(v) = self.client.vertex else {
+        let Some(v) = self
+            .client
+            .vertex
+            .as_ref()
+            .filter(|_| self.client.enabled[0])
+        else {
             return Ok(Vec::new());
         };
         // When an array buffer is bound, the pointer slots name offsets into it.
-        let vbase = self.bound_buffer[0];
+        let buffer_base = |array: &Array| array.buffer.as_ref().map(|b| b.get().addr).unwrap_or(0);
+        let vbase = buffer_base(v);
+        let color_base = self.client.color.as_ref().map(buffer_base).unwrap_or(0);
+        let normal_base = self.client.normal.as_ref().map(buffer_base).unwrap_or(0);
+        let point_base = self
+            .client
+            .point_size
+            .as_ref()
+            .map(buffer_base)
+            .unwrap_or(0);
+        let matrix_base = self
+            .client
+            .matrix_index
+            .as_ref()
+            .map(buffer_base)
+            .unwrap_or(0);
+        let weight_base = self.client.weight.as_ref().map(buffer_base).unwrap_or(0);
+        let tex_bases: [u32; 4] = std::array::from_fn(|unit| {
+            self.client_tex[unit].as_ref().map(buffer_base).unwrap_or(0)
+        });
         // A component is as wide as its type says, and an absent stride names tightly packed
         // components — not the four-byte slots a `GLfloat` array happens to use. The two are
         // the same only for `GL_FLOAT`/`GL_FIXED`; byte and short arrays are the ones this
@@ -157,7 +335,12 @@ impl Gles {
                     w = read_component(mem, base + 3 * vstep, v.ty)?;
                 }
             }
-            let color = match self.client.color {
+            let color = match self
+                .client
+                .color
+                .as_ref()
+                .filter(|_| self.client.enabled[1])
+            {
                 Some(c) => {
                     let step = type_size(c.ty);
                     let s = if c.stride > 0 {
@@ -165,7 +348,7 @@ impl Gles {
                     } else {
                         c.size.max(1) as u32 * step
                     };
-                    let b = vbase
+                    let b = color_base
                         .saturating_add(c.ptr)
                         .saturating_add(first.saturating_add(i).saturating_mul(s));
                     // The components an omitted size leaves out default to zero, alpha to one.
@@ -181,34 +364,44 @@ impl Gles {
             let mut tex_r = self.current.tex_r;
             let mut tex_q = self.current.tex_q;
             for unit in 0..self.texture_units() {
-                if let Some(t) = self.client_tex[unit] {
+                if let Some(t) = self.client_tex[unit]
+                    .as_ref()
+                    .filter(|_| self.client_tex_enabled[unit])
+                {
+                    tex_r[unit] = 0.0;
+                    tex_q[unit] = 1.0;
                     let step = type_size(t.ty);
                     let s = if t.stride > 0 {
                         t.stride as u32
                     } else {
                         t.size.max(1) as u32 * step
                     };
-                    let b = vbase
+                    let b = tex_bases[unit]
                         .saturating_add(t.ptr)
                         .saturating_add(first.saturating_add(i).saturating_mul(s));
                     let n = t.size.clamp(1, 4) as u32;
                     let mut coord = [0.0; 2];
                     if n > 0 {
-                        coord[0] = read_normalized_component(mem, b, t.ty)?;
+                        coord[0] = read_component(mem, b, t.ty)?;
                     }
                     if n > 1 {
-                        coord[1] = read_normalized_component(mem, b + step, t.ty)?;
+                        coord[1] = read_component(mem, b + step, t.ty)?;
                     }
                     if n > 2 {
-                        tex_r[unit] = read_normalized_component(mem, b + 2 * step, t.ty)?;
+                        tex_r[unit] = read_component(mem, b + 2 * step, t.ty)?;
                     }
                     if n > 3 {
-                        tex_q[unit] = read_normalized_component(mem, b + 3 * step, t.ty)?;
+                        tex_q[unit] = read_component(mem, b + 3 * step, t.ty)?;
                     }
                     tex[unit] = coord;
                 }
             }
-            let normal = match self.client.normal {
+            let normal = match self
+                .client
+                .normal
+                .as_ref()
+                .filter(|_| self.client.enabled[2])
+            {
                 Some(n) => {
                     let step = type_size(n.ty);
                     let s = if n.stride > 0 {
@@ -216,7 +409,7 @@ impl Gles {
                     } else {
                         3 * step
                     };
-                    let b = vbase
+                    let b = normal_base
                         .saturating_add(n.ptr)
                         .saturating_add(first.saturating_add(i).saturating_mul(s));
                     Vec3::new(
@@ -227,13 +420,18 @@ impl Gles {
                 }
                 None => self.current.normal,
             };
-            let point_size = match self.client.point_size {
+            let point_size = match self
+                .client
+                .point_size
+                .as_ref()
+                .filter(|_| self.client.enabled[3])
+            {
                 Some(p) => {
                     let step = type_size(p.ty);
                     let s = if p.stride > 0 { p.stride as u32 } else { step };
                     read_component(
                         mem,
-                        vbase
+                        point_base
                             .saturating_add(p.ptr)
                             .saturating_add(first.saturating_add(i).saturating_mul(s)),
                         p.ty,
@@ -245,14 +443,19 @@ impl Gles {
             let mut weights = [0.0f32; 4];
             let mut matrix_count = 0u32;
             if self.matrix_palette {
-                if let Some(m) = self.client.matrix_index {
+                if let Some(m) = self
+                    .client
+                    .matrix_index
+                    .as_ref()
+                    .filter(|_| self.client.enabled[4])
+                {
                     let step = type_size(m.ty);
                     let s = if m.stride > 0 {
                         m.stride as u32
                     } else {
                         m.size.max(1) as u32 * step
                     };
-                    let b = vbase
+                    let b = matrix_base
                         .saturating_add(m.ptr)
                         .saturating_add(first.saturating_add(i).saturating_mul(s));
                     let n = m.size.clamp(1, 4) as u32;
@@ -263,14 +466,19 @@ impl Gles {
                                 as u16;
                     }
                 }
-                if let Some(w) = self.client.weight {
+                if let Some(w) = self
+                    .client
+                    .weight
+                    .as_ref()
+                    .filter(|_| self.client.enabled[5])
+                {
                     let step = type_size(w.ty);
                     let s = if w.stride > 0 {
                         w.stride as u32
                     } else {
                         w.size.max(1) as u32 * step
                     };
-                    let b = vbase
+                    let b = weight_base
                         .saturating_add(w.ptr)
                         .saturating_add(first.saturating_add(i).saturating_mul(s));
                     let n = w.size.clamp(1, 4) as u32;
@@ -352,13 +560,20 @@ impl Gles {
     pub(super) fn take_draw_surface(&mut self, egl: &mut Egl) -> Option<DrawTarget> {
         if self.bound_framebuffer != 0 {
             let id = self.bound_framebuffer;
+            if self.framebuffer_status(id) != GL_FRAMEBUFFER_COMPLETE_OES {
+                self.set_error(GL_INVALID_FRAMEBUFFER_OPERATION_OES);
+                return None;
+            }
+            self.sync_framebuffer_color();
+            let texture_refs: [_; 3] = std::array::from_fn(|slot| self.attached_texture(id, slot));
+            let rb_refs: [_; 2] = std::array::from_fn(|slot| self.attached_renderbuffer(id, slot));
             let fb = self.framebuffers.get_mut(&id)?;
             let mut surface = std::mem::take(&mut fb.surface);
             let (depth, stencil) = (fb.depth, fb.stencil);
             let (depth_texture, stencil_texture) = (fb.depth_texture, fb.stencil_texture);
             let (depth_target, stencil_target) = (fb.depth_target, fb.stencil_target);
             let color_target = fb.color_target;
-            if let Some(rb) = depth.and_then(|rb| self.renderbuffers.get(&rb)) {
+            if let Some(rb) = rb_refs[0].as_ref().map(|o| o.lock()) {
                 copy_depth(
                     &rb.depth,
                     rb.width,
@@ -367,11 +582,12 @@ impl Gles {
                     surface.width,
                     surface.height,
                 );
-            } else if let Some((texture, level)) = depth_texture {
-                if let Some(t) = self.textures.get(&texture) {
-                    if let (Some((w, h)), Some(plane)) =
-                        (t.level_size(level), t.face_depth(depth_target, level))
-                    {
+            } else if let Some((_texture, level)) = depth_texture {
+                if let Some(t) = texture_refs[1].as_ref().map(|o| o.lock()) {
+                    if let (Some((w, h)), Some(plane)) = (
+                        t.face_size(depth_target, level),
+                        t.face_depth(depth_target, level),
+                    ) {
                         copy_depth(
                             plane,
                             w,
@@ -383,7 +599,7 @@ impl Gles {
                     }
                 }
             }
-            if let Some(rb) = stencil.and_then(|rb| self.renderbuffers.get(&rb)) {
+            if let Some(rb) = rb_refs[1].as_ref().map(|o| o.lock()) {
                 copy_stencil(
                     &rb.stencil,
                     rb.width,
@@ -392,11 +608,12 @@ impl Gles {
                     surface.width,
                     surface.height,
                 );
-            } else if let Some((texture, level)) = stencil_texture {
-                if let Some(t) = self.textures.get(&texture) {
-                    if let (Some((w, h)), Some(plane)) =
-                        (t.level_size(level), t.face_stencil(stencil_target, level))
-                    {
+            } else if let Some((_texture, level)) = stencil_texture {
+                if let Some(t) = texture_refs[2].as_ref().map(|o| o.lock()) {
+                    if let (Some((w, h)), Some(plane)) = (
+                        t.face_size(stencil_target, level),
+                        t.face_stencil(stencil_target, level),
+                    ) {
                         copy_stencil(
                             plane,
                             w,
@@ -445,57 +662,69 @@ impl Gles {
             color_level,
             color_target,
             framebuffer,
-            depth,
-            stencil,
+            depth: _,
+            stencil: _,
             depth_texture,
             stencil_texture,
             depth_target,
             stencil_target,
         } = target;
         if framebuffer != 0 {
-            if let Some(rb) = depth.and_then(|id| self.renderbuffers.get_mut(&id)) {
-                copy_depth(
-                    &surface.depth,
-                    surface.width,
-                    surface.height,
-                    &mut rb.depth,
-                    rb.width,
-                    rb.height,
-                );
-            } else if let Some((texture, level)) = depth_texture {
-                if let Some(t) = self.textures.get_mut(&texture) {
-                    if let Some((w, h)) = t.level_size(level) {
-                        if let Some(plane) = t.face_depth_mut(depth_target, level) {
-                            copy_depth(
-                                &surface.depth,
-                                surface.width,
-                                surface.height,
-                                plane.as_mut_slice(),
-                                w,
-                                h,
-                            );
-                        }
+            for slot in 0..2 {
+                let texture = if slot == 0 {
+                    depth_texture
+                } else {
+                    stencil_texture
+                };
+                let target = if slot == 0 {
+                    depth_target
+                } else {
+                    stencil_target
+                };
+                if let Some(object) = self.attached_renderbuffer(framebuffer, slot) {
+                    let mut rb = object.lock();
+                    let (w, h) = (rb.width, rb.height);
+                    if slot == 0 {
+                        copy_depth(
+                            &surface.depth,
+                            surface.width,
+                            surface.height,
+                            &mut rb.depth,
+                            w,
+                            h,
+                        );
+                    } else {
+                        copy_stencil(
+                            &surface.stencil,
+                            surface.width,
+                            surface.height,
+                            &mut rb.stencil,
+                            w,
+                            h,
+                        );
                     }
-                }
-            }
-            if let Some(rb) = stencil.and_then(|id| self.renderbuffers.get_mut(&id)) {
-                copy_stencil(
-                    &surface.stencil,
-                    surface.width,
-                    surface.height,
-                    &mut rb.stencil,
-                    rb.width,
-                    rb.height,
-                );
-            } else if let Some((texture, level)) = stencil_texture {
-                if let Some(t) = self.textures.get_mut(&texture) {
-                    if let Some((w, h)) = t.level_size(level) {
-                        if let Some(plane) = t.face_stencil_mut(stencil_target, level) {
+                } else if let (Some((_, level)), Some(object)) =
+                    (texture, self.attached_texture(framebuffer, slot + 1))
+                {
+                    let mut t = object.lock();
+                    if let Some((w, h)) = t.face_size(target, level) {
+                        if slot == 0 {
+                            if let Some(plane) = t.face_depth_mut(target, level) {
+                                copy_depth(
+                                    &surface.depth,
+                                    surface.width,
+                                    surface.height,
+                                    plane,
+                                    w,
+                                    h,
+                                );
+                            }
+                        } else if let Some(plane) = t.face_stencil_mut(target, level) {
                             copy_stencil(
                                 &surface.stencil,
                                 surface.width,
                                 surface.height,
-                                plane.as_mut_slice(),
+                                plane,
                                 w,
                                 h,
                             );
@@ -504,35 +733,10 @@ impl Gles {
                 }
             }
             if color != 0 {
-                if let Some(t) = self.textures.get_mut(&color) {
-                    if let Some(face) = cube_face(color_target) {
-                        if color_level == 0 {
-                            t.uploaded = true;
-                            let count = (surface.width * surface.height * 4) as usize;
-                            if t.faces.len() < 6 {
-                                t.faces.resize(6, vec![0u8; count]);
-                            }
-                            t.faces[face] = surface.rgba.clone();
-                            if face == 0 {
-                                t.rgba = surface.rgba.clone();
-                            }
-                        } else {
-                            let count = (surface.width * surface.height * 4) as usize;
-                            let index = color_level as usize - 1;
-                            if t.cube_levels.len() <= index {
-                                t.cube_levels.resize(index + 1, Vec::new());
-                            }
-                            let faces = &mut t.cube_levels[index];
-                            if faces.len() < 6 {
-                                faces.resize(6, vec![0u8; count]);
-                            }
-                            faces[face] = surface.rgba.clone();
-                        }
-                    } else if color_level == 0 {
-                        t.uploaded = true;
-                        t.rgba = surface.rgba.clone();
-                    } else if let Some(level) = t.levels.get_mut(color_level as usize - 1) {
-                        *level = surface.rgba.clone();
+                if let Some(object) = self.attached_texture(framebuffer, 0) {
+                    let mut t = object.lock();
+                    if let Some((_, _, data)) = t.face_storage(color_target, color_level) {
+                        *data = surface.rgba.clone();
                     }
                 }
             }
@@ -581,11 +785,13 @@ impl Gles {
                             }
                         }
                     }
-                    if mask & 0x0100 != 0 {
+                    if mask & 0x0100 != 0 && self.depth_mask {
                         s.depth[idx] = self.clear_depth;
                     }
                     if mask & 0x0400 != 0 {
-                        s.stencil[idx] = self.clear_stencil as u8;
+                        let write = self.stencil_write_mask as u8;
+                        s.stencil[idx] =
+                            (s.stencil[idx] & !write) | (self.clear_stencil as u8 & write);
                     }
                 }
             }
@@ -596,9 +802,12 @@ impl Gles {
 
     #[cfg(test)]
     pub(crate) fn texture_data(&self, id: u32) -> Option<(u32, u32, Vec<u8>)> {
-        self.textures
-            .get(&id)
-            .map(|t| (t.width, t.height, t.rgba.clone()))
+        let t = if id == 0 {
+            self.default_textures[0].lock()
+        } else {
+            self.textures.get(&id)?
+        };
+        Some((t.width, t.height, t.rgba.clone()))
     }
 
     pub(crate) fn shareable_snapshot(&self) -> SharedGlObjects {
@@ -606,6 +815,7 @@ impl Gles {
             textures: self.textures.clone(),
             next_texture: self.next_texture,
             buffers: self.buffers.clone(),
+            retired_buffers: self.retired_buffers.clone(),
             next_buffer: self.next_buffer,
             renderbuffers: self.renderbuffers.clone(),
             next_renderbuffer: self.next_renderbuffer,
@@ -616,6 +826,13 @@ impl Gles {
         self.textures = shared.textures.clone();
         self.next_texture = shared.next_texture;
         self.buffers = shared.buffers.clone();
+        self.retired_buffers = shared.retired_buffers.clone();
+        for slot in 0..2 {
+            self.bound_buffer[slot] = self.bound_buffer_data[slot]
+                .as_ref()
+                .map(|b| b.get().addr)
+                .unwrap_or(0);
+        }
         self.next_buffer = shared.next_buffer;
         self.renderbuffers = shared.renderbuffers.clone();
         self.next_renderbuffer = shared.next_renderbuffer;
@@ -634,10 +851,7 @@ impl Gles {
             self.set_error(GL_INVALID_OPERATION);
             return;
         }
-        let Some(texture) = self.textures.get_mut(&id) else {
-            self.set_error(GL_INVALID_OPERATION);
-            return;
-        };
+        let mut texture = self.api_texture(unit, GL_TEXTURE_2D);
         let internal = texture.internal;
         let source_alpha = format != EGL_TEXTURE_RGB;
         for px in rgba.chunks_exact_mut(4) {
@@ -684,10 +898,20 @@ impl Gles {
         egl.mark_dirty();
         let projection = self.matrices[1].current;
         let mut cvs = Vec::with_capacity(vertices.len());
+        let normal_matrix =
+            (!self.matrix_palette).then(|| self.matrices[0].current.inverse().transpose());
         for v in vertices {
             let modelview = self.vertex_matrix(v);
             let eye = modelview * v.pos.extend(v.w);
-            let normal = modelview.transform_vector3(v.normal);
+            let inverse_transpose =
+                normal_matrix.unwrap_or_else(|| modelview.inverse().transpose());
+            let mut normal = inverse_transpose.transform_vector3(v.normal);
+            if self.rescale_normal && !self.normalize {
+                let divisor = inverse_transpose.z_axis.truncate().length();
+                if divisor > 0.0 {
+                    normal /= divisor;
+                }
+            }
             let color = self.shade_face(eye.truncate(), normal, v.color, false);
             let back_color = if self.two_sided {
                 self.shade_face(eye.truncate(), normal, v.color, true)
@@ -729,6 +953,13 @@ impl Gles {
                     2 => tex_r[0] = value,
                     _ => tex_q[0] = value,
                 }
+            }
+            for unit in 0..self.texture_units() {
+                let coord = self.matrices[2 + unit].current
+                    * Vec4::new(tex[unit][0], tex[unit][1], tex_r[unit], tex_q[unit]);
+                tex[unit] = [coord.x, coord.y];
+                tex_r[unit] = coord.z;
+                tex_q[unit] = coord.w;
             }
             cvs.push(ClipVertex {
                 clip: projection * eye,
@@ -780,29 +1011,29 @@ impl Gles {
         let mut surface = std::mem::take(&mut target.surface);
         match primitive {
             GL_POINTS => {
-                for v in &tx {
-                    if let Some(v) = v {
-                        self.raster_point(v, &mut surface);
+                for v in &cvs {
+                    if self
+                        .clip_distances(v)
+                        .iter()
+                        .all(|d| d.is_finite() && *d >= 0.0)
+                    {
+                        if let Some(v) = self.to_screen(v) {
+                            self.raster_point(&v, &mut surface);
+                        }
                     }
                 }
             }
             GL_LINES => {
-                for pair in tx.chunks(2) {
-                    if let [Some(a), Some(b)] = pair {
-                        self.raster_line(a, b, &mut surface);
-                    }
+                for pair in cvs.chunks_exact(2) {
+                    self.clip_and_raster_line(&pair[0], &pair[1], &mut surface);
                 }
             }
             GL_LINE_STRIP | GL_LINE_LOOP => {
-                for pair in tx.windows(2) {
-                    if let [Some(a), Some(b)] = pair {
-                        self.raster_line(a, b, &mut surface);
-                    }
+                for pair in cvs.windows(2) {
+                    self.clip_and_raster_line(&pair[0], &pair[1], &mut surface);
                 }
-                if primitive == GL_LINE_LOOP {
-                    if let (Some(Some(a)), Some(Some(b))) = (tx.first(), tx.last()) {
-                        self.raster_line(a, b, &mut surface);
-                    }
+                if primitive == GL_LINE_LOOP && cvs.len() > 1 {
+                    self.clip_and_raster_line(cvs.last().unwrap(), &cvs[0], &mut surface);
                 }
             }
             _ => {
@@ -837,6 +1068,124 @@ impl Gles {
         self.stencil_test = saved_stencil;
         self.put_draw_surface(egl, target);
         Ok(())
+    }
+
+    fn clip_distances(&self, v: &ClipVertex) -> [f32; 12] {
+        let c = v.clip;
+        let mut d = [
+            c.x + c.w,
+            c.w - c.x,
+            c.y + c.w,
+            c.w - c.y,
+            c.z + c.w,
+            c.w - c.z,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+        ];
+        for i in 0..6 {
+            if self.clip_plane_enabled[i] {
+                let p = self.clip_planes[i];
+                d[i + 6] = p[0] * v.eye.x + p[1] * v.eye.y + p[2] * v.eye.z + p[3];
+            }
+        }
+        d
+    }
+    fn clip_and_raster_line(&self, a: &ClipVertex, b: &ClipVertex, s: &mut Surface) {
+        let da = self.clip_distances(a);
+        let db = self.clip_distances(b);
+        let (mut enter, mut leave) = (0.0f32, 1.0f32);
+        for i in 0..12 {
+            if !da[i].is_finite() || !db[i].is_finite() || da[i] < 0.0 && db[i] < 0.0 {
+                return;
+            }
+            if da[i] < 0.0 {
+                enter = enter.max(da[i] / (da[i] - db[i]));
+            }
+            if db[i] < 0.0 {
+                leave = leave.min(da[i] / (da[i] - db[i]));
+            }
+        }
+        if enter > leave {
+            return;
+        }
+        if let (Some(mut ta), Some(mut tb)) = (
+            self.to_screen(&mix_clip(a, b, enter)),
+            self.to_screen(&mix_clip(a, b, leave)),
+        ) {
+            if self.shade_model == GL_FLAT {
+                ta.color = b.color;
+                tb.color = b.color;
+            }
+            self.raster_line(&ta, &tb, s);
+        }
+    }
+    // Sample all units before combine so crossbar sources observe this fragment's coordinates.
+    fn texture_fragment(
+        &self,
+        primary: [f32; 4],
+        coords: [[f32; 4]; 4],
+        lod: [f32; 4],
+    ) -> [f32; 4] {
+        let mut samples = [[0.0, 0.0, 0.0, 1.0]; 4];
+        for unit in 0..self.texture_units() {
+            if let Some(t) = self.unit_texture(unit) {
+                let [u, v, r, q] = coords[unit];
+                let q = if q.abs() > 1e-9 { q } else { 1.0 };
+                if t.uploaded {
+                    samples[unit] = if self.texture_cube[unit] {
+                        t.sample_cube(u / q, v / q, r / q, lod[unit], false)
+                    } else {
+                        t.sample(u / q, v / q, lod[unit])
+                    };
+                }
+            }
+        }
+        let mut color = primary;
+        for unit in 0..self.texture_units() {
+            if self.sampling_target(unit).is_some() {
+                color = self.combine(unit, color, &samples, primary);
+            }
+        }
+        color
+    }
+    fn line_fragment(&self, a: &TxVertex, b: &TxVertex, t: f32) -> [f32; 4] {
+        let color = if self.shade_model == GL_FLAT {
+            b.color
+        } else {
+            std::array::from_fn(|i| a.color[i] + (b.color[i] - a.color[i]) * t)
+        };
+        let iw = a.inv_w * (1.0 - t) + b.inv_w * t;
+        if iw.abs() < 1e-9 {
+            return color;
+        }
+        let coords = std::array::from_fn(|unit| {
+            let ca = [a.tex[unit][0], a.tex[unit][1], a.tex_r[unit], a.tex_q[unit]];
+            let cb = [b.tex[unit][0], b.tex[unit][1], b.tex_r[unit], b.tex_q[unit]];
+            std::array::from_fn(|i| (ca[i] * a.inv_w * (1.0 - t) + cb[i] * b.inv_w * t) / iw)
+        });
+        let length = (b.screen - a.screen).truncate().length().max(1.0);
+        let lod = std::array::from_fn(|unit| {
+            self.unit_texture(unit).map_or(0.0, |tex| {
+                let a_q = a.tex_q[unit];
+                let b_q = b.tex_q[unit];
+                let dx = if a_q.abs() > 1e-9 && b_q.abs() > 1e-9 {
+                    (b.tex[unit][0] / b_q - a.tex[unit][0] / a_q) * tex.width as f32
+                } else {
+                    0.0
+                };
+                let dy = if a_q.abs() > 1e-9 && b_q.abs() > 1e-9 {
+                    (b.tex[unit][1] / b_q - a.tex[unit][1] / a_q) * tex.height as f32
+                } else {
+                    0.0
+                };
+                (dx.hypot(dy) / length).max(1e-9).log2()
+            })
+        });
+        self.texture_fragment(color, coords, lod)
     }
 
     pub(super) fn to_screen(&self, v: &ClipVertex) -> Option<TxVertex> {
@@ -884,6 +1233,12 @@ impl Gles {
         s: &mut Surface,
     ) {
         let mut poly = vec![*a, *b, *c];
+        if self.shade_model == GL_FLAT {
+            for v in &mut poly {
+                v.color = c.color;
+                v.back_color = c.back_color;
+            }
+        }
         let planes: [fn(&ClipVertex) -> f32; 6] = [
             |v| v.clip.x + v.clip.w, // left
             |v| v.clip.w - v.clip.x, // right
@@ -955,51 +1310,66 @@ impl Gles {
         }
     }
 
-    /// `GL_OES_draw_texture`: paint the bound texture as a screen-space rectangle at `(x, y)`,
-    /// sampling with the unit 0 texenv just like a textured quad.
+    /// DrawTex uses window coordinates and object crop rectangles, bypassing vertex transforms.
     pub(super) fn draw_texture(
         &mut self,
         x: f32,
         y: f32,
+        z: f32,
         w: f32,
         h: f32,
         egl: &mut Egl,
     ) -> HResult<()> {
-        let unit = self.active_texture;
+        if ![x, y, z, w, h].iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
+            self.set_error(GL_INVALID_VALUE);
+            return Ok(());
+        }
         let Some(mut target) = self.take_draw_surface(egl) else {
             return Ok(());
         };
-        let (x0, y0) = (x.round() as i32, y.round() as i32);
-        let (w, h) = (w.round() as i32, h.round() as i32);
-        if w <= 0 || h <= 0 {
-            self.put_draw_surface(egl, target);
-            return Ok(());
-        }
-        let Some(t) = self.textures.get(&self.bound_texture[unit]) else {
-            self.put_draw_surface(egl, target);
-            return Ok(());
-        };
-        let saved_depth = self.depth_test;
-        let saved_stencil = self.stencil_test;
-        self.depth_test = target.depth_tested(saved_depth);
-        self.stencil_test = target.stencil_tested(saved_stencil, self.caps.stencil_bits != 0);
-        let mut s = std::mem::take(&mut target.surface);
-        for row in 0..h {
-            for col in 0..w {
-                let u = (col as f32 + 0.5) / w as f32;
-                let v = (row as f32 + 0.5) / h as f32;
-                let tex = if t.uploaded {
-                    t.sample(u, v, 0.0)
-                } else {
-                    [0.0, 0.0, 0.0, 1.0]
-                };
-                let color = self.combine_one(unit, self.current.color, tex, self.current.color);
-                self.plot(x0 + col, y0 + row, self.depth_range[0], color, 1.0, &mut s);
+        let saved = (self.depth_test, self.stencil_test, self.fog);
+        self.depth_test = target.depth_tested(saved.0);
+        self.stencil_test = target.stencil_tested(saved.1, self.caps.stencil_bits != 0);
+        self.fog = false;
+        let s = &mut target.surface;
+        let (sx0, sy0, sx1, sy1) = self.scissor_bounds(s.width, s.height);
+        let x0 = ((x - 0.5).ceil() as i32).max(sx0);
+        let y0 = ((y - 0.5).ceil() as i32).max(sy0);
+        let x1 = ((x + w - 0.5).ceil() as i32).min(sx1);
+        let y1 = ((y + h - 0.5).ceil() as i32).min(sy1);
+        let depth =
+            self.depth_range[0] + z.clamp(0.0, 1.0) * (self.depth_range[1] - self.depth_range[0]);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let mut samples = [[0.0, 0.0, 0.0, 1.0]; 4];
+                for unit in 0..self.texture_units() {
+                    if self.texture_2d[unit] {
+                        let t = self.api_texture(unit, GL_TEXTURE_2D);
+                        let c = t.crop_rect;
+                        let u = (c[0] as f32 + (px as f32 + 0.5 - x) * c[2] as f32 / w)
+                            / t.width.max(1) as f32;
+                        let v = (c[1] as f32 + (py as f32 + 0.5 - y) * c[3] as f32 / h)
+                            / t.height.max(1) as f32;
+                        let lod = (c[2].unsigned_abs() as f32 / w)
+                            .max(c[3].unsigned_abs() as f32 / h)
+                            .max(1e-9)
+                            .log2();
+                        if t.uploaded {
+                            samples[unit] = t.sample(u, v, lod);
+                        }
+                    }
+                }
+                let primary = self.current.color;
+                let mut color = primary;
+                for unit in 0..self.texture_units() {
+                    if self.texture_2d[unit] {
+                        color = self.combine_targets(unit, color, &samples, primary, true);
+                    }
+                }
+                self.plot(px, py, depth, color, 1.0, s);
             }
         }
-        target.surface = s;
-        self.depth_test = saved_depth;
-        self.stencil_test = saved_stencil;
+        (self.depth_test, self.stencil_test, self.fog) = saved;
         self.put_draw_surface(egl, target);
         Ok(())
     }
@@ -1021,32 +1391,52 @@ impl Gles {
         } else {
             1.0
         };
+        let upper = self
+            .point_size_max
+            .min(self.caps.point_size_max.max(1) as f32)
+            .max(1.0);
         let size = size
-            .clamp(self.point_size_min.max(1.0), self.point_size_max.max(1.0))
+            .clamp(self.point_size_min.max(1.0).min(upper), upper)
             .round() as i32;
-        let x0 = v.screen.x as i32;
-        let y0 = v.screen.y as i32;
-        let unit = self.active_texture;
-        let sprite = self.point_sprite
-            && self.point_sprite_coord_replace
-            && self.texture_2d[unit];
-        for dy in 0..size {
-            for dx in 0..size {
-                let mut color = if sprite {
-                    let u = (dx as f32 + 0.5) / size as f32;
-                    let t = (dy as f32 + 0.5) / size as f32;
-                    match self.textures.get(&self.bound_texture[unit]) {
-                        Some(texture) if texture.uploaded => {
-                            self.combine_one(unit, v.color, texture.sample(u, t, 0.0), v.color)
-                        }
-                        Some(_) => self.combine_one(unit, v.color, [0.0, 0.0, 0.0, 1.0], v.color),
-                        None => v.color,
+        let half = size as f32 * 0.5;
+        let center = |x: f32| {
+            if self.point_sprite {
+                x
+            } else if size % 2 == 1 {
+                x.floor() + 0.5
+            } else {
+                (x + 0.5).floor()
+            }
+        };
+        let (cx, cy) = (center(v.screen.x), center(v.screen.y));
+        let x0 = (cx - half - 0.5).ceil() as i32;
+        let y0 = (cy - half - 0.5).ceil() as i32;
+        let (sx0, sy0, sx1, sy1) = self.scissor_bounds(s.width, s.height);
+        for py in y0.max(sy0)..y0.saturating_add(size).min(sy1) {
+            for px in x0.max(sx0)..x0.saturating_add(size).min(sx1) {
+                let coords = std::array::from_fn(|unit| {
+                    if self.point_sprite && self.point_sprite_coord_replace[unit] {
+                        [
+                            0.5 + (px as f32 + 0.5 - v.screen.x) / size as f32,
+                            0.5 - (py as f32 + 0.5 - v.screen.y) / size as f32,
+                            0.0,
+                            1.0,
+                        ]
+                    } else {
+                        [v.tex[unit][0], v.tex[unit][1], v.tex_r[unit], v.tex_q[unit]]
                     }
-                } else {
-                    v.color
-                };
+                });
+                let lod = std::array::from_fn(|unit| {
+                    if self.point_sprite && self.point_sprite_coord_replace[unit] {
+                        self.unit_texture(unit)
+                            .map_or(0.0, |t| (t.width.max(t.height) as f32 / size as f32).log2())
+                    } else {
+                        0.0
+                    }
+                });
+                let mut color = self.texture_fragment(v.color, coords, lod);
                 color[3] *= fade;
-                self.plot(x0 + dx, y0 + dy, v.screen.z, color, v.fog, s);
+                self.plot(px, py, v.screen.z, color, v.fog, s);
             }
         }
     }
@@ -1057,16 +1447,37 @@ impl Gles {
             let dx = b.screen.x - a.screen.x;
             let dy = b.screen.y - a.screen.y;
             let steps = dx.abs().max(dy.abs()).ceil().max(1.0) as i32;
-            for i in 0..=steps {
+            if !dx.is_finite() || !dy.is_finite() {
+                return;
+            }
+            let (mut enter, mut leave) = (0.0f32, 1.0f32);
+            for (origin, delta, end) in [
+                (a.screen.x, dx, s.width as f32),
+                (a.screen.y, dy, s.height as f32),
+            ] {
+                if delta == 0.0 {
+                    if origin < -1.0 || origin > end {
+                        return;
+                    }
+                } else {
+                    let u = (-1.0 - origin) / delta;
+                    let v = (end - origin) / delta;
+                    enter = enter.max(u.min(v));
+                    leave = leave.min(u.max(v));
+                }
+            }
+            if enter > leave {
+                return;
+            }
+            let first = ((enter * steps as f32).floor() as i32).max(0);
+            let last = ((leave * steps as f32).ceil() as i32).min(steps);
+            for i in first..=last {
                 let t = i as f32 / steps as f32;
                 let x = a.screen.x + dx * t;
                 let y = a.screen.y + dy * t;
                 let z = a.screen.z + (b.screen.z - a.screen.z) * t;
-                let mut color = [0.0f32; 4];
-                for ch in 0..4 {
-                    color[ch] = a.color[ch] + (b.color[ch] - a.color[ch]) * t;
-                }
                 let fog = a.fog + (b.fog - a.fog) * t;
+                let color = self.line_fragment(a, b, t);
                 self.plot(x as i32, y as i32, z, color, fog, s);
             }
             return;
@@ -1078,10 +1489,11 @@ impl Gles {
         let dx = b.screen.x - a.screen.x;
         let dy = b.screen.y - a.screen.y;
         let len2 = dx * dx + dy * dy;
-        let min_x = (a.screen.x.min(b.screen.x) - half - 1.0).floor() as i32;
-        let max_x = (a.screen.x.max(b.screen.x) + half + 1.0).ceil() as i32;
-        let min_y = (a.screen.y.min(b.screen.y) - half - 1.0).floor() as i32;
-        let max_y = (a.screen.y.max(b.screen.y) + half + 1.0).ceil() as i32;
+        let (x0, y0, x1, y1) = self.scissor_bounds(s.width, s.height);
+        let min_x = ((a.screen.x.min(b.screen.x) - half - 1.0).floor() as i32).max(x0);
+        let max_x = ((a.screen.x.max(b.screen.x) + half + 1.0).ceil() as i32).min(x1 - 1);
+        let min_y = ((a.screen.y.min(b.screen.y) - half - 1.0).floor() as i32).max(y0);
+        let max_y = ((a.screen.y.max(b.screen.y) + half + 1.0).ceil() as i32).min(y1 - 1);
         for py in min_y..=max_y {
             let cy = py as f32;
             for px in min_x..=max_x {
@@ -1097,11 +1509,8 @@ impl Gles {
                     continue;
                 }
                 let z = a.screen.z + (b.screen.z - a.screen.z) * t;
-                let mut color = [0.0f32; 4];
-                for ch in 0..4 {
-                    color[ch] = a.color[ch] + (b.color[ch] - a.color[ch]) * t;
-                }
                 let fog = a.fog + (b.fog - a.fog) * t;
+                let color = self.line_fragment(a, b, t);
                 self.plot(px, py, z, color, fog, s);
             }
         }
@@ -1142,15 +1551,7 @@ impl Gles {
     /// Logic op and blending are mutually exclusive in ES 1.x (§4.1): a logic op takes the
     /// *unblended* fragment and combines it with the framebuffer. Keeping the two in one place
     /// also keeps `--gl-log`'s first-fragment record from drifting between the two rasterisers.
-    fn write_fragment(
-        &self,
-        x: i32,
-        y: i32,
-        idx: usize,
-        z: f32,
-        color: [f32; 4],
-        s: &mut Surface,
-    ) {
+    fn write_fragment(&self, x: i32, y: i32, idx: usize, z: f32, color: [f32; 4], s: &mut Surface) {
         let dst = [
             s.rgba[idx * 4],
             s.rgba[idx * 4 + 1],
@@ -1287,7 +1688,42 @@ impl Gles {
         samples: &[[f32; 4]; 4],
         primary: [f32; 4],
     ) -> [f32; 4] {
-        let tex = samples[unit];
+        self.combine_targets(unit, previous, samples, primary, false)
+    }
+    fn combine_targets(
+        &self,
+        unit: usize,
+        previous: [f32; 4],
+        samples: &[[f32; 4]; 4],
+        primary: [f32; 4],
+        drawtex: bool,
+    ) -> [f32; 4] {
+        let format = |index| {
+            if drawtex {
+                self.api_texture(index, GL_TEXTURE_2D).internal
+            } else {
+                self.unit_texture(index).map_or(GL_RGBA, |t| t.internal)
+            }
+        };
+        let internal = format(unit);
+        let expanded = |index: usize| {
+            let mut tex = samples[index];
+            match format(index) {
+                GL_ALPHA => tex[..3].fill(1.0),
+                GL_RGB | GL_LUMINANCE => tex[3] = 1.0,
+                _ => {}
+            }
+            tex
+        };
+        let tex = expanded(unit);
+        if internal == GL_ALPHA && self.tex_env_mode[unit] != GL_COMBINE {
+            let alpha = if self.tex_env_mode[unit] == GL_REPLACE {
+                tex[3]
+            } else {
+                previous[3] * tex[3]
+            };
+            return [previous[0], previous[1], previous[2], alpha];
+        }
         match self.tex_env_mode[unit] {
             GL_COMBINE => {
                 let env = self.tex_env_color[unit];
@@ -1296,10 +1732,10 @@ impl Gles {
                 let src = |which: u32| -> [f32; 4] {
                     match which {
                         GL_TEXTURE => tex,
-                        GL_TEXTURE0 => samples[0],
-                        GL_TEXTURE1 => samples[1],
-                        GL_TEXTURE2 => samples[2],
-                        GL_TEXTURE3 => samples[3],
+                        GL_TEXTURE0 => expanded(0),
+                        GL_TEXTURE1 => expanded(1),
+                        GL_TEXTURE2 => expanded(2),
+                        GL_TEXTURE3 => expanded(3),
                         GL_CONSTANT => env,
                         GL_PRIMARY_COLOR => primary,
                         _ => previous, // GL_PREVIOUS
@@ -1360,6 +1796,9 @@ impl Gles {
                     (alpha * self.alpha_scale[unit]).clamp(0.0, 1.0),
                 ]
             }
+            GL_REPLACE if matches!(internal, GL_RGB | GL_LUMINANCE) => {
+                [tex[0], tex[1], tex[2], previous[3]]
+            }
             GL_REPLACE => tex,
             GL_ADD => [
                 (previous[0] + tex[0]).min(1.0),
@@ -1417,10 +1856,11 @@ impl Gles {
         // Two-sided lighting selects front/back by triangle winding, the same winding cull uses;
         // the per-vertex colours for both faces were prepared during submit().
         let use_back = self.two_sided && !front;
-        let minx = a.screen.x.min(b.screen.x).min(c.screen.x).floor() as i32;
-        let maxx = a.screen.x.max(b.screen.x).max(c.screen.x).ceil() as i32;
-        let miny = a.screen.y.min(b.screen.y).min(c.screen.y).floor() as i32;
-        let maxy = a.screen.y.max(b.screen.y).max(c.screen.y).ceil() as i32;
+        let (x0, y0, x1, y1) = self.scissor_bounds(s.width, s.height);
+        let minx = (a.screen.x.min(b.screen.x).min(c.screen.x).floor() as i32).max(x0);
+        let maxx = (a.screen.x.max(b.screen.x).max(c.screen.x).ceil() as i32).min(x1 - 1);
+        let miny = (a.screen.y.min(b.screen.y).min(c.screen.y).floor() as i32).max(y0);
+        let maxy = (a.screen.y.max(b.screen.y).max(c.screen.y).ceil() as i32).min(y1 - 1);
         let inv_area = 1.0 / area;
         // Window-space depth gradient of the plane the three vertices span. `GL_POLYGON_OFFSET_FILL`
         // pushes a polygon away by `factor * m + units * r`, where `m` is the larger of the two
@@ -1431,10 +1871,8 @@ impl Gles {
             let dw0dy = (c.screen.x - b.screen.x) * inv_area;
             let dw1dx = (c.screen.y - a.screen.y) * inv_area;
             let dw1dy = (a.screen.x - c.screen.x) * inv_area;
-            let dz_dx =
-                a.screen.z * dw0dx + b.screen.z * dw1dx - c.screen.z * (dw0dx + dw1dx);
-            let dz_dy =
-                a.screen.z * dw0dy + b.screen.z * dw1dy - c.screen.z * (dw0dy + dw1dy);
+            let dz_dx = a.screen.z * dw0dx + b.screen.z * dw1dx - c.screen.z * (dw0dx + dw1dx);
+            let dz_dy = a.screen.z * dw0dy + b.screen.z * dw1dy - c.screen.z * (dw0dy + dw1dy);
             let slope = dz_dx.abs().max(dz_dy.abs());
             let bits = self.caps.depth_bits.clamp(1, 24);
             let resolution = 1.0 / ((1u32 << bits) as f32 - 1.0);
@@ -1488,7 +1926,7 @@ impl Gles {
                 for unit in 0..self.texture_units() {
                     // Texture object 0 is the default object, not "no texture": an uploaded image
                     // on it must reach the screen. An incomplete one still samples as black.
-                    if !self.texture_2d[unit] {
+                    if self.sampling_target(unit).is_none() {
                         continue;
                     }
                     if iw.abs() <= 1e-9 {
@@ -1517,14 +1955,14 @@ impl Gles {
                         + w2 * c.tex_r[unit] * c.inv_w)
                         / iw
                         * scale;
-                    if let Some(t) = self.textures.get(&self.bound_texture[unit]) {
+                    if let Some(t) = self.unit_texture(unit) {
                         // An object with no level-zero image is incomplete: the lookup returns
                         // opaque black (OpenGL ES 1.1 §3.7.x), not the 1x1 white placeholder this
                         // host keeps until an upload arrives. That distinction is what turns a
                         // missed upload into a black surface rather than a white one.
                         let tex = if t.uploaded {
                             let lod = lod_of(a, b, c, t.width, t.height, unit);
-                            if self.bound_target[unit] == GL_TEXTURE_CUBE_MAP {
+                            if self.sampling_target(unit) == Some(GL_TEXTURE_CUBE_MAP) {
                                 t.sample_cube(u, v, r, lod, t.mag == GL_LINEAR)
                             } else if t.max_anisotropy > 1.0 {
                                 let (major, minor, du, dv) =
@@ -1695,7 +2133,7 @@ impl Gles {
                 }
             }
         }
-        let mut n = if (self.normalize || self.rescale_normal) && normal.length_squared() > 0.0 {
+        let mut n = if self.normalize && normal.length_squared() > 0.0 {
             normal.normalize()
         } else {
             normal
@@ -1712,13 +2150,13 @@ impl Gles {
             let pos = Vec3::new(light.position[0], light.position[1], light.position[2]);
             let (lvec, atten) = if light.position[3] == 0.0 {
                 let dir = if pos.length_squared() > 0.0 {
-                    (-pos).normalize()
+                    pos.normalize()
                 } else {
                     Vec3::new(0.0, 0.0, 1.0)
                 };
                 (dir, 1.0)
             } else {
-                let d = pos - eye;
+                let d = pos / light.position[3] - eye;
                 let dist = d.length().max(1e-6);
                 let a = light.constant_attenuation
                     + light.linear_attenuation * dist
@@ -1731,7 +2169,7 @@ impl Gles {
             } else {
                 Vec3::new(0.0, 0.0, 1.0)
             };
-            let spec = if ndotl > 0.0 && material.shininess > 0.0 {
+            let spec = if ndotl > 0.0 {
                 // GL ES 1.x fixed-function specular uses the half-angle vector (Blinn-Phong),
                 // not the reflected light vector. With an infinite viewer the half vector is
                 // still taken against (0,0,1) in eye space.
@@ -1745,15 +2183,15 @@ impl Gles {
             } else {
                 0.0
             };
-            // A spot light only affects diffuse and specular inside its cone; ambient is
-            // not attenuated by the cone. A directional light has no cone at all.
+            // The per-light attenuation and spot factor apply to its whole
+            // contribution, including ambient, but not the global ambient term.
             let spot = if light.position[3] != 0.0 && light.spot_cutoff < 180.0 {
                 let direction = Vec3::new(
                     light.spot_direction[0],
                     light.spot_direction[1],
                     light.spot_direction[2],
                 );
-                let cosine = (-lvec).dot(direction).clamp(-1.0, 1.0);
+                let cosine = (-lvec).dot(direction.normalize_or_zero()).clamp(-1.0, 1.0);
                 let cutoff = light.spot_cutoff.clamp(0.0, 180.0).to_radians().cos();
                 if cosine < cutoff {
                     0.0
@@ -1763,14 +2201,19 @@ impl Gles {
             } else {
                 1.0
             };
-            for ch in 0..4 {
-                out[ch] += light.ambient[ch] * material.ambient[ch];
-                out[ch] += (light.diffuse[ch] * material.diffuse[ch] * ndotl
+            for ch in 0..3 {
+                out[ch] += (light.ambient[ch] * material.ambient[ch]
+                    + light.diffuse[ch] * material.diffuse[ch] * ndotl
                     + light.specular[ch] * material.specular[ch] * spec)
                     * atten
                     * spot;
             }
         }
+        // Lighting supplies RGB; alpha is the diffuse material's alpha.
+        for component in &mut out[..3] {
+            *component = component.clamp(0.0, 1.0);
+        }
+        out[3] = material.diffuse[3].clamp(0.0, 1.0);
         out
     }
 
