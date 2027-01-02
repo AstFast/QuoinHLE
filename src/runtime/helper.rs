@@ -822,7 +822,38 @@ impl Runtime {
                 self.cpu.r[1] = (bits >> 32) as u32;
                 Ok(bits as u32)
             }
-            "floattowstr" => Ok(self.no_implementation_false("AEEHelperFuncs", "floattowstr")),
+            "floattowstr" => {
+                let bits = u64::from(self.arg(0)?) | (u64::from(self.arg(1)?) << 32);
+                let (out, bytes) = (self.arg(2)?, self.arg(3)? as i32);
+                if out == 0 || bytes < 2 {
+                    return Ok(g::FALSE);
+                }
+                // The helper takes a soft-float double in two words and a byte-sized UTF-16
+                // buffer. Formatting is locale independent, like the other numeric helpers.
+                let value = f64::from_bits(bits);
+                let rendered = if value.is_nan() {
+                    "nan".to_owned()
+                } else if value == f64::INFINITY {
+                    "inf".to_owned()
+                } else if value == f64::NEG_INFINITY {
+                    "-inf".to_owned()
+                } else {
+                    value.to_string()
+                };
+                let room = bytes as usize / 2;
+                let units: Vec<u16> = rendered.encode_utf16().collect();
+                if units.len() >= room {
+                    self.cpu.mem.write_u16(out, 0)?;
+                    return Ok(g::FALSE);
+                }
+                if out.checked_add((units.len() as u32 + 1) * 2).is_none() {
+                    return Ok(g::FALSE);
+                }
+                for (i, unit) in units.iter().chain(std::iter::once(&0)).enumerate() {
+                    self.cpu.mem.write_u16(out + i as u32 * 2, u32::from(*unit))?;
+                }
+                Ok(g::TRUE)
+            }
             // `char *memstr(const char *haystack, const char *needle, size_t nLen)` — the bounded
             // `strstr`, for a buffer the caller knows the length of but has not terminated.
             "memstr" => {

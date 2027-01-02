@@ -505,6 +505,10 @@ impl Break {
 
 #[derive(Debug)]
 pub struct Cpu {
+    #[cfg(debug_assertions)]
+    pub debug_probe_ranges: Vec<(u32, u32)>,
+    #[cfg(debug_assertions)]
+    pub debug_probe_rows: VecDeque<[u32; 17]>,
     /// r0..r12, r13=sp, r14=lr. r15 lives in [`Cpu::pc`].
     pub r: [u32; 15],
     pub cpsr: u32,
@@ -565,6 +569,10 @@ impl Cpu {
     pub fn new(mem: Mem) -> Self {
         #[allow(unused_mut)]
         let mut cpu = Cpu {
+            #[cfg(debug_assertions)]
+            debug_probe_ranges: Vec::new(),
+            #[cfg(debug_assertions)]
+            debug_probe_rows: VecDeque::new(),
             r: [0; 15],
             cpsr: FLAG_Z | FLAG_C,
             spsr: 0,
@@ -860,6 +868,10 @@ impl Cpu {
     /// of them armed therefore never reaches a translating backend, whatever is installed — that is
     /// the rule this method exists to keep in one place rather than in each backend.
     fn per_instruction(&self) -> bool {
+        #[cfg(debug_assertions)]
+        if !self.debug_probe_ranges.is_empty() {
+            return true;
+        }
         !(self.break_at.is_empty()
             && self.mem.watch.is_empty()
             && self.mem.watch_tripped.get().is_none()
@@ -943,6 +955,17 @@ impl Cpu {
             let pc = self.pc;
             if pc == crate::layout::HALT {
                 return Stop::Halted { addr: pc };
+            }
+            #[cfg(debug_assertions)]
+            if self.debug_probe_ranges.iter().any(|&(lo, hi)| pc >= lo && pc < hi) {
+                let mut row = [0; 17];
+                row[0] = pc;
+                row[1] = self.cpsr;
+                row[2..].copy_from_slice(&self.r);
+                if self.debug_probe_rows.len() == 4096 {
+                    self.debug_probe_rows.pop_front();
+                }
+                self.debug_probe_rows.push_back(row);
             }
             // A breakpoint stops *before* the instruction at that address runs, which is the whole point
             // of naming one: what happens next is the thing being looked at. The test is a length check

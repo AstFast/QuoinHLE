@@ -8,6 +8,30 @@ fn cpu() -> Cpu {
     Cpu::new(Mem::new())
 }
 
+#[cfg(debug_assertions)]
+#[test]
+fn local_register_probe_is_bounded_and_observes_without_changing_execution() {
+    const CODE: u32 = 0x1000_0000;
+    let mut c = cpu();
+    c.mem.map(CODE, 0x1000);
+    c.mem.write_u32(CODE, 0xe280_0001).unwrap();
+    c.mem.write_u32(CODE + 4, 0xeaff_fffd).unwrap();
+    c.pc = CODE;
+    c.debug_probe_ranges.push((CODE, CODE + 4));
+    c.run(10_000);
+    assert_eq!(c.r[0], 5000);
+    assert_eq!(c.pc, CODE);
+    assert_eq!(c.debug_probe_rows.len(), 4096);
+    let first = c.debug_probe_rows.front().unwrap();
+    assert_eq!(first[0], CODE);
+    assert_eq!(first[2], 904, "the sample precedes the selected instruction");
+    assert_eq!(c.debug_probe_rows.back().unwrap()[2], 4999);
+    c.debug_probe_ranges.clear();
+    c.run(2);
+    assert_eq!(c.r[0], 5001);
+    assert_eq!(c.debug_probe_rows.len(), 4096);
+}
+
 #[test]
 fn condition_codes_read_the_flags() {
     let mut c = cpu();

@@ -15,6 +15,56 @@ mod service_tests;
 #[path = "runtime_mp.rs"]
 mod mp_tests;
 
+#[path = "runtime_capabilities.rs"]
+mod capability_tests;
+
+#[test]
+fn fault_report_preserves_service_context_before_helper_cleanup() {
+    let mut rt = Runtime::new();
+    for (id, label, retval) in [
+        (1, "IShell::CreateInstance", 3),
+        (2, "IFileMgr::OpenFile", 0),
+        (3, "IFile::Read", u32::MAX),
+    ] {
+        rt.hle.record(crate::hle::Call {
+            #[cfg(debug_assertions)]
+            site: crate::hle::CallSite::default(),
+            id,
+            label,
+            this: 0x04000000,
+            args: crate::hle::Args::new(),
+            text: Vec::new(),
+            retval,
+            steps: u64::from(id),
+        });
+    }
+    for step in 10..(crate::hle::Hle::HISTORY as u64 * 2) {
+        rt.hle.record(crate::hle::Call {
+            #[cfg(debug_assertions)]
+            site: crate::hle::CallSite::default(),
+            id: 4,
+            label: "AEEHelperFuncs::free",
+            this: 0,
+            args: crate::hle::Args::new(),
+            text: Vec::new(),
+            retval: 0,
+            steps: step,
+        });
+    }
+    let report = rt.fault_context_report();
+    for label in ["IShell::CreateInstance", "IFileMgr::OpenFile", "IFile::Read"] {
+        assert!(report.contains(label), "lost {label} before cleanup: {report}");
+    }
+    assert!(report.contains("retval=0xffffffff steps=3"));
+    assert!(report.contains("AEEHelperFuncs::free"), "the immediate fault history stays available");
+    #[cfg(debug_assertions)]
+    {
+        let debug = rt.debug_report().unwrap();
+        assert!(debug.contains("service_context_hle=3 retained=3"));
+        assert!(debug.contains("IFileMgr::OpenFile"));
+    }
+}
+
 #[test]
 fn wsprintf_joins_wide_arguments_in_a_byte_sized_buffer_without_breaking_the_heap() {
     let mut rt = Runtime::new();
@@ -11251,6 +11301,56 @@ fn a_timer_armed_inside_a_constructor_waits_for_the_constructor_to_return() {
 }
 
 #[test]
+fn queued_shell_callbacks_are_not_preempted_by_due_timers() {
+    for delivery in 0..3 {
+        let mut rt = Runtime::new();
+        a_stack(&mut rt, 128);
+        let block = rt.cpu.mem.alloc(12, 4).unwrap();
+        let clock = trap_site(&mut rt, helper_slot("aee_GetTimeMS"));
+        rt.cpu.mem.write_u32(block + 8, clock).unwrap();
+        let timer = arm_code(&mut rt, &[0xe3a0_1001, 0xe580_1000, 0xe12f_ff1e]);
+        let body = arm_code(&mut rt, &[
+            0xe92d_4010, // push {r4,lr}
+            0xe1a0_4000, // mov r4,r0
+            0xe3a0_2801, // mov r2,#0x10000
+            0xe252_2001, // subs r2,r2,#1
+            0x1aff_fffd, // bne loop
+            0xe594_3008, // ldr r3,[r4,#8]
+            0xe12f_ff33, // blx r3: a safe point after more than one virtual ms
+            0xe594_1000, // ldr r1,[r4]
+            0xe584_1004, // str r1,[r4,#4]: what the active callback observed
+            0xe8bd_8010, // pop {r4,pc}
+        ]);
+        let job = if delivery != 0 {
+            let pcb = rt.cpu.mem.alloc(28, 4).unwrap();
+            rt.cpu.mem.write_u32(pcb + 16, body).unwrap();
+            rt.cpu.mem.write_u32(pcb + 20, block).unwrap();
+            Job::Callback { pcb }
+        } else {
+            Job::Notify { pfn: body, user: block }
+        };
+        rt.timers.push(Timer { due: 1, pfn: timer, user: block, owner: rt.applet });
+        if delivery == 2 {
+            let Job::Callback { pcb } = job else { unreachable!() };
+            rt.dispatcher_resume(pcb, false).unwrap();
+            assert_eq!(rt.dispatcher_turn().unwrap(), 1);
+        } else {
+            assert!(rt.run_job(job).unwrap());
+        }
+        assert!(rt.clock_ms >= 1, "execution still advances the clock");
+        assert_eq!(rt.cpu.mem.read_u32(block + 4).unwrap(), 0,
+            "a due timer must wait for the active shell callback to return");
+        assert_eq!(rt.timers.len(), 1, "deferred timers remain pending");
+        assert!(!rt.timer_callback_active, "the task guard is restored");
+        rt.pump(1).unwrap();
+        assert_eq!(rt.cpu.mem.read_u32(block).unwrap(), 1);
+        assert!(rt.timers.is_empty());
+        assert!(rt.run_job(Job::Notify { pfn: 0xdead_0000, user: 0 }).is_err());
+        assert!(!rt.timer_callback_active, "an error also restores the task guard");
+    }
+}
+
+#[test]
 fn re_arming_the_same_callback_and_data_moves_the_pending_timer_instead_of_adding_one() {
     let mut rt = Runtime::new();
     let shell = rt.shell;
@@ -16949,28 +17049,12 @@ fn the_kddi_spf_face_is_served_and_filed_under_its_own_mime() {
     );
 }
 
-/// `IBitmapScale` is a service this host does not publish: no class id for it exists in this platform, so
-/// `CreateInstance` has nothing to hand out and `Scale` is reached by id. The answer is the named
-/// `EUNSUPPORTED` — a statement about a service that is absent rather than about a machine that
-/// cannot scale, since this host's own drawing primitives simply do not resample.
 #[test]
-fn a_scaling_service_this_host_does_not_publish_is_refused_by_name() {
-    let mut rt = Runtime::new();
-    fake_module(&mut rt);
-    let shell = rt.shell;
-    let scale = abi::method_of("IBitmapScale", "Scale").unwrap();
-    // Six arguments: a source bitmap and rect, a destination bitmap and rect, a clip, and one of the
-    // `AEEBITMAPSCALE_*` operations. The last one is what says whether the source has alpha.
-    assert_eq!(
-        call_many(
-            &mut rt,
-            scale,
-            shell,
-            &[0, 0, 0, 0, 0, g::AEEBITMAPSCALE_ALPHA]
-        )
-        .unwrap(),
-        g::AEE_EUNSUPPORTED
-    );
+fn the_scaling_service_rejects_missing_source_and_destination_bitmaps() {
+    let mut rt=Runtime::new();
+    let shell=rt.shell;
+    let scale=abi::method_of("IBitmapScale","Scale").unwrap();
+    assert_eq!(call_many(&mut rt,scale,shell,&[0,0,0,0,0,g::AEEBITMAPSCALE_ALPHA]).unwrap(),g::AEE_EBADPARM);
 }
 
 /// `IBitmapDev2::SetPrefs` is the one slot that face adds to `IBitmapDev`, and its answer is the one
@@ -16986,15 +17070,9 @@ fn a_device_bitmap_preference_this_host_cannot_apply_is_refused_by_name() {
     let prefs = abi::method_of("IBitmapDev2", "SetPrefs").unwrap();
     let settings = rt.cpu.mem.alloc(24, 4).unwrap();
     rt.cpu.mem.write_bytes(settings, b"w:100,h:,a:1\0").unwrap();
-    assert_eq!(
-        call_many(&mut rt, prefs, shell, &[settings, 13]).unwrap(),
-        g::AEE_EUNSUPPORTED
-    );
-    assert!(
-        rt.display.quiet.iter().any(|n| n.contains("w:100")),
-        "the settings string is kept, which is how any of the four names would earn real behaviour: {:?}",
-        rt.display.quiet
-    );
+    assert_eq!(call_many(&mut rt, prefs, shell, &[settings, 13]).unwrap(), g::AEE_EBADPARM,
+        "a shell is not a device-bitmap face");
+
 }
 
 #[test]
@@ -42480,34 +42558,12 @@ fn the_numeric_library_cuts_toward_zero_and_scales_the_wgs84_count() {
         "and a count of zero is zero degrees"
     );
 
-    // `floattowstr`'s entire body is a pointer check and `return OEM_FloatToWStr(a1, a2, a3, a4);`,
-    // and `OEM_FloatToWStr` is referenced by two members and defined by none of the 235. The host has
-    // no platform layer to read a conversion off, so it refuses by name — answering FALSE, which is also
-    // what the documented behaviour falls back to when its own check refuses, and formatting nothing.
     let (lo, hi) = pair(1.5);
     let buf = rt.cpu.mem.alloc(16, 4).unwrap();
-    assert_eq!(
-        call_many(&mut rt, helper_slot("floattowstr"), lo, &[hi, buf, 8]).unwrap(),
-        g::FALSE,
-        "FALSE is the refusal, not a value the caller could mistake for a formatted string"
-    );
-    let noted = rt.display.quiet.join("\n");
-    assert!(
-        noted.contains(
-            "AEEHelperFuncs::floattowstr: this host has no implementation; answering FALSE"
-        ),
-        "and it is named as the reason: {noted}"
-    );
-    assert_eq!(
-        rt.cpu.mem.read_u16(buf).unwrap(),
-        0,
-        "the caller's buffer keeps the zero it arrived with"
-    );
-    assert_eq!(
-        call_many(&mut rt, helper_slot("floattowstr"), lo, &[hi, 0, 8]).unwrap(),
-        g::FALSE,
-        "and a null buffer is FALSE the same way the body's own failed check is"
-    );
+    assert_eq!(call_many(&mut rt, helper_slot("floattowstr"), lo, &[hi, buf, 8]).unwrap(), g::TRUE);
+    assert_eq!(rt.cpu.mem.read_u16str(buf, 8).unwrap(), vec![49,46,53]);
+    assert_eq!(call_many(&mut rt, helper_slot("floattowstr"), lo, &[hi, 0, 8]).unwrap(), g::FALSE);
+
 }
 
 #[test]
@@ -47762,211 +47818,25 @@ fn the_cache_service_has_nothing_to_maintain() {
     );
 }
 
-/// `AEECLSID_SettingsReg` — Brew MP's URI-keyed settings registry.
-///
-/// `AEESettingsReg.bid` calls the class "a top-level collector of other `ISettings` implementations
-/// that register themselves with `SettingsReg` via the `.mif` file, where each implementation
-/// 'owns' one or more nodes within the namespace", and then says the class "itself does not provide
-/// any nodes within this registry". Nothing registers a namespace here — this host does not read
-/// `.mif` manifests — so what it serves is the registry before anyone registers: the root, and
-/// nothing under it.
-///
-/// The class is the second-most-named thing in the sample set the host did not serve (132 of 1041
-/// packs), and the only one of those 132 that the host needed a *tree* for. The tree is the point of
-/// the test: the root answers, and every key below it is a setting no store owns.
 #[test]
-fn the_settings_registry_is_empty_until_a_store_registers() {
-    /// A NUL-terminated guest string, since `ISettings` keys are `const char *`.
-    fn key(rt: &mut Runtime, text: &str) -> u32 {
-        let at = rt.cpu.mem.alloc(text.len() as u32 + 1, 1).unwrap();
-        rt.cpu.mem.write_bytes(at, text.as_bytes()).unwrap();
-        rt.cpu.mem.write_u8(at + text.len() as u32, 0).unwrap();
-        at
-    }
-
-    let mut rt = Runtime::new();
-    let crinst = abi::method_of("IShell", "CreateInstance").unwrap();
-    let shell = rt.shell;
-    let slot = rt.cpu.mem.alloc(4, 4).unwrap();
-    assert_eq!(
-        call_many(&mut rt, crinst, shell, &[0x0106_fd5b, slot]).unwrap(),
-        g::AEE_SUCCESS
-    );
-    let reg = rt.cpu.mem.read_u32(slot).unwrap();
-    assert_ne!(
-        reg, 0,
-        "the class has to build an object, not hand back null"
-    );
-
-    // The eleven slots are the ones the header declares, and the labels are what a trace
-    // prints for them: `Get` is slot 3, `GetSubTree` slot 10.
-    assert_eq!(abi::label(abi::settings_id(3)), "ISettings::Get");
-    assert_eq!(abi::label(abi::settings_id(7)), "ISettings::OnChange");
-    assert_eq!(abi::label(abi::settings_id(10)), "ISettings::GetSubTree");
-
-    // `QueryInterface` for the interface's own IID answers this object, and so does plain `IQI`;
-    // anything else is refused with the caller's slot cleared.
-    let ppi = rt.cpu.mem.alloc(4, 4).unwrap();
-    for iid in [0x0104_201au32, g::AEEIID_IQI] {
-        rt.cpu.mem.write_u32(ppi, 0xdead_beef).unwrap();
-        assert_eq!(
-            call_many(&mut rt, abi::settings_id(2), reg, &[iid, ppi]).unwrap(),
-            g::AEE_SUCCESS
-        );
-        assert_eq!(rt.cpu.mem.read_u32(ppi).unwrap(), reg);
-    }
-    rt.cpu.mem.write_u32(ppi, 0xdead_beef).unwrap();
-    assert_eq!(
-        call_many(&mut rt, abi::settings_id(2), reg, &[0x0106_e2e0, ppi]).unwrap(),
-        g::AEE_ECLASSNOTSUPPORT,
-        "another interface's IID is not this object"
-    );
-    assert_eq!(rt.cpu.mem.read_u32(ppi).unwrap(), 0);
-
-    // The root is the one node that exists, and it has no children: `GetNumChildren("/")` is the
-    // only call in the interface that can succeed here. Both spellings of the root that the header's
-    // URI grammar allows answer alike, and a NULL key names no node at all rather than the root.
-    let children = rt.cpu.mem.alloc(4, 4).unwrap();
-    for text in ["/", ""] {
-        let at = key(&mut rt, text);
-        rt.cpu.mem.write_u32(children, 0xffff_ffff).unwrap();
-        assert_eq!(
-            call_many(&mut rt, abi::settings_id(8), reg, &[at, children]).unwrap(),
-            g::AEE_SUCCESS,
-            "{text:?} is the root"
-        );
-        assert_eq!(rt.cpu.mem.read_u32(children).unwrap(), 0);
-    }
-    for text in ["/apps/", "/apps/foo/settings/"] {
-        let at = key(&mut rt, text);
-        rt.cpu.mem.write_u32(children, 0xffff_ffff).unwrap();
-        assert_eq!(
-            call_many(&mut rt, abi::settings_id(8), reg, &[at, children]).unwrap(),
-            g::AEE_EBADITEM,
-            "{text:?} is under a namespace nothing registered"
-        );
-        assert_eq!(rt.cpu.mem.read_u32(children).unwrap(), 0);
-    }
-    assert_eq!(
-        call_many(&mut rt, abi::settings_id(8), reg, &[0, children]).unwrap(),
-        g::AEE_EBADITEM,
-        "a NULL key is not the root"
-    );
-
-    // `Get(key, value, valueLen, valueLenReq)`: the setting does not exist, so `AEE_EBADITEM` — and
-    // `valueLenReq` reads zero, so a caller that skips the code asks for a zero-byte buffer rather
-    // than one sized by a value that is not there. The key is not dereferenced: a wild pointer and a
-    // good one answer the same, because nothing is stored under either.
-    let value = rt.cpu.mem.alloc(16, 1).unwrap();
-    let len_req = rt.cpu.mem.alloc(4, 4).unwrap();
-    for key_at in [key(&mut rt, "/apps/foo/settings/enabled"), 0xdead_beef] {
-        rt.cpu.mem.write_u32(len_req, 0xffff_ffff).unwrap();
-        assert_eq!(
-            call_many(
-                &mut rt,
-                abi::settings_id(3),
-                reg,
-                &[key_at, value, 16, len_req]
-            )
-            .unwrap(),
-            g::AEE_EBADITEM
-        );
-        assert_eq!(rt.cpu.mem.read_u32(len_req).unwrap(), 0);
-    }
-
-    // `Set` does not quietly succeed. A pack that stored a value and read it back would otherwise
-    // hear "written" and then "never existed", and this host has nowhere to persist it — the
-    // honest answer is the header's own "the requested setting does not exist".
-    let stored = key(&mut rt, "on");
-    let enabled = key(&mut rt, "/apps/foo/settings/enabled");
-    assert_eq!(
-        call_many(&mut rt, abi::settings_id(4), reg, &[enabled, stored]).unwrap(),
-        g::AEE_EBADITEM
-    );
-
-    // `Delete` and `Reset` act on a subtree that no store owns, so both are `AEE_EBADITEM` too.
-    let apps = key(&mut rt, "/apps/");
-    for slot_id in [abi::settings_id(5), abi::settings_id(6)] {
-        assert_eq!(
-            call_many(&mut rt, slot_id, reg, &[apps]).unwrap(),
-            g::AEE_EBADITEM
-        );
-    }
-
-    // `OnChange(key, signal, reg)`: nothing is stored, so nothing can change, so a registration
-    // would never fire. No registration object comes back — the caller's slot is cleared so a pack
-    // that ignores the code and releases what it was handed releases null.
-    let registration = rt.cpu.mem.alloc(4, 4).unwrap();
-    rt.cpu.mem.write_u32(registration, 0xdead_beef).unwrap();
-    let watched = key(&mut rt, "/apps/foo/settings/");
-    assert_eq!(
-        call_many(
-            &mut rt,
-            abi::settings_id(7),
-            reg,
-            &[watched, 0, registration]
-        )
-        .unwrap(),
-        g::AEE_EBADITEM
-    );
-    assert_eq!(rt.cpu.mem.read_u32(registration).unwrap(), 0);
-
-    // `GetChildName(..., child, result, resultLen, resultLenReq)`: `nChild` is 1-based
-    //, and there is no first child to name.
-    let name = rt.cpu.mem.alloc(32, 1).unwrap();
-    let name_len = rt.cpu.mem.alloc(4, 4).unwrap();
-    let root = key(&mut rt, "/");
-    for child in [0u32, 1, 2] {
-        rt.cpu.mem.write_u32(name_len, 0xffff_ffff).unwrap();
-        assert_eq!(
-            call_many(
-                &mut rt,
-                abi::settings_id(9),
-                reg,
-                &[root, child, name, 32, name_len]
-            )
-            .unwrap(),
-            g::AEE_EBADITEM
-        );
-        assert_eq!(rt.cpu.mem.read_u32(name_len).unwrap(), 0);
-    }
-
-    // `GetSubTree`: the subtree rooted at the root is the root, so `"/"` answers the object itself
-    // with one more reference on it. The header's own example — `"/myapp/settings"` — is the
-    // `AEE_EBADITEM` branch here, with the caller's slot cleared.
-    let subtree = rt.cpu.mem.alloc(4, 4).unwrap();
-    rt.cpu.mem.write_u32(subtree, 0xdead_beef).unwrap();
-    let myapp = key(&mut rt, "/myapp/settings");
-    assert_eq!(
-        call_many(&mut rt, abi::settings_id(10), reg, &[myapp, subtree]).unwrap(),
-        g::AEE_EBADITEM
-    );
-    assert_eq!(rt.cpu.mem.read_u32(subtree).unwrap(), 0);
-    assert_eq!(
-        call_many(&mut rt, abi::settings_id(10), reg, &[root, subtree]).unwrap(),
-        g::AEE_SUCCESS
-    );
-    assert_eq!(
-        rt.cpu.mem.read_u32(subtree).unwrap(),
-        reg,
-        "the root's subtree is the root"
-    );
-
-    // Reference counting is the object's only state, and the extra reference `GetSubTree` took is
-    // on the same record: two `Release`s end it and the record is forgotten.
-    assert_eq!(
-        call_many(&mut rt, abi::settings_id(1), reg, &[]).unwrap(),
-        1
-    );
-    assert!(rt.hle.object(reg).is_some());
-    assert_eq!(
-        call_many(&mut rt, abi::settings_id(1), reg, &[]).unwrap(),
-        0
-    );
-    assert!(
-        rt.hle.object(reg).is_none(),
-        "the last Release has to forget the object"
-    );
+fn the_settings_registry_has_an_empty_root_and_reference_counted_subtrees() {
+    let mut rt=Runtime::new();
+    let slot=rt.cpu.mem.alloc(4,4).unwrap();
+    let shell=rt.shell;
+    assert_eq!(call_many(&mut rt,abi::method_of("IShell","CreateInstance").unwrap(),shell,
+        &[AEECLSID_SETTINGSREG,slot]).unwrap(),g::AEE_SUCCESS);
+    let store=rt.cpu.mem.read_u32(slot).unwrap();
+    assert_eq!(abi::label(abi::settings_id(7)),"ISettings::OnChange");
+    let root=rt.cpu.mem.alloc(2,1).unwrap();
+    rt.cpu.mem.write_bytes(root,b"/\0").unwrap();
+    let n=rt.cpu.mem.alloc(4,4).unwrap();
+    assert_eq!(call_many(&mut rt,abi::settings_id(8),store,&[root,n]).unwrap(),g::AEE_SUCCESS);
+    assert_eq!(rt.cpu.mem.read_u32(n).unwrap(),0);
+    assert_eq!(call_many(&mut rt,abi::settings_id(10),store,&[root,slot]).unwrap(),g::AEE_SUCCESS);
+    assert_eq!(rt.cpu.mem.read_u32(slot).unwrap(),store);
+    assert_eq!(call_many(&mut rt,abi::settings_id(1),store,&[]).unwrap(),1);
+    assert_eq!(call_many(&mut rt,abi::settings_id(1),store,&[]).unwrap(),0);
+    assert!(rt.hle.object(store).is_none());
 }
 
 /// `CVectorModel`: the model framework's growable array, and this host's first object whose vtable

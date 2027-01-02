@@ -806,6 +806,158 @@ fn shaded_source(d: &mut Display, mem: &mut Mem, hle: &mut Hle, dx: u16, dy: u16
 }
 
 #[test]
+fn simple_transforms_sample_the_source_rectangle_on_both_axes() {
+    // Each row is the expected row-major screen traversal of a 4x2 source rectangle.
+    // Start with flip + 180: adding the row origin twice used to sample past the bitmap.
+    let cases: [(u32, &[u32]); 8] = [
+        (6, &[3, 2, 1, 0, 7, 6, 5, 4]),
+        (0, &[0, 1, 2, 3, 4, 5, 6, 7]),
+        (1, &[3, 7, 2, 6, 1, 5, 0, 4]),
+        (2, &[7, 6, 5, 4, 3, 2, 1, 0]),
+        (3, &[4, 0, 5, 1, 6, 2, 7, 3]),
+        (4, &[4, 5, 6, 7, 0, 1, 2, 3]),
+        (5, &[7, 3, 6, 2, 5, 1, 4, 0]),
+        (7, &[0, 4, 1, 5, 2, 6, 3, 7]),
+    ];
+    for (transform, expected) in cases {
+        for (scale, num, den) in [
+            (0, 1, 1),
+            (g::TRANSFORM_SCALE_2, 2, 1),
+            (g::TRANSFORM_SCALE_HALF, 1, 2),
+        ] {
+            let mut mem = Mem::new();
+            mem.set_heap(layout::HEAP_BASE, layout::HEAP_LIMIT);
+            let mut hle = Hle::new();
+            let mut d = Display::new(&mut mem, &mut hle, 16, 16, 16).unwrap();
+            let dst = d.device;
+            let src = shaded_source(&mut d, &mut mem, &mut hle, 6, 4).unwrap();
+            assert_eq!(
+                d.transform_in(
+                    &mut mem,
+                    dst.obj,
+                    6,
+                    6,
+                    src,
+                    1,
+                    1,
+                    4,
+                    2,
+                    transform | scale,
+                    g::AEE_RO_COPY
+                )
+                .unwrap(),
+                g::AEE_SUCCESS
+            );
+            let turned = transform & 1 != 0;
+            let (width, height, left, top) = match (turned, num, den) {
+                (false, 1, 1) => (4, 2, 6, 6),
+                (true, 1, 1) => (2, 4, 7, 5),
+                (false, 2, 1) => (8, 4, 4, 5),
+                (true, 2, 1) => (4, 8, 6, 3),
+                (false, 1, 2) => (2, 1, 7, 6),
+                (true, 1, 2) => (1, 2, 7, 6),
+                _ => unreachable!(),
+            };
+            for y in 0..16 {
+                for x in 0..16 {
+                    let want = if (left..left + width).contains(&x)
+                        && (top..top + height).contains(&y)
+                    {
+                        let row_width = if turned { 2 } else { 4 };
+                        let index = expected
+                            [((y - top) * den / num * row_width + (x - left) * den / num) as usize];
+                        shade((index / 4 + 1) * 6 + index % 4 + 1)
+                    } else {
+                        0
+                    };
+                    assert_eq!(
+                        mem.read_u16(dst.at(x, y)).unwrap(),
+                        want,
+                        "transform={transform:#x}, scale={scale:#x}, pixel=({x},{y})"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reflected_tile_keeps_its_rows_and_source_transparency() {
+    let mut mem = Mem::new();
+    mem.set_heap(layout::HEAP_BASE, layout::HEAP_LIMIT);
+    let mut hle = Hle::new();
+    let mut d = Display::new(&mut mem, &mut hle, 16, 16, 16).unwrap();
+    let dst = d.device;
+    let src = shaded_source(&mut d, &mut mem, &mut hle, 16, 16).unwrap();
+    let b = d.bitmap(src).unwrap();
+    d.transparency(&mut mem, src, 0xf81f).unwrap();
+    mem.write_u16(b.at(15, 0), 0xf81f).unwrap();
+    d.transform_in(
+        &mut mem,
+        dst.obj,
+        0,
+        0,
+        src,
+        0,
+        0,
+        16,
+        16,
+        g::TRANSFORM_FLIP_X | g::TRANSFORM_ROTATE_180,
+        g::AEE_RO_TRANSPARENT,
+    )
+    .unwrap();
+    for y in 0..16 {
+        for x in 0..16 {
+            let want = if x == 0 && y == 0 {
+                0
+            } else {
+                shade(y * 16 + 15 - x) & 0xffff
+            };
+            assert_eq!(mem.read_u16(dst.at(x, y)).unwrap(), want, "({x},{y})");
+        }
+    }
+}
+
+#[test]
+fn simple_transforms_clip_wide_geometry_before_sampling() {
+    let mut mem = Mem::new();
+    mem.set_heap(layout::HEAP_BASE, layout::HEAP_LIMIT);
+    let mut hle = Hle::new();
+    let mut d = Display::new(&mut mem, &mut hle, 2, 2, 16).unwrap();
+    let dst = d.device;
+    let src = shaded_source(&mut d, &mut mem, &mut hle, 2, 2).unwrap();
+    for (xd, yd, xs, ys, w, h) in [
+        (i32::MIN, i32::MIN, 0, 0, 2, 2),
+        (i32::MAX, i32::MAX, 0, 0, 2, 2),
+        (0, 0, i32::MAX, i32::MAX, 2, 2),
+        (0, 0, 0, 0, i32::MAX, 2),
+    ] {
+        assert_eq!(
+            d.transform_in(
+                &mut mem,
+                dst.obj,
+                xd,
+                yd,
+                src,
+                xs,
+                ys,
+                w,
+                h,
+                g::TRANSFORM_ROTATE_90 | g::TRANSFORM_SCALE_8,
+                g::AEE_RO_COPY
+            )
+            .unwrap(),
+            g::AEE_SUCCESS
+        );
+    }
+    for y in 0..2 {
+        for x in 0..2 {
+            assert_eq!(mem.read_u16(dst.at(x, y)).unwrap(), 0);
+        }
+    }
+}
+
+#[test]
 fn scale_2_doubles_the_rectangle_about_its_own_centre() {
     // `TRANSFORM_SCALE_2` is the flag that made this whole family worth having: a pack that ships
     // one small sprite and magnifies it on screen is asking for four copies of each pixel *and*

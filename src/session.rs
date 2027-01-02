@@ -1815,6 +1815,69 @@ impl Driver {
         self.rt.cpu.steps as f64
     }
 
+    #[cfg(debug_assertions)]
+    pub fn diagnostic_heap_base(&self) -> u32 {
+        self.rt.cpu.mem.heap_floor()
+    }
+
+    /// Explicit local debugger snapshot; never included in shareable diagnostic reports.
+    #[cfg(debug_assertions)]
+    pub fn diagnostic_heap(&self) -> Result<Vec<u8>, String> {
+        let mem = &self.rt.cpu.mem;
+        let base = mem.heap_floor();
+        let size = mem.heap_high().saturating_sub(base).min(8 * 1024 * 1024);
+        mem.read_bytes(base, size as usize).map_err(|error| error.to_string())
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn diagnostic_gl_trace(&self) -> String {
+        self.rt.gl_draw_log().map(|log| log.rows().join("\n")).unwrap_or_default()
+    }
+
+    /// Explicit local rendering evidence; raw guest arguments never enter shareable reports.
+    #[cfg(debug_assertions)]
+    pub fn diagnostic_render_state(&self) -> String {
+        let mut result = self.rt.display.diagnostic_bitmaps();
+        for note in &self.rt.display.quiet {
+            result.push_str(&format!("note {note}\n"));
+        }
+        for call in self.rt.hle.calls() {
+            result.push_str(&format!("call {call:?}\n"));
+        }
+        result
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn diagnostic_probe_ranges(&mut self, ranges: &[u32]) {
+        self.rt.cpu.debug_probe_rows.clear();
+        self.rt.cpu.debug_probe_ranges = ranges.chunks_exact(2).take(16)
+            .filter_map(|pair| (pair[0] < pair[1]).then_some((pair[0], pair[1])))
+            .collect();
+    }
+
+    /// Explicit local register capture, excluded from shareable reports.
+    #[cfg(debug_assertions)]
+    pub fn diagnostic_probe_rows(&self) -> String {
+        let mut result = self.rt.cpu.debug_probe_rows.iter().map(|row| {
+            row.iter().map(|value| format!("{value:08x}")).collect::<Vec<_>>().join(" ")
+        }).collect::<Vec<_>>().join("\n");
+        for hit in self.rt.cpu.mem.watch_hits.borrow().iter().filter(|hit| !hit.read) {
+            result.push_str(&format!("\nwatch {hit:?}"));
+        }
+        result
+    }
+
+    #[cfg(debug_assertions)]
+    pub fn diagnostic_watch_ranges(&mut self, ranges: &[u32]) {
+        let mem = &mut self.rt.cpu.mem;
+        mem.watch_hits.borrow_mut().clear();
+        mem.watch = ranges.chunks_exact(2).take(16)
+            .filter_map(|pair| (pair[0] < pair[1]).then_some((pair[0], pair[1])))
+            .collect();
+        mem.watch_stop = false;
+        mem.watch_tripped.set(None);
+    }
+
     /// Deliveries every pump so far made, as `[events, callbacks, unhandled, milliseconds]`.
     ///
     /// The third denominator: a turn's guest work follows from how many deliveries it made, and the

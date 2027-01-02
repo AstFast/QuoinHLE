@@ -445,25 +445,7 @@ impl Runtime {
                 // the host had made. The string is still recorded, because which names a pack sends
                 // is how this stays honest about the ones still unserved.
                 let [settings, count] = self.args()?;
-                let cap = if count as i32 <= 0 {
-                    256
-                } else {
-                    (count as usize).min(256)
-                };
-                let mut bytes = Vec::with_capacity(cap);
-                for i in 0..cap as u32 {
-                    let b = self.cpu.mem.read_u8(settings + i)?;
-                    if b == 0 {
-                        break;
-                    }
-                    bytes.push(b);
-                }
-                let asked = crate::encoding::stream_text(u32::from(self.device.encoding), &bytes);
-                if !self.display_prefs.contains(&asked) {
-                    self.display_prefs.push(asked.clone());
-                }
-                self.display
-                    .set_prefs(&mut self.cpu.mem, &mut self.hle, &asked)
+                self.bitmap_preferences(settings, count as i32)
             }
             "DrawText" => {
                 let [nfont, text, nchars, x, y, prc, flags] = self.args()?;
@@ -572,7 +554,22 @@ impl Runtime {
         match name {
             "QueryInterface" => {
                 let [iid, ppv] = self.args()?;
-                self.answer_qi(this, iid, ppv, &[g::AEEIID_IBitmapDev])
+                if iid == g::AEEIID_IBitmapDev2
+                    && self.hle.object(this).is_some_and(|o| o.iface == "IBitmapDev")
+                {
+                    if ppv == 0 {
+                        return Ok(g::AEE_EBADPARM);
+                    }
+                    let Some(bitmap) = self.dev_of.get(&this).copied() else {
+                        return Ok(g::AEE_EBADPARM);
+                    };
+                    let face = self.hle.new_object(
+                        &mut self.cpu.mem, "IBitmapDev2", iid, 8, 4, &[],
+                    )?;
+                    self.dev_of.insert(face, bitmap);
+                    return self.give_object(face, ppv);
+                }
+                self.answer_qi(this, iid, ppv, &[g::AEEIID_IBitmapDev, g::AEEIID_IBitmapDev2])
             }
             "Update" => {
                 // "copies the bitmap to its associated display synchronously". The face was handed
@@ -585,48 +582,20 @@ impl Runtime {
                 Ok(g::AEE_SUCCESS)
             }
             "IsEnabled" => self.display_enabled_service(),
-            // `IBitmapDev2::SetPrefs(const char *pchSettings, int cSettings)` — the one slot that face
-            // adds to this one, and "It is used to implement `IDisplay_SetPrefs()`",
-            // so the two faces are one machine and give one answer.
-            // The header publishes both the grammar (`w`/`h`/`c`/`a` as `name:value` pairs)
-            // and the code this host's state deserves: "`AEE_EUNSUPPORTED` if this bitmap does not
-            // support preferences". Neither face has behaviour for any of the four names —
-            // the device configuration is fixed when a run starts — so the string is kept in a note
-            // instead, for the reason `IDisplay::SetPrefs` gives: which names a guest pack sends is
-            // how any of the four would earn real behaviour.
+            // Both entry points change the same device and keep existing device faces attached.
             "SetPrefs" => {
                 let [settings, count] = self.args()?;
-                let mut bytes = Vec::new();
-                for i in 0..(count.max(0) as u32).min(256) {
-                    let b = self.cpu.mem.read_u8(settings + i)?;
-                    if b == 0 {
-                        break;
-                    }
-                    bytes.push(b);
+                if self.dev_of.get(&this).copied() != Some(self.display.device_bitmap()) {
+                    return Ok(g::AEE_EBADPARM);
                 }
-                self.display.note(format!(
-                    "IBitmapDev2::SetPrefs({:?}) - this host has no behaviour for w/h/c/a, and the \
-                     header has a word for that: EUNSUPPORTED",
-                    crate::encoding::stream_text(u32::from(self.device.encoding), &bytes)
-                ));
-                Ok(g::AEE_EUNSUPPORTED)
+                self.bitmap_preferences(settings, count as i32)
             }
             _ => Err(unimplemented()),
         }
     }
 
-    /// `IBitmapScale`'s one slot. The interface is a **service** — a scaler taking a source and a
-    /// destination bitmap with their own rectangles, a clip, and a transparency operation
-    /// (`AEEBITMAPSCALE_OPAQUE`/`ALPHA`/`KEYCOLOR`, the header) — and this
-    /// host publishes no object under that name: no class id for it exists anywhere in this platform, so
-    /// `CreateInstance` has nothing to hand out and the slot is reachable by id only, the position
-    /// `ICharsetConv`, `IVersion` and `IBearerTechnology` are also in.
-    ///
-    /// ⚠ **The refusal is about a service this host does not offer, not about something it cannot
-    /// do.** Its own drawing primitives do not resample, so there is no scaler behind this name;
-    /// `EUNSUPPORTED` is the true statement about that, and it is also the one that keeps a pack from
-    /// ending its run at `unimplemented`. A pack that needed scaling would be the reason to write a
-    /// real one — but inventing it now would answer a question no caller here has asked.
+    /// The stateless bilinear scaler is created through its published class ID.
+    /// Pixel filtering, clipping and transparency are shared with the display backend.
     pub(crate) fn ibitmapscale(
         &mut self,
         id: u32,
@@ -644,7 +613,12 @@ impl Runtime {
                 let [iid, ppv] = self.args()?;
                 self.answer_qi(this, iid, ppv, &[g::AEEIID_IBitmapScale])
             }
-            "Scale" => Ok(g::AEE_EUNSUPPORTED),
+            "Scale" => {
+                let [src, source, dst, destination, clip, operation] = self.args()?;
+                self.display.scale_bitmap(
+                    &mut self.cpu.mem, src, source, dst, destination, clip, operation,
+                )
+            }
             _ => Err(unimplemented()),
         }
     }
@@ -1269,10 +1243,15 @@ impl Runtime {
                 // field calls the device bitmap — and an offscreen `IDIB` asked for this gets the same
                 // `ECLASSNOTSUPPORT` any unknown id gets. That is the point of the sentence: `Update` means
                 // "copy the bitmap to its **associated display**", and an offscreen bitmap has none.
-                if iid == g::AEEIID_IBitmapDev && this == self.display.device.obj {
-                    let addr =
-                        self.hle
-                            .new_object(&mut self.cpu.mem, "IBitmapDev", iid, 8, 4, &[])?;
+                if matches!(iid, g::AEEIID_IBitmapDev | g::AEEIID_IBitmapDev2)
+                    && this == self.display.device.obj
+                {
+                    let iface = if iid == g::AEEIID_IBitmapDev2 {
+                        "IBitmapDev2"
+                    } else {
+                        "IBitmapDev"
+                    };
+                    let addr = self.hle.new_object(&mut self.cpu.mem, iface, iid, 8, 4, &[])?;
                     // Which bitmap this face belongs to, so `Update` can tell the screen from a
                     // bitmap no display is showing. See `Runtime::dev_of`.
                     self.dev_of.insert(addr, this);
@@ -1415,6 +1394,69 @@ impl Runtime {
             }
             _ => Err(unimplemented()),
         }
+    }
+
+    pub(super) fn bitmap_preferences(&mut self, settings: u32, count: i32) -> HResult<u32> {
+        if count < 0 || settings == 0 && count != 0 || count > 64 * 1024 {
+            return Ok(g::AEE_EBADPARM);
+        }
+        let mut bytes = self.cpu.mem.read_bytes(settings, count as usize)?;
+        if let Some(end) = bytes.iter().position(|b| *b == 0) {
+            bytes.truncate(end);
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else {
+            return Ok(g::AEE_EBADPARM);
+        };
+        if !self.display_prefs.iter().any(|p| p == text) {
+            self.display_prefs.push(text.to_owned());
+        }
+        let mut normalized = Vec::new();
+        for pair in text.split(',').filter(|p| !p.is_empty()) {
+            let Some((name, value)) = pair.split_once(':') else {
+                return Ok(g::AEE_EBADPARM);
+            };
+            let value = if value.is_empty() || value == "*" {
+                match name {
+                    "w" => self.device.width.to_string(),
+                    "h" => self.device.height.to_string(),
+                    "c" => crate::display::device_scheme(if value == "*" {
+                        self.device.dib_depth
+                    } else {
+                        self.device.frame_bpp
+                    }).to_string(),
+                    "a" => "0".to_owned(),
+                    _ => return Ok(g::AEE_EUNSUPPORTED),
+                }
+            } else {
+                value.to_owned()
+            };
+            normalized.push(format!("{name}:{value}"));
+        }
+        // Omitted preferences have their documented default, including after an earlier resize.
+        for (name, value) in [
+            ("w", u32::from(self.device.width)),
+            ("h", u32::from(self.device.height)),
+            ("c", crate::display::device_scheme(self.device.frame_bpp)),
+            ("a", 0),
+        ] {
+            if !normalized.iter().any(|p| p.starts_with(&format!("{name}:"))) {
+                normalized.push(format!("{name}:{value}"));
+            }
+        }
+        let old = self.display.device_bitmap();
+        self.egl.flush_pending(&mut self.cpu.mem, &mut self.display)?;
+        let result = self.display.set_prefs(
+            &mut self.cpu.mem, &mut self.hle, &normalized.join(","),
+        )?;
+        if result == g::AEE_SUCCESS {
+            let new = self.display.device_bitmap();
+            for bitmap in self.dev_of.values_mut() {
+                if *bitmap == old {
+                    *bitmap = new;
+                }
+            }
+        }
+        Ok(result)
     }
 
     /// Which raster an animated image draws now. An explicit `DrawFrame` index wins; otherwise a

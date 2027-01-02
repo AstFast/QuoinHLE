@@ -780,6 +780,7 @@ impl Runtime {
     }
 
     pub(super) fn service_died(&mut self, this: u32, iface: &str) -> Result<(), Error> {
+        self.settings_registration_died(this)?;
         self.display_enable_fire(Some(this))?;
         if iface == "IQoSSpec" {
             for off in [8, 12, 16, 20] {

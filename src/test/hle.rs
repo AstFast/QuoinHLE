@@ -4,6 +4,38 @@
 
 use super::*;
 
+#[test]
+fn service_context_is_bounded_and_keeps_the_two_latest_results_per_method() {
+    let mut hle = Hle::new();
+    let labels: Vec<&'static str> = (0..80)
+        .map(|n| &*Box::leak(format!("TestInterface::Method{n}").into_boxed_str()))
+        .collect();
+    for (n, &label) in labels.iter().enumerate() {
+        for result in 0..3 {
+            hle.record(Call {
+                #[cfg(debug_assertions)]
+                site: Default::default(),
+                id: n as u32,
+                label,
+                this: 0,
+                args: Args::new(),
+                text: Vec::new(),
+                retval: result,
+                steps: (n * 3) as u64 + u64::from(result),
+            });
+        }
+    }
+    let context = hle.service_context_calls();
+    assert_eq!(context.len(), 128);
+    assert!(!context.iter().any(|call| call.label == labels[0]));
+    for &label in &labels[16..] {
+        let retained: Vec<_> = context.iter().filter(|call| call.label == label).map(|call| call.retval).collect();
+        assert_eq!(retained, [1, 2]);
+    }
+    assert!(context.windows(2).all(|calls| calls[0].steps <= calls[1].steps));
+    assert_eq!(hle.call_total(), 240);
+}
+
 /// The bump arena must not hand out a block that overlaps a span the host reserved.
 ///
 /// A handset links a pack at 0x10000000, which is inside the arena's own range

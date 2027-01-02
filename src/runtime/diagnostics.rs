@@ -63,12 +63,26 @@ impl Runtime {
         let (capacity, available, largest) = self.cpu.mem.heap_ram_stats();
         let _ = writeln!(report, "heap capacity={capacity} available={available} largest={largest} failures={} max_refused={} audit={:?}", self.cpu.mem.alloc_fails, self.cpu.mem.alloc_fail_max, self.cpu.mem.heap_audit());
         report.push_str(&self.gl.diagnostic_state());
+        self.append_service_context(&mut report);
         let calls = self.hle.calls();
         let _ = writeln!(report, "recent_hle={} retained={}", calls.len().min(64), calls.len());
         for call in calls.iter().rev().take(64).rev() {
             let _ = writeln!(report, "{} this={:#010x} args={:08x?} retval={:#010x} steps={}", call.label, call.this, call.args.as_slice(), call.retval, call.steps);
         }
         report
+    }
+
+    fn append_service_context(&self, report: &mut String) {
+        use std::fmt::Write;
+        let calls = self.hle.service_context_calls();
+        let start = calls.len().saturating_sub(64);
+        let _ = writeln!(report, "service_context_hle={} retained={}", calls.len() - start, calls.len());
+        for call in &calls[start..] {
+            let _ = write!(report, "context {} this={:#010x} args={:08x?} retval={:#010x} steps={}", call.label, call.this, call.args.as_slice(), call.retval, call.steps);
+            #[cfg(debug_assertions)]
+            let _ = write!(report, " stub={:#010x} lr={:#010x}", call.site.at, call.site.regs[14]);
+            report.push('\n');
+        }
     }
 
     /// A bounded debug report, assembled only when a host asks for a fault report.
@@ -316,6 +330,7 @@ impl Runtime {
             }
         }
 
+        self.append_service_context(&mut report);
         let calls = self.hle.calls();
         let start = calls.len().saturating_sub(24);
         let _ = writeln!(

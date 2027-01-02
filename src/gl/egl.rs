@@ -1803,7 +1803,7 @@ impl Egl {
                 .collect()
         };
         if composites.is_empty() {
-            return self.draw_surface(surface, target, rect, mem, display);
+            return self.draw_surface(surface, target, rect, false, mem, display);
         }
         for layer in -(self.overlay.max_underlay as i32)..=-1 {
             for composite in &composites {
@@ -1830,7 +1830,7 @@ impl Egl {
                 self.draw_layer(composite, 0, target, rect, mem, display)?;
             }
         } else {
-            self.draw_surface(surface, target, rect, mem, display)?;
+            self.draw_surface(surface, target, rect, true, mem, display)?;
         }
         for layer in 1..=self.overlay.max_overlay as i32 {
             for composite in &composites {
@@ -1857,7 +1857,7 @@ impl Egl {
         }
         for surface in &layer.surfaces {
             if self.manip.get(surface).map(|m| m.overlay).unwrap_or(false) {
-                self.draw_surface(*surface, target, rect, mem, display)?;
+                self.draw_surface(*surface, target, rect, true, mem, display)?;
             }
         }
         Ok(())
@@ -1868,6 +1868,7 @@ impl Egl {
         surface: u32,
         target: u32,
         rect: Option<[i32; 4]>,
+        composite: bool,
         mem: &mut Mem,
         display: &mut Display,
     ) -> HResult<()> {
@@ -1949,13 +1950,15 @@ impl Egl {
                 if m.color_key && (cr as i32, cg as i32, cb as i32) == m.key {
                     continue;
                 }
-                // The pixel's own alpha is the default source alpha; the explicit transparency
-                // state replaces it, and the alpha map multiplies either one. This is what lets a
-                // layer surface be blended without every layer caller also setting a constant.
+                // Ordinary native IDIB presentation copies RGB; framebuffer alpha must not
+                // turn a zero-alpha clear into a skipped write. Composite layers retain pixel
+                // alpha, while explicit transparency and alpha maps still control either path.
                 let mut alpha = if m.transparency {
                     m.alpha.clamp(0, 255) as u32
-                } else {
+                } else if composite {
                     s.rgba[i + 3] as u32
+                } else {
+                    255
                 };
                 if m.alpha_surface != 0 {
                     if let Some(a) = self.surfaces.get(&m.alpha_surface) {

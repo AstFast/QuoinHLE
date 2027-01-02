@@ -626,6 +626,9 @@ pub struct Hle {
     /// grow in place. A bump arena can only move a block, so the copy is the whole of `realloc` here.
     sizes: FxHashMap<u32, u32>,
     calls: VecDeque<Call>,
+    // Cleanup helpers can overwrite the immediate history before a guest faults.
+    // Keep a small, separate sample of interface results for fault diagnosis.
+    service_context: FxHashMap<&'static str, VecDeque<Call>>,
     downcalls: Vec<Downcall>,
     /// Dispatches taken, per stub id, folded as they happen. The history below is capped, and this is
     /// what keeps `--coverage` and the per-method counts exact once it has started dropping: a game
@@ -685,6 +688,7 @@ impl Hle {
             heap_next: 0,
             sizes: FxHashMap::default(),
             calls: VecDeque::new(),
+            service_context: FxHashMap::default(),
             downcalls: Vec::new(),
             counts: FxHashMap::default(),
             down_counts: FxHashMap::default(),
@@ -1155,9 +1159,29 @@ impl Hle {
     /// refused, and `folded_full` says so.
     pub const FOLDED: usize = 8192;
 
+    const CONTEXT_METHODS: usize = 64;
+
     pub fn record(&mut self, call: Call) {
         *self.counts.entry(call.id).or_insert(0) += 1;
         *self.tally.entry(LabelKey(call.label)).or_insert(0) += 1;
+        if !call.label.starts_with("AEEHelperFuncs::") {
+            let key = call.label;
+            if self.service_context.len() >= Self::CONTEXT_METHODS
+                && !self.service_context.contains_key(&key)
+            {
+                let oldest = self.service_context.iter()
+                    .min_by_key(|(name, calls)| (calls.back().map_or(0, |call| call.steps), **name))
+                    .map(|(name, _)| *name);
+                if let Some(oldest) = oldest {
+                    self.service_context.remove(&oldest);
+                }
+            }
+            let context = self.service_context.entry(key).or_insert_with(|| VecDeque::with_capacity(2));
+            if context.len() == 2 {
+                context.pop_front();
+            }
+            context.push_back(call.clone());
+        }
         if self.calls.len() >= Self::HISTORY {
             // Drop the oldest half from the front of the ring: a `Vec::drain` had to memmove
             // every surviving `Call` (several hundred kilobytes) on each discard.
@@ -1173,6 +1197,12 @@ impl Hle {
     /// The dispatches still held, oldest first. [`Hle::call_total`] is how many there were.
     pub fn calls(&self) -> Vec<&Call> {
         self.calls.iter().collect()
+    }
+
+    pub(crate) fn service_context_calls(&self) -> Vec<&Call> {
+        let mut calls: Vec<_> = self.service_context.values().flat_map(|calls| calls.iter()).collect();
+        calls.sort_by_key(|call| (call.steps, call.id));
+        calls
     }
 
     /// Every dispatch the run took, including the ones the history has dropped.

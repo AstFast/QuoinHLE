@@ -65,6 +65,8 @@ pub const MIN_DIB_PIXEL_OFFSET: u32 = 36;
 /// had, and past it the honest reply is that the display cannot accommodate the request.
 pub const MAX_SCREEN_PIXELS: u32 = 4096 * 4096;
 
+mod scaling;
+
 /// The `IDIB_COLORSCHEME_*` word for a bitmap of this depth — what a device bitmap of it reports in
 /// `nDepth`'s high half, and what `IDisplay::SetPrefs`'s `c` name asks for.
 pub const fn device_scheme(depth: u16) -> u32 {
@@ -1145,6 +1147,17 @@ impl Display {
         self.quiet.push(what);
     }
 
+    #[cfg(debug_assertions)]
+    pub(crate) fn diagnostic_bitmaps(&self) -> String {
+        let mut bitmaps: Vec<_> = self.bitmaps.iter().collect();
+        bitmaps.sort_by_key(|(address, _)| **address);
+        let mut result = format!("device={:?}\ndisplays={:?}\n", self.device, self.displays);
+        for (address, bitmap) in bitmaps.into_iter().take(2048) {
+            result.push_str(&format!("bitmap {address:#010x} {bitmap:?}\n"));
+        }
+        result
+    }
+
     /// The designators that stand on a fresh display already holding a face, as the `IFont` object
     /// behind each. A handset's display has its system faces bound before an applet touches it, and
     /// that is not a detail: `IDisplay_SetFont` promises "if successful, returns the old IFont
@@ -1416,6 +1429,7 @@ impl Display {
     pub fn set_prefs(&mut self, mem: &mut Mem, hle: &mut Hle, text: &str) -> HResult<u32> {
         let mut width = u32::from(self.device.width);
         let mut height = u32::from(self.device.height);
+        let mut depth = self.device.depth;
         let mut resize = false;
         for pair in text.split(',') {
             // An empty element names nothing: `"w:120,"` is what a caller that appends a separator
@@ -1428,10 +1442,8 @@ impl Display {
             };
             match name {
                 "w" | "h" => {
-                    // `<empty>` is "use the default value" and `*` "the maximum meaningful value".
-                    // Both name the firmware's own idea of the panel, and this host has no record
-                    // of it once the screen has been resized, so they are refused rather than
-                    // guessed at.
+                    // The runtime resolves profile defaults and maxima before this layer sees
+                    // them, so validation and allocation operate on explicit dimensions.
                     let Ok(n) = value.parse::<u32>() else {
                         return Ok(g::AEE_EUNSUPPORTED);
                     };
@@ -1452,13 +1464,16 @@ impl Display {
                     let Ok(scheme) = value.parse::<u32>() else {
                         return Ok(g::AEE_EUNSUPPORTED);
                     };
-                    // The frame has one depth, fixed by the profile: naming it is the no-op the
-                    // header describes, and any other scheme asks for a screen whose pixels this
-                    // host does not have.
-                    if scheme != device_scheme(self.device.depth) {
-                        return Ok(g::AEE_EUNSUPPORTED);
-                    }
+                    // A colour-scheme change requires matching backing pixels, bounded by the
+                    // deepest DIB format this profile supports.
+                    depth = match scheme {
+                        g::IDIB_COLORSCHEME_565 => 16,
+                        g::IDIB_COLORSCHEME_888 if self.dib_depth >= 32 => 32,
+                        _ if scheme == device_scheme(self.device.depth) => self.device.depth,
+                        _ => return Ok(g::AEE_EUNSUPPORTED),
+                    };
                 }
+                "a" if value == "0" => {}
                 // `a` says whether annunciators are shown at all. This host draws no annunciator
                 // bar, so there is no state the name could set; any other name is not one the
                 // header publishes.
@@ -1468,13 +1483,18 @@ impl Display {
         if width.saturating_mul(height) > MAX_SCREEN_PIXELS {
             return Ok(g::AEE_EUNSUPPORTED);
         }
-        if resize {
-            self.resize_device(mem, hle, width as u16, height as u16)?;
+        // IDIB publishes a signed 16-bit pitch. A short, wide frame can fit the allocation
+        // limit while its row length would wrap negative in the guest's bitmap header.
+        if row_bytes(width as u16, depth) > i16::MAX as u32 {
+            return Ok(g::AEE_EUNSUPPORTED);
+        }
+        if resize || depth != self.device.depth {
+            self.resize_device(mem, hle, width as u16, height as u16, depth)?;
         }
         Ok(g::AEE_SUCCESS)
     }
 
-    /// Give the screen a device bitmap of `width` x `height`, at the frame's own depth.
+    /// Give the screen a device bitmap of `width` x `height` at the requested supported depth.
     ///
     /// A size is a new object, not a longer one: `DIB_NewEx` allocates the header and the pixels as
     /// one block, so `pBmp` is inside the object and the object's span is the bitmap's span. Every
@@ -1487,9 +1507,10 @@ impl Display {
         hle: &mut Hle,
         width: u16,
         height: u16,
+        depth: u16,
     ) -> HResult<()> {
         let old = self.device;
-        if old.width == width && old.height == height {
+        if old.width == width && old.height == height && old.depth == depth {
             return Ok(());
         }
         let seed = Bitmap {
@@ -1499,9 +1520,9 @@ impl Display {
             cnt_rgb: 0,
             width,
             height,
-            pitch: row_bytes(width, old.depth) as i32,
-            depth: old.depth,
-            trans: default_transparent(old.depth),
+            pitch: row_bytes(width, depth) as i32,
+            depth,
+            trans: default_transparent(depth),
         };
         let (obj, px) = new_bitmap_object(mem, hle, &seed, self.dib_pixel_offset, true)?;
         let device = Bitmap { obj, px, ..seed };
@@ -4011,24 +4032,16 @@ impl Display {
     /// `ITransform::TransformBltSimple`: the same copy, with the source rectangle read through a
     /// reflection or a rotation first.
     ///
-    /// The geometry is a reference front end's `TransformSimple`, which is the same OEM routine a handset runs: it
-    /// keeps a *step* from one destination column to the next and one to the next row, in source
-    /// pixels, and every case below changes only those two steps and where the sampling starts. The
-    /// header's one-line rule — "all transformation use the source bitmap's center as the origin" — is
-    /// why the quarter turns slide the destination by half the difference of its own axes rather than
-    /// drawing it where it was pointed.
-    ///
-    /// Scaling is the third family the same routine carries, and it is why the two rules above are not
-    /// enough on their own: a scale changes the destination's extent as well as the steps, so it is
-    /// applied *after* the rotation and to the rotated rectangle — the order a reference front end's
-    /// `TransformSimple` uses, and the order that keeps a quarter-turned sprite centred.
+    /// The header defines counter-clockwise turns and reflection across the x axis, centred on
+    /// the source area. Sampling reverses scaling and rotation before undoing that reflection;
+    /// a quarter turn exchanges the source axes, rather than just changing their signs.
     #[allow(clippy::too_many_arguments)]
     pub fn transform_in(
         &mut self,
         mem: &mut Mem,
         dst: u32,
-        mut xdst: i32,
-        mut ydst: i32,
+        xdst: i32,
+        ydst: i32,
         src: u32,
         xsrc: i32,
         ysrc: i32,
@@ -4037,37 +4050,17 @@ impl Display {
         xform: u32,
         rop: u32,
     ) -> HResult<u32> {
-        let (mut dx, mut dy) = (dxsrc, dysrc);
-        // Where the source rectangle is sampled from, and how one destination pixel moves that point.
-        let (mut ox, mut oy) = (xsrc, ysrc);
-        let (mut stepx, mut stepy) = (1, 1);
-        if xform & g::TRANSFORM_FLIP_X != 0 {
-            oy += dysrc - 1;
-            stepy = -1;
-        }
-        match xform & 0x03 {
-            g::TRANSFORM_ROTATE_90 => {
-                ox += dxsrc - 1;
-                (stepx, stepy) = (stepy, -1);
-                let n = (dx - dy) / 2;
-                xdst += n;
-                ydst -= n;
-                (dx, dy) = (dy, dxsrc);
-            }
-            g::TRANSFORM_ROTATE_180 => {
-                ox += dxsrc - 1;
-                oy += dysrc - 1;
-                (stepx, stepy) = (-1, -stepy);
-            }
-            g::TRANSFORM_ROTATE_270 => {
-                oy += dysrc - 1;
-                (stepx, stepy) = (-stepy, 1);
-                let n = (dx - dy) / 2;
-                xdst += n;
-                ydst -= n;
-                (dx, dy) = (dy, dxsrc);
-            }
-            _ => {}
+        // Guest coordinates and scaled extents can exceed i32 even when their visible part is
+        // small. Keep the geometry wide and bound the walk to the destination before sampling.
+        let (mut xdst, mut ydst) = (i64::from(xdst), i64::from(ydst));
+        let (w, h) = (i64::from(dxsrc), i64::from(dysrc));
+        let (mut dx, mut dy) = (w, h);
+        let rotation = xform & 0x03;
+        if rotation == g::TRANSFORM_ROTATE_90 || rotation == g::TRANSFORM_ROTATE_270 {
+            let n = (w - h) / 2;
+            xdst += n;
+            ydst -= n;
+            (dx, dy) = (h, w);
         }
         // A scale is a numerator/denominator pair packed into a 3-bit field, which makes it an enum
         // and not a mask: `0x38` means one half, not `SCALE_8 | SCALE_QUARTER | SCALE_HALF`'s bits
@@ -4136,23 +4129,30 @@ impl Display {
             return Ok(g::AEE_SUCCESS);
         }
         let mut memo = IndexMemo::new();
-        for j in 0..dy {
-            let sy = oy + (j * den / num) * stepy;
-            for i in 0..dx {
-                // Nearest source pixel, not an interpolated one. a reference front end walks its source pointer with
-                // a counter that only steps it once every `num` destination pixels, and this integer
-                // quotient is the same walk: at 8X a sprite is 64 copies of one pixel, which is the
-                // blocky result a pack that magnified its own art was counting on.
-                let sx = ox + (i * den / num) * stepx;
+        for j in (-ydst).max(0)..dy.min(i64::from(dst_b.height) - ydst) {
+            for i in (-xdst).max(0)..dx.min(i64::from(dst_b.width) - xdst) {
+                let (u, v) = (i * den / num, j * den / num);
+                let (sx, mut sy) = match rotation {
+                    g::TRANSFORM_ROTATE_90 => (w - 1 - v, u),
+                    g::TRANSFORM_ROTATE_180 => (w - 1 - u, h - 1 - v),
+                    g::TRANSFORM_ROTATE_270 => (v, h - 1 - u),
+                    _ => (u, v),
+                };
+                if xform & g::TRANSFORM_FLIP_X != 0 {
+                    sy = h - 1 - sy;
+                }
+                let (Ok(sx), Ok(sy)) = (
+                    i32::try_from(i64::from(xsrc) + sx),
+                    i32::try_from(i64::from(ysrc) + sy),
+                ) else {
+                    continue;
+                };
                 let Some((native, a)) =
                     source_pixel(mem, &src_b, alpha.as_deref(), sx, sy, key_rop)?
                 else {
                     continue;
                 };
-                let (x, y) = (xdst + i, ydst + j);
-                if x < 0 || y < 0 || x >= dst_b.width as i32 || y >= dst_b.height as i32 {
-                    continue;
-                }
+                let (x, y) = ((xdst + i) as i32, (ydst + j) as i32);
                 self.lay(mem, &dst_b, x, y, native, a, rop, Some(&mut memo))?;
             }
         }

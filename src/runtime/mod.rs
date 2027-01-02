@@ -76,6 +76,7 @@ mod controls;
 mod crypto;
 mod database;
 mod diagnostics;
+mod extensions;
 mod files;
 mod hardware;
 mod helper;
@@ -84,6 +85,7 @@ mod media;
 mod networking;
 mod shell;
 mod services;
+mod settings_store;
 mod mp;
 mod surface;
 pub mod wifi;
@@ -1150,15 +1152,8 @@ pub(crate) mod memcache1 {
 /// of sets — in that order, twelve bytes, no padding.
 pub(crate) const MEMCACHE_INFO_SIZE: u32 = 12;
 
-/// `AEECLSID_SettingsReg` (`AEESettingsReg.bid:12`): Brew MP's URI-keyed settings registry.
-///
-/// 132 of the many packs in the sample set name it, and with `MemCache1` already answered, 18 of them
-/// name nothing else the host cannot serve. `AEESettingsReg.bid` describes it as "a top-level
-/// collector of other `ISettings` implementations that register themselves with `SettingsReg` via
-/// the `.mif` file, where each implementation 'owns' one or more nodes within the namespace" — and
-/// adds that the class "itself does not provide any nodes within this registry". No `.mif`
-/// registration happens here, so what this host serves is the registry as it exists before anyone
-/// registers: the root, and nothing under it.
+/// The published MP settings registry class. The built-in provider backs its URI tree in
+/// the application's virtual volume, including persistent writes and subtree notifications.
 pub(crate) const AEECLSID_SETTINGSREG: u32 = 0x0106_fd5b;
 
 /// `AEEIID_ISettings`: what that class answers `QueryInterface` with.
@@ -2279,6 +2274,7 @@ pub(crate) const HOST_SERVICES: &[(&str, u32)] = &[
     // The handler registry, the header. `Reg_GetHandler` and `Reg_SetHandler` are in this
     // box; the list is run-scoped and the write-through to the prefs store is not modelled.
     ("IRegistry", g::AEECLSID_REGISTRY),
+    ("IBitmapScale", g::AEECLSID_BilinearScale),
     // The media utility, the header: one class (`AEECLSID_MEDIAUTIL`) whose `CreateMedia`
     // resolves a naming to an `IMedia` class and puts the caller's data on the object it makes. The
     // other two slots have no body in this box — `EncodeMedia`'s PMD encoder is the CMX codec this
@@ -6019,8 +6015,8 @@ pub struct Runtime {
     /// Every `IShell::SetTimer` request that has not fired yet, in the order they were taken. These
     /// are waiting for the *clock*; [`Runtime::queue`] is waiting for nothing but a turn.
     pub timers: Vec<Timer>,
-    /// True while [`Runtime::service_due_shell_timers`] is running one callback. A host call inside
-    /// it must not deliver another timer callback into the same stack.
+    /// True while an ordinary shell task is running. Clock safe points inside that task must not
+    /// deliver another timer callback into the same stack.
     timer_callback_active: bool,
     /// The keys the handset has down right now, each with the moment its next `EVT_KEY` repeat is
     /// due. Nothing else in the runtime knows a key is still pressed: an app that scrolls by
@@ -8802,6 +8798,11 @@ impl Runtime {
             this,
         };
         match (iface, method.name) {
+            (_, "ExtFunc") => self.reserved_extension(iface),
+            ("IQI", "QueryInterface") if self.settings_registration(this)? => {
+                let [iid, out] = self.args()?;
+                Ok(self.answer_qi(this, iid, out, &[g::AEEIID_IQI])?)
+            }
             // OpenGL ES and EGL are stateful host services: every slot goes to the software
             // pipeline in `crate::gles`, which reads guest arrays through the same `Mem`.
             // The QEGL family's `QueryInterface`, one arm for eleven faces. Which face answers
@@ -9460,8 +9461,7 @@ impl Runtime {
                             return self.create_unicode_sjis(ppv);
                         }
                         // The settings registry: the class 132 packs name, and the one that fronts
-                        // `ISettings`. Empty until something registers a namespace — see
-                        // [`Runtime::settings_call`].
+                        // `ISettings` and the built-in URI settings provider.
                         if cls == AEECLSID_SETTINGSREG {
                             return self.create_settingsreg(ppv);
                         }
@@ -10226,7 +10226,7 @@ impl Runtime {
                 let [want, _query_only] = self.args()?;
                 Ok(u32::from(self.check_priv_level(want)))
             }
-            ("IShell", "Obsolete") => Ok(g::AEE_EUNSUPPORTED),
+            ("IShell", "Obsolete") => self.reserved_extension("IShell::Obsolete"),
             // `void RegisterSystemCallback(AEECallback *pcb, int nSCBType)`. The six `ISHELL_On*` wrappers
             // are how callers reach it — `OnLowRAM`, `OnLowStorage`,
             // `OnAppClose`, `OnModUnload`, `OnExit` — and the return is `void`, so the thing to get
@@ -12344,24 +12344,7 @@ impl Runtime {
         }
     }
 
-    /// `IShell::CreateInstance(AEECLSID_SettingsReg)`: Brew MP's settings registry.
-    ///
-    /// The object carries no state of its own. The registry it fronts is empty — see
-    /// [`Runtime::settings_call`] — and an empty registry is the same value in every instance, so a
-    /// `Release` that reaches zero needs no cleanup beyond forgetting the object.
-    fn create_settingsreg(&mut self, ppv: u32) -> Result<u32, Error> {
-        let vtable = self.hle.vtable(&mut self.cpu.mem, abi::SETTINGS_IFACE)?;
-        let addr = self.hle.new_object_with_vtable(
-            &mut self.cpu.mem,
-            "ISettings",
-            AEECLSID_SETTINGSREG,
-            vtable,
-            16,
-            4,
-        )?;
-        self.cpu.mem.write_u32(ppv, addr)?;
-        Ok(g::AEE_SUCCESS)
-    }
+
 
     /// Give back what a vector model was holding when its last reference goes.
     ///
@@ -13404,137 +13387,9 @@ impl Runtime {
         }
     }
 
-    /// Whether an `ISettings` key names the registry root — the only node that exists here.
-    ///
-    /// The header writes URIs as `"/" path`, so the root is the key that is nothing but
-    /// delimiters: `""`, `"/"`, `"//"`. Any other key is under a namespace, and a namespace belongs
-    /// to whichever store registered it (`AEESettingsReg.bid`: "each implementation 'owns' one or
-    /// more nodes within the namespace"). Nothing registers here, so nothing is under the root.
-    ///
-    /// A NULL key names no node at all rather than the root, which `cstring` would otherwise call an
-    /// empty string.
-    fn settings_key_is_root(&self, key: u32) -> Result<bool, Error> {
-        if key == 0 {
-            return Ok(false);
-        }
-        Ok(self.cstring(key)?.trim_end_matches('/').is_empty())
-    }
 
-    /// One `ISettings` call, dispatched by slot.
-    ///
-    /// **The registry is empty, and that is the model rather than a shortcut.** `AEESettingsReg.bid`
-    /// says the class "itself does not provide any nodes within this registry"; nodes arrive from
-    /// `.mif` registrations, each naming a namespace it owns. This host does not read `.mif`
-    /// manifests, so no namespace is owned, so the registry is its root and nothing else. The root
-    /// exists — the class documentation draws it as the top of the virtual tree — and it has no
-    /// children; every other key names a setting or subtree that no store has registered.
-    ///
-    /// That makes `AEE_EBADITEM` ("the requested setting does not exist", the code the header lists
-    /// for `Get`, `Set`, `Delete`, `Reset`, `OnChange`, `GetNumChildren`, `GetChildName` and
-    /// `GetSubTree` alike) the truthful answer to all of them, and `GetNumChildren("/") == 0` the
-    /// one call that can succeed. `AEE_EUNSUPPORTED` would be the wrong code: the operations are
-    /// supported, there is simply nothing stored — which is also the state a handset is in for any
-    /// namespace nothing has registered.
-    ///
-    /// Two calls do not dereference their key: `Get`, `Set`, `Delete` and `Reset` answer from the
-    /// empty registry whatever the key says, and validating a pointer a call will not read would
-    /// refuse work the handset does (the same reasoning as `ClearCache` above).
-    ///
-    /// `Set` does not quietly succeed. A guest that stores a value and later reads it back would
-    /// otherwise hear "written" and then "never existed", and the machine would be pretending to
-    /// remember settings it has nowhere to keep — a fabrication this host refuses.
-    fn settings_call(&mut self, id: u32) -> Result<u32, Error> {
-        let this = self.cpu.r[0];
-        match abi::slot_of_method_id(id) {
-            settings::ADD_REF => self
-                .hle
-                .change_refs(&mut self.cpu.mem, this, 1)
-                .map_err(Error::Hle),
-            settings::RELEASE => {
-                let refs = self.hle.change_refs(&mut self.cpu.mem, this, -1)?;
-                if refs == 0 {
-                    self.hle.forget(this);
-                }
-                Ok(refs)
-            }
-            settings::QUERY_INTERFACE => {
-                let [iid, ppi] = self.args()?;
-                if iid == AEEIID_ISETTINGS || iid == g::AEEIID_IQI {
-                    self.cpu.mem.write_u32(ppi, this)?;
-                    Ok(g::AEE_SUCCESS)
-                } else {
-                    self.cpu.mem.write_u32(ppi, 0)?;
-                    Ok(g::AEE_ECLASSNOTSUPPORT)
-                }
-            }
-            // `valueLenReq` is written as zero: the header promises "the total size of the buffer
-            // required for the complete setting value plus a terminating NULL character", and a
-            // setting that does not exist needs no bytes. Zero is also the only size that cannot be
-            // mistaken for the one-byte buffer an empty string would need.
-            settings::GET => {
-                let [_key, _value, _value_len, value_len_req] = self.args()?;
-                if value_len_req != 0 {
-                    self.cpu.mem.write_u32(value_len_req, 0)?;
-                }
-                Ok(g::AEE_EBADITEM)
-            }
-            settings::SET => {
-                let [_key, _value] = self.args()?;
-                Ok(g::AEE_EBADITEM)
-            }
-            settings::DELETE | settings::RESET => {
-                let [_key] = self.args()?;
-                Ok(g::AEE_EBADITEM)
-            }
-            // Nothing is stored, so nothing can change, so a registration would never fire: the
-            // signal is not read and no registration object is handed back.
-            settings::ON_CHANGE => {
-                let [_key, _signal, reg] = self.args()?;
-                if reg != 0 {
-                    self.cpu.mem.write_u32(reg, 0)?;
-                }
-                Ok(g::AEE_EBADITEM)
-            }
-            settings::GET_NUM_CHILDREN => {
-                let [key, children] = self.args()?;
-                let root = self.settings_key_is_root(key)?;
-                if children != 0 {
-                    self.cpu.mem.write_u32(children, 0)?;
-                }
-                Ok(if root {
-                    g::AEE_SUCCESS
-                } else {
-                    g::AEE_EBADITEM
-                })
-            }
-            settings::GET_CHILD_NAME => {
-                let [_key, _child, _result, _result_len, result_len_req] = self.args()?;
-                if result_len_req != 0 {
-                    self.cpu.mem.write_u32(result_len_req, 0)?;
-                }
-                Ok(g::AEE_EBADITEM)
-            }
-            // The root's subtree is the root, so `"/"` is answered with the object itself and one
-            // more reference on it. the header's own example is a key like `"/myapp/settings"`,
-            // which no store owns here, so that shape is the `AEE_EBADITEM` branch.
-            settings::GET_SUB_TREE => {
-                let [key, subtree] = self.args()?;
-                if self.settings_key_is_root(key)? {
-                    self.hle.change_refs(&mut self.cpu.mem, this, 1)?;
-                    self.cpu.mem.write_u32(subtree, this)?;
-                    Ok(g::AEE_SUCCESS)
-                } else {
-                    self.cpu.mem.write_u32(subtree, 0)?;
-                    Ok(g::AEE_EBADITEM)
-                }
-            }
-            _ => Err(Error::Hle(HleError::Unimplemented {
-                id,
-                label: abi::label(id).to_string(),
-                this,
-            })),
-        }
-    }
+
+
 
     /// Turn one `<key>=<value>` reading into the three out-parameters `ISensorUtil_IterNextValue`
     /// and `ISensorUtil_GetValueByDataType` share. The header's examples decide the split: a `ts`
@@ -14813,7 +14668,7 @@ impl Runtime {
         let mut ran = 0u32;
         while let Some(pcb) = self.dispatcher.next_in_batch() {
             self.dispatcher_unstamp(pcb)?;
-            self.resume(pcb)?;
+            self.run_job(Job::Callback { pcb })?;
             ran += 1;
         }
         Ok(ran)
@@ -14874,6 +14729,20 @@ impl Runtime {
     /// Run one unit of queued work, reporting whether the guest took it. A handler's `boolean` is
     /// the answer for an event; a callback that came due is never declined, so it counts as taken.
     fn run_job(&mut self, job: Job) -> Result<bool, Error> {
+        // The shell runs application tasks cooperatively. This applies to jobs taken by the pump
+        // as well as timers dispatched at a clock safe point; protecting only the latter permits
+        // a queued callback to be interrupted while its objects are still being updated.
+        // Thread resume markers keep their explicit cooperative scheduling path.
+        let thread_resume = matches!(&job, Job::Callback { pcb }
+            if self.threads.iter().any(|thread| thread.resume_cbk != 0 && thread.resume_cbk == *pcb));
+        let was_active = self.timer_callback_active;
+        self.timer_callback_active |= !thread_resume;
+        let result = self.run_job_inner(job);
+        self.timer_callback_active = was_active;
+        result
+    }
+
+    fn run_job_inner(&mut self, job: Job) -> Result<bool, Error> {
         Ok(match job {
             Job::Event { evt, wp, dwp, .. } => self.dispatch_event(evt, wp, dwp)? != 0,
             Job::Notify { pfn, user } => {

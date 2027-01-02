@@ -8,6 +8,31 @@ mod review;
 #[path = "gles_completion.rs"]
 mod completion;
 
+#[test]
+fn ordinary_rgb_window_presentation_copies_zero_alpha_clear_over_old_pixels() {
+    let (mut mem, mut display) = display_fixture();
+    let mut egl = Egl::new();
+    let mut gl = Gles::new();
+    let bitmap = display.device;
+    for y in 0..bitmap.height {
+        for x in 0..bitmap.width {
+            let address = (bitmap.px as i64 + y as i64 * bitmap.pitch as i64 + x as i64 * 2) as u32;
+            mem.write_u16(address, 0xffff).unwrap();
+        }
+    }
+    let out = mem.alloc(4, 4).unwrap();
+    let dpy = 0x5000;
+    let dib = display.device_bitmap();
+    egl.method10("CreateWindowSurface", dpy, &[dpy, 1, dib, 0, out], &mut mem, &mut display).unwrap();
+    let surface = mem.read_u32(out).unwrap();
+    egl.current = Some(surface);
+    call(&mut gl, &mut egl, &mut mem, "ClearColor", &[0, 0, 0, 0]);
+    call(&mut gl, &mut egl, &mut mem, "Clear", &[0x4000]);
+    egl.method10("SwapBuffers", dpy, &[dpy, surface, out], &mut mem, &mut display).unwrap();
+    assert_eq!(mem.read_u32(out).unwrap(), EGL_TRUE);
+    assert_eq!(mem.read_u16(bitmap.px).unwrap(), 0, "an RGB window copy must overwrite stale pixels even when GL clear alpha is zero");
+}
+
 fn fixture(w: u32, h: u32) -> (Gles, Egl, u32) {
     let mut egl = Egl::new();
     let id = egl.alloc();
